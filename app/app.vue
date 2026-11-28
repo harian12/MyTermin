@@ -201,6 +201,9 @@ let unlistenResize: (() => void) | null = null
 let unlistenMove: (() => void) | null = null
 let allowWindowClose = false
 let onWindowFocus: (() => void) | null = null
+let onBeforeUnload: (() => void) | null = null
+let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null
+let startupCicdTimer: ReturnType<typeof setTimeout> | null = null
 let cicdTimer: any = null
 
 const persistWindowState = async () => {
@@ -817,7 +820,7 @@ onMounted(async () => {
   // Background check for update pada startup
   if (isTauri.value) {
     fetchCurrentVersion()
-    setTimeout(async () => {
+    startupUpdateTimer = setTimeout(async () => {
       const hasNew = await checkForUpdates(true)
       if (hasNew) {
         isUpdateModalOpen.value = true
@@ -841,7 +844,7 @@ onMounted(async () => {
 
   // Background check CI/CD pipeline runs (setiap 45 detik jika ada git repo dan jendela tidak hidden)
   if (isTauri.value) {
-    setTimeout(async () => {
+    startupCicdTimer = setTimeout(async () => {
       if (activeWorkstation.value?.folderPath) {
         await detectRepo()
         await fetchCiRuns(undefined, true)
@@ -855,7 +858,7 @@ onMounted(async () => {
     }, 45000)
   }
 
-  window.addEventListener('beforeunload', () => {
+  onBeforeUnload = () => {
     saveSession(false, true)
     saveEditorSession()
     persistWindowState()
@@ -863,7 +866,8 @@ onMounted(async () => {
     stopGitPolling()
     if (onWindowFocus) window.removeEventListener('focus', onWindowFocus)
     if (cicdTimer) clearInterval(cicdTimer)
-  })
+  }
+  window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('error', handleGlobalError)
   window.addEventListener('unhandledrejection', handleUnhandledRejection)
 })
@@ -872,6 +876,8 @@ onBeforeUnmount(() => {
   saveSession(false, true)
   saveEditorSession()
   if (windowStateTimer) clearTimeout(windowStateTimer)
+  if (startupUpdateTimer) clearTimeout(startupUpdateTimer)
+  if (startupCicdTimer) clearTimeout(startupCicdTimer)
   if (cicdTimer) clearInterval(cicdTimer)
   unlistenResize?.()
   unlistenMove?.()
@@ -879,6 +885,7 @@ onBeforeUnmount(() => {
   stopGitPolling()
   window.removeEventListener('keydown', handleKeydown, true)
   if (onWindowFocus) window.removeEventListener('focus', onWindowFocus)
+  if (onBeforeUnload) window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('error', handleGlobalError)
   window.removeEventListener('unhandledrejection', handleUnhandledRejection)
 })

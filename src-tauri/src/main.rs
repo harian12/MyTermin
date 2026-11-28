@@ -2950,15 +2950,8 @@ async fn glab_pipeline_cancel(repo_path: String, pipeline_id: u64) -> Result<Str
 async fn git_get_credential_token(host: String) -> Result<String, String> {
     run_blocking(move || {
         use std::io::Write;
-        let mut cmd = std::process::Command::new("git");
-        cmd.args(&["credential", "fill"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
+        let mut cmd = new_git_cmd(Path::new("."));
+        cmd.args(&["credential", "fill"]);
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::null());
@@ -2988,28 +2981,30 @@ async fn git_get_credential_token(host: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn open_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err("URL tidak valid".into());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", trimmed]);
-        cmd.creation_flags(0x08000000);
-        cmd.spawn().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
+async fn open_url(url: String) -> Result<(), String> {
+    run_blocking(move || {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return Err("URL tidak valid".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "start", "", trimmed]);
+            cmd.creation_flags(0x08000000);
+            cmd.spawn().map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }).await
 }
 
 #[tauri::command]
@@ -3032,19 +3027,21 @@ fn is_blank_startup() -> bool {
 }
 
 #[tauri::command]
-fn open_new_window(blank: Option<bool>) -> Result<(), String> {
-    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(current_exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-    }
-    if blank.unwrap_or(false) {
-        cmd.arg("--blank");
-    }
-    cmd.spawn().map_err(|e| e.to_string())?;
-    Ok(())
+async fn open_new_window(blank: Option<bool>) -> Result<(), String> {
+    run_blocking(move || {
+        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(current_exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        }
+        if blank.unwrap_or(false) {
+            cmd.arg("--blank");
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    }).await
 }
 
 #[tauri::command]

@@ -425,12 +425,22 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (commitResultTimer) clearTimeout(commitResultTimer)
   window.removeEventListener('click', closeTreeContextMenu)
   window.removeEventListener('keydown', handleTreeKeydown)
   window.removeEventListener('mytermin-file-saved', onFileSaved)
 })
 
 let lastLoadedFolder = ''
+let commitResultTimer: ReturnType<typeof setTimeout> | null = null
+
+const showCommitResult = (msg: string) => {
+  commitResultMsg.value = msg
+  if (commitResultTimer) clearTimeout(commitResultTimer)
+  commitResultTimer = setTimeout(() => {
+    commitResultMsg.value = null
+  }, 2500)
+}
 
 const loadProjectFiles = async () => {
   const currentPath = activeWorkstation.value?.folderPath
@@ -497,10 +507,7 @@ const handleCommit = async () => {
     const res = await gitCommit(commitMessage.value.trim())
     if (res.success) {
       commitMessage.value = ''
-      commitResultMsg.value = 'Commit berhasil!'
-      setTimeout(() => {
-        commitResultMsg.value = null
-      }, 2500)
+      showCommitResult('Commit berhasil!')
     } else {
       await showAppAlert(`Gagal commit: ${res.error}`, 'Git Commit Error')
     }
@@ -523,8 +530,7 @@ const handlePush = async () => {
   try {
     const res = await pushGit()
     if (res.success) {
-      commitResultMsg.value = 'Push berhasil!'
-      setTimeout(() => { commitResultMsg.value = null }, 2500)
+      showCommitResult('Push berhasil!')
     } else {
       await showAppAlert(`Push gagal: ${res.error}`, 'Git Push Error')
     }
@@ -539,8 +545,7 @@ const handlePull = async () => {
   try {
     const res = await pullGit()
     if (res.success) {
-      commitResultMsg.value = 'Pull berhasil!'
-      setTimeout(() => { commitResultMsg.value = null }, 2500)
+      showCommitResult('Pull berhasil!')
     } else {
       await showAppAlert(`Pull gagal: ${res.error}`, 'Git Pull Error')
     }
@@ -720,22 +725,24 @@ const handleCopyPath = async (path: string) => {
   await navigator.clipboard.writeText(path)
 }
 
-const handleCopyRelativePath = async (entry?: FileEntry | null) => {
-  if (!entry) return
+const getRelativeFromActiveRoot = (entry: FileEntry): string => {
   const root = (activeWorkstation.value.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
   const norm = entry.path.replace(/\\/g, '/')
-  const rel = (root && norm.startsWith(root)) ? norm.substring(root.length).replace(/^\/+/, '') : entry.name
-  await navigator.clipboard.writeText(rel)
+  if (root && norm.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
+    return norm.slice(root.length + 1)
+  }
+  return entry.name
+}
+
+const handleCopyRelativePath = async (entry?: FileEntry | null) => {
+  if (!entry) return
+  await navigator.clipboard.writeText(getRelativeFromActiveRoot(entry))
 }
 
 const handleAddToGitignore = async (entry?: FileEntry | null) => {
   if (!entry || !activeWorkstation.value.folderPath) return
   const root = activeWorkstation.value.folderPath.replace(/[\\/]+$/, '')
-  const rootNorm = root.replace(/\\/g, '/')
-  const entryNorm = entry.path.replace(/\\/g, '/')
-  let rel = entryNorm.startsWith(rootNorm)
-    ? entryNorm.substring(rootNorm.length).replace(/^\/+/, '')
-    : entry.name
+  let rel = getRelativeFromActiveRoot(entry)
   if (entry.is_dir && !rel.endsWith('/')) {
     rel += '/'
   }
@@ -766,12 +773,7 @@ const handleAddToGitignore = async (entry?: FileEntry | null) => {
 
 const handleSearchInFolder = (entry?: FileEntry | null) => {
   if (!entry) return
-  const root = activeWorkstation.value.folderPath || ''
-  const rootNorm = root.replace(/\\/g, '/').replace(/\/+$/, '')
-  const entryNorm = entry.path.replace(/\\/g, '/')
-  let rel = entryNorm.startsWith(rootNorm)
-    ? entryNorm.substring(rootNorm.length).replace(/^\/+/, '')
-    : entry.name
+  const rel = getRelativeFromActiveRoot(entry)
 
   activeTab.value = 'search'
   nextTick(() => {

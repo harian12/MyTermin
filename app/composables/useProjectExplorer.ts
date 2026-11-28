@@ -898,8 +898,8 @@ export const useProjectExplorer = () => {
 
     // Prevent pasting folder into itself or child
     if (entry.is_dir) {
-      const normSource = entry.path.replace(/\\/g, '/').toLowerCase()
-      const normTarget = targetFolder.replace(/\\/g, '/').toLowerCase()
+      const normSource = entry.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      const normTarget = targetFolder.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
       if (normTarget === normSource || normTarget.startsWith(`${normSource}/`)) {
         await showAppAlert('Tidak dapat menempelkan folder ke dalam dirinya sendiri atau subfolder.', 'Paste Error')
         return false
@@ -942,8 +942,8 @@ export const useProjectExplorer = () => {
 
   const moveEntryToFolder = async (sourcePath: string, targetDir: string): Promise<boolean> => {
     if (!sourcePath || !targetDir) return false
-    const normSource = sourcePath.replace(/\\/g, '/').toLowerCase()
-    const normTarget = targetDir.replace(/\\/g, '/').toLowerCase()
+    const normSource = sourcePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    const normTarget = targetDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
     if (normTarget === normSource || normTarget.startsWith(`${normSource}/`)) {
       await showAppAlert('Tidak dapat memindahkan folder ke dalam dirinya sendiri atau subfolder.', 'Move Error')
