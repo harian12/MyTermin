@@ -122,3 +122,45 @@ cargo clean --manifest-path src-tauri/Cargo.toml
 - [ ] Commit dan tag Git sudah di-push ke remote repository.
 - [ ] Release dan aset terunggah di GitHub Releases.
 - [ ] Folder `src-tauri/target` sudah dihapus/dibersihkan.
+
+---
+
+## 🛡️ ATURAN WAJIB ANTI-FREEZE, SPEK RENDAH, & INTEGRITAS KODE
+
+Setiap perubahan kode pada backend Rust (`src-tauri/`) maupun frontend Nuxt/Vue (`app/`) **WAJIB** mematuhi aturan berikut agar aplikasi tidak mengalami freeze / **Not Responding** di Windows maupun kehabisan memori/GPU di komputer berspesifikasi rendah:
+
+### A. Backend Rust (`src-tauri/`)
+1. **Dilarang Menjalankan I/O atau Subproses Secara Sinkron di `#[tauri::command]`**:
+   - Semua command yang melakukan eksekusi subproses (`git`, `gh`, `glab`, `wsl.exe`, `netstat`, `taskkill`), traversal direktori (`read_dir` rekursif), pembacaan/penulisan file massal, pembacaan clipboard gambar, atau refresh `sysinfo` **WAJIB** menggunakan `async fn` dengan `run_blocking(...)` (`tokio::task::spawn_blocking`).
+   - Command sinkron hanya diizinkan untuk operasi mikro berurutan ketat yang tidak memblokir (mis. `write_pty`, `resize_pty`, `set_pty_cwd`, `window_*`).
+2. **Dilarang Menahan Mutex Saat Operasi Lambat**:
+   - Jangan pernah memanggil `Command::output()`, `taskkill`, network call, atau sleep saat masih memegang lock `sessions.lock()` atau `sys.lock()`. Keluarkan data dari `Mutex`, `drop` guard-nya terlebih dahulu, baru jalankan proses kill/I/O.
+3. **Subproses Non-Interaktif & Tanpa Kedipan Console di Windows**:
+   - Semua subproses di Windows **WAJIB** memakai `.creation_flags(0x08000000)` (`CREATE_NO_WINDOW`), termasuk `cmd /C start`.
+   - Semua perintah `git` **WAJIB** dibuat lewat `new_git_cmd()` agar otomatis membawa `GIT_TERMINAL_PROMPT=0` dan `GCM_INTERACTIVE=never`, serta flag `--no-edit` pada `pull`/`merge`/`revert`/`cherry-pick`/`commit --amend`.
+   - Perintah `git status` harus menyertakan `-c core.quotepath=false` agar file non-ASCII tidak ter-escape oktal.
+4. **Startup Ringan & Backpressure PTY**:
+   - `PtyManager::new()` dilarang melakukan `System::new_all()` + `refresh_all()` di main thread; gunakan `System::new()`.
+   - Tugas Windows Shell COM (seperti JumpList `ICustomDestinationList`) harus berjalan di background thread dengan `CoUninitialize()`, bukan memblokir `main()` sebelum window tampil.
+   - Stream output PTY ke frontend wajib memakai bounded channel (`crossbeam_channel::bounded`) dengan coalescing/batching agar burst output cepat tidak membanjiri IPC WebView2.
+5. **Keamanan Path, Symlink, & UTF-8 String Slicing**:
+   - Penjelajahan direktori rekursif (`list_all_files`, `search_in_files`, `replace_in_files`, `copy_dir_all`) wajib melewati `ft.is_symlink()` untuk mencegah infinite loop junction/symlink Windows.
+   - Operasi tulis/hapus dari path relatif (`git_discard`, temp file) wajib menolak komponen `ParentDir` (`..`) dan mencabut atribut `readonly` sebelum menghapus.
+   - Pencarian/penggantian teks case-insensitive di Rust **DILARANG** mengiris `&content[..]` memakai byte offset dari `content.to_lowercase()`. Gunakan ASCII fast-path atau pemetaan indeks `char_indices()`.
+
+### B. Frontend Nuxt / Vue / Monaco / xterm (`app/`)
+1. **Batasi Konteks WebGL & GPU di Spek Rendah**:
+   - `WebglAddon` pada `TerminalPane.vue` **HANYA** boleh dimuat ketika tab sedang tampil di layar (`isTabActive === true`). Ketika tab disembunyikan/dipindah ke background, `webglAddon.dispose()` wajib dijalankan agar tidak melampaui batas ~8–16 konteks WebGL WebView2.
+2. **State, Timer, & Watcher Singleton di Composable (`use*.ts`)**:
+   - Timer (`debounce`, `throttle`, `lastReloadTime`), cache, dan `watch(...)` global di dalam composable `use*` **WAJIB** dideklarasikan di **module-level** atau di-guard agar tidak diduplikasi N kali oleh setiap komponen yang memanggil composable tersebut.
+   - State lintas komponen (seperti `editorCursorPos`) wajib memakai `useState(...)`, bukan `ref(...)` lokal di dalam fungsi composable.
+3. **Hindari Event Storm & Kebocoran Listener/Resource**:
+   - Listener global `window.addEventListener('focus', ...)` hanya boleh didaftarkan satu kali di `app.vue` — dilarang mendaftarkan ulang `refreshGitStatus()` atau `reloadOpenFilesFromDisk()` di komponen anak pada event `focus`.
+   - Setiap `window.addEventListener` wajib memakai referensi fungsi bernama dan dicabut di `onBeforeUnmount` (dilarang inline arrow function).
+   - Semua `setTimeout` / `setInterval` / `requestAnimationFrame` di komponen wajib dibersihkan di `onBeforeUnmount`.
+   - `ResizeObserver` untuk Monaco Editor/DiffEditor wajib di-throttle dengan `requestAnimationFrame`.
+   - `AudioContext` wajib memakai singleton `getSharedAudioContext()` (dilarang `new AudioContext()` per bunyi).
+4. **Perbandingan Path Windows Case-Insensitive & Performa Editor**:
+   - Semua pencocokan prefix path root Windows (`startsWith`) wajib menggunakan `.toLowerCase()` agar perbedaan huruf kapital drive (`C:\` vs `c:\`) tidak memutus Git badge, breadcrumb, dan relative path.
+   - Jangan menjalankan `computeLineDiff` sinkron di computed properti saat mengetik jika hunks dari `MonacoDiffEditor` sudah tersedia.
+   - Filter/skip parsing berat (`trackOutput` ANSI regex, `registerLinkProvider` pada baris >2000 karakter, `resolveFileImports` pada aset non-TS) bila tidak diperlukan.

@@ -141,11 +141,9 @@ pub struct PtyManager {
 
 impl PtyManager {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            sys: Arc::new(Mutex::new(sys)),
+            sys: Arc::new(Mutex::new(System::new())),
             stats_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -268,58 +266,80 @@ impl PtyManager {
 
         let session_id = id.clone();
         let app_handle = app.clone();
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(128);
 
-        // Background reader thread with UTF-8 byte boundary preservation
+        // Reader thread membaca raw bytes dari PTY dengan backpressure channel
         std::thread::spawn(move || {
             let mut buf = [0u8; 32768];
-            let mut leftover = Vec::new();
-            let event_name = format!("pty-data-{}", session_id);
             loop {
                 match reader.read(&mut buf) {
                     Ok(n) if n > 0 => {
-                        let combined = if leftover.is_empty() {
-                            buf[..n].to_vec()
-                        } else {
-                            let mut c = std::mem::take(&mut leftover);
-                            c.extend_from_slice(&buf[..n]);
-                            c
-                        };
-
-                        match std::str::from_utf8(&combined) {
-                            Ok(valid_str) => {
-                                let _ = app_handle.emit(&event_name, valid_str);
-                            }
-                            Err(e) => {
-                                let valid_up_to = e.valid_up_to();
-                                if valid_up_to > 0 {
-                                    if let Ok(valid_str) = std::str::from_utf8(&combined[..valid_up_to]) {
-                                        let _ = app_handle.emit(&event_name, valid_str);
-                                    }
-                                }
-                                if let Some(error_len) = e.error_len() {
-                                    // Invalid sequence encountered: drop invalid slice, try next
-                                    let remaining_start = valid_up_to + error_len;
-                                    if remaining_start < combined.len() {
-                                        leftover = combined[remaining_start..].to_vec();
-                                    }
-                                } else {
-                                    // Incomplete sequence at boundary: hold for next chunk
-                                    leftover = combined[valid_up_to..].to_vec();
-                                }
-                            }
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
                         }
                     }
-                    _ => {
-                        if !leftover.is_empty() {
-                            let data = String::from_utf8_lossy(&leftover).to_string();
-                            let _ = app_handle.emit(&event_name, data);
+                    _ => break,
+                }
+            }
+        });
+
+        // Emitter thread menggabungkan burst kecil (<= 4ms / 64KB) agar WebView2 IPC tidak flood
+        std::thread::spawn(move || {
+            let mut leftover = Vec::new();
+            let event_name = format!("pty-data-{}", session_id);
+            while let Ok(first) = rx.recv() {
+                let mut combined = if leftover.is_empty() {
+                    first
+                } else {
+                    let mut c = std::mem::take(&mut leftover);
+                    c.extend_from_slice(&first);
+                    c
+                };
+
+                while combined.len() < 65536 {
+                    match rx.try_recv() {
+                        Ok(more) => combined.extend_from_slice(&more),
+                        Err(_) => {
+                            if combined.len() < 1024 {
+                                if let Ok(more) = rx.recv_timeout(std::time::Duration::from_millis(4)) {
+                                    combined.extend_from_slice(&more);
+                                    continue;
+                                }
+                            }
+                            break;
                         }
-                        let exit_event = format!("pty-exit-{}", session_id);
-                        let _ = app_handle.emit(&exit_event, ());
-                        break;
+                    }
+                }
+
+                match std::str::from_utf8(&combined) {
+                    Ok(valid_str) => {
+                        let _ = app_handle.emit(&event_name, valid_str);
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            if let Ok(valid_str) = std::str::from_utf8(&combined[..valid_up_to]) {
+                                let _ = app_handle.emit(&event_name, valid_str);
+                            }
+                        }
+                        if let Some(error_len) = e.error_len() {
+                            let remaining_start = valid_up_to + error_len;
+                            if remaining_start < combined.len() {
+                                leftover = combined[remaining_start..].to_vec();
+                            }
+                        } else {
+                            leftover = combined[valid_up_to..].to_vec();
+                        }
                     }
                 }
             }
+
+            if !leftover.is_empty() {
+                let data = String::from_utf8_lossy(&leftover).to_string();
+                let _ = app_handle.emit(&event_name, data);
+            }
+            let exit_event = format!("pty-exit-{}", session_id);
+            let _ = app_handle.emit(&exit_event, ());
         });
 
         let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
@@ -389,15 +409,21 @@ impl PtyManager {
     }
 
     pub fn kill_pty(&self, id: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
-        if let Some(mut session) = sessions.remove(id) {
-            // Hapus dari cache stats agar tidak balik sebagai entry yatim
-            if let Ok(mut cache) = self.stats_cache.lock() {
-                if let Some((_, map)) = cache.as_mut() {
-                    map.remove(id);
+        let removed = {
+            let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+            let item = sessions.remove(id);
+            if item.is_some() {
+                if let Ok(mut cache) = self.stats_cache.lock() {
+                    if let Some((_, map)) = cache.as_mut() {
+                        map.remove(id);
+                    }
                 }
             }
-            // Hentikan seluruh child process tree di Windows agar port (seperti bun dev, node, vite) langsung lepas
+            item
+        };
+
+        // Matikan proses di luar lock sessions agar input/resize terminal lain tidak terblokir
+        if let Some(mut session) = removed {
             if let Some(pid) = session.pid {
                 #[cfg(target_os = "windows")]
                 {
@@ -406,7 +432,7 @@ impl PtyManager {
                     let _ = std::process::Command::new("taskkill")
                         .args(["/F", "/T", "/PID", &pid.to_string()])
                         .creation_flags(CREATE_NO_WINDOW)
-                        .output();
+                        .spawn();
                 }
             }
             let _ = session.child.kill();
@@ -415,25 +441,30 @@ impl PtyManager {
     }
 
     pub fn kill_all(&self) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            for (_id, mut session) in sessions.drain() {
-                // Bersihkan cache stats
-                if let Ok(mut cache) = self.stats_cache.lock() {
-                    *cache = None;
-                }
-                if let Some(pid) = session.pid {
-                    #[cfg(target_os = "windows")]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x08000000;
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &pid.to_string()])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .spawn();
-                    }
-                }
-                let _ = session.child.kill();
+        let drained: Vec<PtySession> = {
+            let mut sessions = match self.sessions.lock() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if let Ok(mut cache) = self.stats_cache.lock() {
+                *cache = None;
             }
+            sessions.drain().map(|(_, s)| s).collect()
+        };
+
+        for mut session in drained {
+            if let Some(pid) = session.pid {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
+            let _ = session.child.kill();
         }
     }
 

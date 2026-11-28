@@ -43,7 +43,7 @@ import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { formatCode } from '~/utils/formatter'
 import { detectConflicts, resolveAllConflicts } from '~/utils/mergeConflict'
 import { parseMarkdown } from '~/utils/markdownParser'
-import { computeLineDiff, type DetailedLineRangeMapping } from '~/utils/diffComputer'
+import { type DetailedLineRangeMapping } from '~/utils/diffComputer'
 import { applyChangeToOriginal, discardChangeFromModified, type HunkItem } from '~/utils/diffHunkManager'
 import { restartTypeScriptServer } from '~/utils/monacoTypeScriptManager'
 import MonacoEditor from './MonacoEditor.vue'
@@ -117,9 +117,10 @@ const breadcrumbSegments = computed(() => {
   basePath = basePath.replace(/\\/g, '/')
 
   let relativePath = fullPath
-  if (basePath && fullPath.startsWith(basePath)) {
-    relativePath = fullPath.substring(basePath.length)
-    if (relativePath.startsWith('/')) relativePath = relativePath.substring(1)
+  if (basePath && fullPath.toLowerCase().startsWith(`${basePath.toLowerCase()}/`)) {
+    relativePath = fullPath.substring(basePath.length + 1)
+  } else if (basePath && fullPath.toLowerCase() === basePath.toLowerCase()) {
+    relativePath = ''
   }
 
   const parts = relativePath.split('/')
@@ -374,10 +375,6 @@ const closeTabContextMenu = () => {
   tabContextMenu.value.visible = false
 }
 
-const onWindowFocus = () => {
-  reloadOpenFilesFromDisk()
-}
-
 const onWindowBlur = () => {
   handleFocusLoss()
 }
@@ -385,7 +382,6 @@ const onWindowBlur = () => {
 onMounted(() => {
   window.addEventListener('click', closeTabContextMenu)
   window.addEventListener('click', closeBreadcrumbMenu)
-  window.addEventListener('focus', onWindowFocus)
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('keydown', handleDiffKeydown, true)
 })
@@ -393,7 +389,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeTabContextMenu)
   window.removeEventListener('click', closeBreadcrumbMenu)
-  window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('keydown', handleDiffKeydown, true)
 })
@@ -451,8 +446,8 @@ const activeDiffRelPath = computed(() => {
   if (activeFile.value.diffRelPath) return activeFile.value.diffRelPath
   const fullPath = (activeFile.value.path || '').replace(/\\/g, '/')
   const root = (activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
-  if (root && fullPath.startsWith(root)) {
-    return fullPath.slice(root.length).replace(/^\/+/, '')
+  if (root && fullPath.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
+    return fullPath.slice(root.length + 1)
   }
   return activeFile.value.name.replace(/\s*\(Diff\)$/i, '')
 })
@@ -512,24 +507,21 @@ const unreviewedDiffFiles = computed(() => {
 
 const diffStats = computed(() => {
   if (!activeFile.value?.isDiff) return { added: 0, deleted: 0 }
+  if (fileHunks.value.length > 0) {
+    let added = 0
+    let deleted = 0
+    for (const h of fileHunks.value) {
+      added += h.addedCount
+      deleted += h.deletedCount
+    }
+    return { added, deleted }
+  }
   const orig = activeFile.value.diffOriginalContent || ''
   const mod = activeFile.value.content || ''
   if (!orig && !mod) return { added: 0, deleted: 0 }
   if (!orig) return { added: mod.split('\n').length, deleted: 0 }
   if (!mod) return { added: 0, deleted: orig.split('\n').length }
-
-  try {
-    const diff = computeLineDiff(orig.split('\n'), mod.split('\n'))
-    let added = 0
-    let deleted = 0
-    for (const c of diff.changes) {
-      if (!c.modified.isEmpty) added += c.modified.length
-      if (!c.original.isEmpty) deleted += c.original.length
-    }
-    return { added, deleted }
-  } catch {
-    return { added: 0, deleted: 0 }
-  }
+  return { added: 0, deleted: 0 }
 })
 
 const openDiffForRelativePath = async (relPath: string) => {

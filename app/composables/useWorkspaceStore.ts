@@ -3,6 +3,7 @@ import { isRecordable } from '~/utils/commandHistory'
 
 const STORAGE_KEY = 'mytermin_session_v5'
 const CUSTOM_PRESETS_KEY = 'mytermin_custom_presets_v1'
+let saveSessionTimer: any = null
 
 const generateUid = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
@@ -88,8 +89,7 @@ export const useWorkspaceStore = () => {
     return terminals.value.find(t => t.id === activeTerminalId.value) || terminals.value[0]
   })
 
-  // Save session
-  let saveSessionTimer: any = null
+  // Save session (debounced secara global agar UI tidak lag saat switch workstation)
 
   const doSaveSession = (showNotification = false) => {
     if (typeof window === 'undefined') return

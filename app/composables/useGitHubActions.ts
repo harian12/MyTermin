@@ -68,6 +68,8 @@ export const parseGitRemote = (url: string): RemoteRepoInfo | null => {
 export const parseGitHubRemote = (url: string) => parseGitRemote(url)
 
 let pollTimer: any = null
+let cachedRepoPath = ''
+const cliAvailabilityCache: Partial<Record<GitCiProvider, boolean>> = {}
 
 export const useGitHubActions = () => {
   const { activeWorkstation } = useWorkspaceStore()
@@ -117,6 +119,7 @@ export const useGitHubActions = () => {
     const targetPath = path || currentRepoPath()
     if (!targetPath || !isTauri()) {
       repoInfo.value = null
+      cachedRepoPath = ''
       return null
     }
 
@@ -125,14 +128,17 @@ export const useGitHubActions = () => {
       const parsed = parseGitRemote(url)
       if (parsed) {
         repoInfo.value = parsed
+        cachedRepoPath = targetPath
         return repoInfo.value
       } else {
         repoInfo.value = null
+        cachedRepoPath = targetPath
         errorMsg.value = `Remote URL bukan repositori GitHub atau GitLab yang valid: ${url}`
         return null
       }
     } catch (e: any) {
       repoInfo.value = null
+      cachedRepoPath = targetPath
       errorMsg.value = `Gagal membaca remote origin: ${e?.message || e}`
       return null
     }
@@ -140,16 +146,22 @@ export const useGitHubActions = () => {
 
   const checkCliAvailable = async (provider: GitCiProvider): Promise<boolean> => {
     if (!isTauri()) return false
-    try {
-      if (provider === 'github') {
-        isCliAvailable.value = await invoke<boolean>('gh_is_available')
-      } else if (provider === 'gitlab') {
-        isCliAvailable.value = await invoke<boolean>('glab_is_available')
-      } else {
-        isCliAvailable.value = false
-      }
+    if (provider in cliAvailabilityCache) {
+      isCliAvailable.value = Boolean(cliAvailabilityCache[provider])
       return isCliAvailable.value
+    }
+    try {
+      let avail = false
+      if (provider === 'github') {
+        avail = await invoke<boolean>('gh_is_available')
+      } else if (provider === 'gitlab') {
+        avail = await invoke<boolean>('glab_is_available')
+      }
+      cliAvailabilityCache[provider] = avail
+      isCliAvailable.value = avail
+      return avail
     } catch {
+      cliAvailabilityCache[provider] = false
       isCliAvailable.value = false
       return false
     }
@@ -193,7 +205,7 @@ export const useGitHubActions = () => {
     }
 
     try {
-      const repo = repoInfo.value || (await detectRepo(path))
+      const repo = (repoInfo.value && cachedRepoPath === path) ? repoInfo.value : (await detectRepo(path))
       if (!repo) {
         if (!silent) isLoadingRuns.value = false
         return

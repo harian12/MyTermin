@@ -26,6 +26,14 @@ export interface WorkstationEditorState {
 
 const EDITOR_SESSION_KEY = 'mytermin_editor_session_v2'
 
+let saveSessionTimer: ReturnType<typeof setTimeout> | null = null
+let saveProjectEditorSessionTimer: ReturnType<typeof setTimeout> | null = null
+let scratchpadCounter = 1
+let lastReloadTime = 0
+const autoSaveTimers = new Map<string, any>()
+let blameTimer: any = null
+let isBlameWatcherRegistered = false
+
 export const useEditorStore = () => {
   const { activeWorkstationId, activeWorkstation } = useWorkspaceStore()
   const workstationEditors = useState<Record<string, WorkstationEditorState>>(
@@ -46,9 +54,6 @@ export const useEditorStore = () => {
   )
   const { isTauri } = useTauriPty()
 
-  let saveSessionTimer: ReturnType<typeof setTimeout> | null = null
-  let saveProjectEditorSessionTimer: ReturnType<typeof setTimeout> | null = null
-
   // Simpan state berkas editor ke .mytermin/workspace.json pada folder project
   const saveProjectEditorSession = async (rootPath?: string) => {
     const root = rootPath || activeWorkstation.value?.folderPath
@@ -61,13 +66,14 @@ export const useEditorStore = () => {
     if (!state) return
 
     const normRoot = root.replace(/\\/g, '/').replace(/\/+$/, '')
+    const normRootLower = normRoot.toLowerCase()
 
     // Filter berkas reguler (kecualikan diff & scratchpad)
     const filesToSave = state.openFiles
       .filter((f) => !f.isDiff && !f.isScratchpad && f.path)
       .map((f) => {
         const norm = f.path.replace(/\\/g, '/')
-        if (norm.startsWith(`${normRoot}/`)) {
+        if (norm.toLowerCase().startsWith(`${normRootLower}/`)) {
           return norm.slice(normRoot.length + 1)
         }
         return f.path
@@ -77,14 +83,14 @@ export const useEditorStore = () => {
     let activePath: string | null = null
     if (activeItem && !activeItem.isScratchpad && activeItem.path) {
       const norm = activeItem.path.replace(/\\/g, '/')
-      activePath = norm.startsWith(`${normRoot}/`) ? norm.slice(normRoot.length + 1) : activeItem.path
+      activePath = norm.toLowerCase().startsWith(`${normRootLower}/`) ? norm.slice(normRoot.length + 1) : activeItem.path
     }
 
     const secondaryItem = state.openFiles.find((f) => f.id === state.secondaryFileId)
     let secondaryPath: string | null = null
     if (secondaryItem && !secondaryItem.isScratchpad && secondaryItem.path) {
       const norm = secondaryItem.path.replace(/\\/g, '/')
-      secondaryPath = norm.startsWith(`${normRoot}/`) ? norm.slice(normRoot.length + 1) : secondaryItem.path
+      secondaryPath = norm.toLowerCase().startsWith(`${normRootLower}/`) ? norm.slice(normRoot.length + 1) : secondaryItem.path
     }
 
     try {
@@ -143,30 +149,29 @@ export const useEditorStore = () => {
       }
 
       const sep = root.includes('\\') ? '\\' : '/'
-      const restoredFiles: OpenFileItem[] = []
-
-      for (const relOrAbs of editorData.openFiles) {
-        if (!relOrAbs) continue
-        const fullPath = (relOrAbs.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(relOrAbs))
-          ? relOrAbs
-          : `${root.replace(/[\\/]+$/, '')}${sep}${relOrAbs.replace(/^[\\/]+/, '')}`
-
-        const filename = fullPath.split(/[\\/]/).pop() || fullPath
-        try {
-          const content = await invoke<string>('read_file_content', { path: fullPath })
-          restoredFiles.push({
-            id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-            name: filename,
-            path: fullPath,
-            content,
-            originalContent: content,
-            isDirty: false
-          })
-        } catch {
-          // File mungkin dihapus atau dipindahkan
-          continue
-        }
-      }
+      const candidates = (editorData.openFiles as string[]).filter(Boolean)
+      const loaded = await Promise.all(
+        candidates.map(async (relOrAbs): Promise<OpenFileItem | null> => {
+          const fullPath = (relOrAbs.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(relOrAbs))
+            ? relOrAbs
+            : `${root.replace(/[\\/]+$/, '')}${sep}${relOrAbs.replace(/^[\\/]+/, '')}`
+          const filename = fullPath.split(/[\\/]/).pop() || fullPath
+          try {
+            const content = await invoke<string>('read_file_content', { path: fullPath })
+            return {
+              id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+              name: filename,
+              path: fullPath,
+              content,
+              originalContent: content,
+              isDirty: false
+            }
+          } catch {
+            return null
+          }
+        })
+      )
+      const restoredFiles = loaded.filter((item): item is OpenFileItem => item !== null)
 
       if (restoredFiles.length === 0) return false
 
@@ -283,30 +288,33 @@ export const useEditorStore = () => {
         const entry = parsed[wsId]
         if (!entry || !Array.isArray(entry.filePaths)) continue
 
-        const restoredFiles: OpenFileItem[] = []
-        for (const filePath of entry.filePaths) {
-          const filename = filePath.split(/[\\/]/).pop() || filePath
-          let content = ''
-          if (isTauri.value) {
-            try {
-              const { invoke } = await import('@tauri-apps/api/core')
-              content = await invoke<string>('read_file_content', { path: filePath })
-            } catch {
-              continue // File might have been deleted or moved
-            }
-          } else {
-            content = `// Restored file: ${filename}\n`
-          }
+        const restoredFiles = (
+          await Promise.all(
+            (entry.filePaths as string[]).map(async (filePath): Promise<OpenFileItem | null> => {
+              const filename = filePath.split(/[\\/]/).pop() || filePath
+              let content = ''
+              if (isTauri.value) {
+                try {
+                  const { invoke } = await import('@tauri-apps/api/core')
+                  content = await invoke<string>('read_file_content', { path: filePath })
+                } catch {
+                  return null
+                }
+              } else {
+                content = `// Restored file: ${filename}\n`
+              }
 
-          restoredFiles.push({
-            id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-            name: filename,
-            path: filePath,
-            content,
-            originalContent: content,
-            isDirty: false
-          })
-        }
+              return {
+                id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+                name: filename,
+                path: filePath,
+                content,
+                originalContent: content,
+                isDirty: false
+              }
+            })
+          )
+        ).filter((item): item is OpenFileItem => item !== null)
 
         const activeFound = restoredFiles.find(f => f.path === entry.activePath)
         const secondaryFound = restoredFiles.find(f => f.path === entry.secondaryPath)
@@ -531,8 +539,6 @@ export const useEditorStore = () => {
     saveEditorSession()
   }
 
-  let scratchpadCounter = 1
-
   const createScratchpadFile = (initialContent = '', defaultName?: string): OpenFileItem => {
     lastFocusedPane.value = 'editor'
     if (viewportMode.value === 'terminal-full') {
@@ -566,8 +572,6 @@ export const useEditorStore = () => {
     return newItem
   }
 
-  let lastReloadTime = 0
-
   // Auto-reload non-dirty files from disk if modified externally
   const reloadOpenFilesFromDisk = async (force = false) => {
     if (!isTauri.value || openFiles.value.length === 0) return
@@ -577,9 +581,14 @@ export const useEditorStore = () => {
 
     try {
       const { invoke } = await import('@tauri-apps/api/core')
+      const candidates = openFiles.value.filter(
+        f => !f.isDirty && !f.isDiff && !f.isScratchpad && f.path
+      )
+      if (candidates.length === 0) return
+
       let anyUpdated = false
-      for (const file of openFiles.value) {
-        if (!file.isDirty && !file.isDiff && !file.isScratchpad && file.path) {
+      await Promise.all(
+        candidates.map(async (file) => {
           try {
             const diskContent = await invoke<string>('read_file_content', { path: file.path })
             if (diskContent !== file.content) {
@@ -591,8 +600,8 @@ export const useEditorStore = () => {
           } catch {
             // File might have been deleted or inaccessible
           }
-        }
-      }
+        })
+      )
       if (anyUpdated) {
         editorNotification.value = 'File disinkronkan dengan disk'
         setTimeout(() => {
@@ -726,8 +735,6 @@ export const useEditorStore = () => {
       editorNotification.value = null
     }, 2000)
   }
-
-  const autoSaveTimers = new Map<string, any>()
 
   const handleFocusLoss = async () => {
     const { settings } = useSettingsStore()
@@ -902,7 +909,7 @@ export const useEditorStore = () => {
     if (prevFile) activeFileId.value = prevFile.id
   }
 
-  const editorCursorPos = ref({ line: 1, column: 1 })
+  const editorCursorPos = useState('editor-cursor-pos', () => ({ line: 1, column: 1 }))
 
   const moveFileTab = (fromIndex: number, toIndex: number) => {
     if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return
@@ -915,13 +922,15 @@ export const useEditorStore = () => {
     }
   }
 
-  const activeLineBlame = ref<{ commit: string; author: string; date: string; summary: string } | null>(null)
-  let blameTimer: any = null
+  const activeLineBlame = useState<{ commit: string; author: string; date: string; summary: string } | null>(
+    'editor-active-line-blame',
+    () => null
+  )
 
   const fetchLineBlame = () => {
     if (blameTimer) clearTimeout(blameTimer)
     blameTimer = setTimeout(async () => {
-      if (!isTauri.value || !activeFile.value || activeFile.value.isDiff) {
+      if (!isTauri.value || !isEditorVisible.value || !activeFile.value || activeFile.value.isDiff || activeFile.value.isScratchpad) {
         activeLineBlame.value = null
         return
       }
@@ -942,12 +951,15 @@ export const useEditorStore = () => {
       } catch {
         activeLineBlame.value = null
       }
-    }, 200)
+    }, 250)
   }
 
-  watch([() => editorCursorPos.value.line, activeFileId], () => {
-    fetchLineBlame()
-  })
+  if (!isBlameWatcherRegistered) {
+    isBlameWatcherRegistered = true
+    watch([() => editorCursorPos.value.line, activeFileId], () => {
+      fetchLineBlame()
+    })
+  }
 
   const updateFilePath = (oldPath: string, newPath: string) => {
     const normOld = oldPath.replace(/\\/g, '/')
@@ -971,7 +983,9 @@ export const useEditorStore = () => {
   const copyRelativePath = async (filePath: string) => {
     const root = (activeWorkstation.value.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
     const norm = filePath.replace(/\\/g, '/')
-    const rel = (root && norm.startsWith(root)) ? norm.substring(root.length).replace(/^\/+/, '') : filePath
+    const rel = (root && norm.toLowerCase().startsWith(`${root.toLowerCase()}/`))
+      ? norm.substring(root.length + 1)
+      : filePath
     await navigator.clipboard.writeText(rel)
     editorNotification.value = `Disalin: ${rel}`
     setTimeout(() => { editorNotification.value = null }, 2000)

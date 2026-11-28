@@ -417,23 +417,17 @@ const onFileSaved = () => {
   refreshGitStatus()
 }
 
-const onWindowFocus = () => {
-  refreshGitStatus()
-}
-
 onMounted(() => {
   loadRecentProjects()
   window.addEventListener('click', closeTreeContextMenu)
   window.addEventListener('keydown', handleTreeKeydown)
   window.addEventListener('mytermin-file-saved', onFileSaved)
-  window.addEventListener('focus', onWindowFocus)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeTreeContextMenu)
   window.removeEventListener('keydown', handleTreeKeydown)
   window.removeEventListener('mytermin-file-saved', onFileSaved)
-  window.removeEventListener('focus', onWindowFocus)
 })
 
 let lastLoadedFolder = ''

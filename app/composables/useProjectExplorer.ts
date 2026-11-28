@@ -46,9 +46,10 @@ export interface FileClipboardItem {
 const RECENT_PROJECTS_KEY = 'mytermin_recent_projects_v1'
 const EXPANDED_FOLDERS_STORAGE_KEY = 'mytermin_expanded_folders_v1'
 
-// Modul-level singleton agar polling Git tidak berlipat ganda
+// Modul-level singleton agar polling Git & timer simpan workspace tidak berlipat ganda
 let isRefreshingGit = false
 let gitPollInterval: any = null
+let saveWorkspaceDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
 export const useProjectExplorer = () => {
   const { isTauri, writePty } = useTauriPty()
@@ -100,8 +101,6 @@ export const useProjectExplorer = () => {
       console.warn('Gagal menyimpan expanded folders ke localStorage:', e)
     }
   }
-
-  let saveWorkspaceDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
   const saveExpandedFolders = (rootPath: string) => {
     if (!rootPath) return
@@ -323,11 +322,12 @@ export const useProjectExplorer = () => {
         const { invoke } = await import('@tauri-apps/api/core')
         const entries = await invoke<FileEntry[]>('read_directory', { path: dirPath })
 
-        const root = (activeWorkstation.value.folderPath || '').replace(/\\/g, '/')
+        const root = (activeWorkstation.value.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
+        const rootLower = root.toLowerCase()
         return entries.map((entry) => {
           const entryNorm = entry.path.replace(/\\/g, '/')
-          const rel = entryNorm.startsWith(root)
-            ? entryNorm.substring(root.length).replace(/^\/+/, '')
+          const rel = root && entryNorm.toLowerCase().startsWith(`${rootLower}/`)
+            ? entryNorm.substring(root.length + 1)
             : entry.name
           return {
             ...entry,
@@ -866,13 +866,14 @@ export const useProjectExplorer = () => {
     }
 
     let counter = 1
-    while (true) {
+    while (counter < 1000) {
       const candidateName = `${stem} copy${counter > 1 ? ` ${counter}` : ''}${ext}`
       targetPath = `${parentDir.replace(/[\\/]+$/, '')}${sep}${candidateName}`
       const candidateExists = await checkPathExists(targetPath)
       if (!candidateExists) return targetPath
       counter++
     }
+    return `${parentDir.replace(/[\\/]+$/, '')}${sep}${stem}_${Date.now()}${ext}`
   }
 
   // Clipboard operations

@@ -1,6 +1,7 @@
 import * as monaco from 'monaco-editor'
 
 const registeredExtraLibs = new Map<string, monaco.IDisposable>()
+const missingImportCache = new Set<string>()
 let isDefaultsInitialized = false
 let lastLoadedProjectRoot = ''
 let lastLoadedTsConfigSummary = 'default (bundler / ESNext)'
@@ -150,9 +151,13 @@ export function initTypeScriptDefaults() {
 /**
  * Baca dan terapkan compilerOptions dari tsconfig.json / jsconfig.json pada folder proyek
  */
-export async function syncTsConfig(projectRoot?: string): Promise<{ found: boolean; info: string }> {
+export async function syncTsConfig(projectRoot?: string, force = false): Promise<{ found: boolean; info: string }> {
   if (typeof window === 'undefined' || typeof monaco === 'undefined' || !projectRoot) {
     return { found: false, info: 'Folder project tidak tersedia' }
+  }
+
+  if (!force && lastLoadedProjectRoot === projectRoot) {
+    return { found: true, info: lastLoadedTsConfigSummary }
   }
 
   initTypeScriptDefaults()
@@ -278,8 +283,12 @@ export async function resolveFileImports(
 
   try {
     const { invoke } = await import('@tauri-apps/api/core')
+    const tasks = matchedImports.map(async (specifier) => {
+      // Lewati aset/SFC non-TS agar tidak memicu 9× probe gagal per import
+      if (/\.(vue|svelte|css|scss|less|sass|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|json)$/i.test(specifier)) {
+        return 0
+      }
 
-    for (const specifier of matchedImports) {
       let candidateBase = ''
       if (specifier.startsWith('.')) {
         candidateBase = `${currentDir}\\${specifier.replace(/^[./\\]+/, '').replace(/\//g, '\\')}`
@@ -288,15 +297,15 @@ export async function resolveFileImports(
         candidateBase = `${root}\\${specifier.substring(2).replace(/\//g, '\\')}`
       }
 
-      if (!candidateBase) continue
+      if (!candidateBase) return 0
 
       for (const ext of exts) {
         const fullCandidate = `${candidateBase}${ext}`
+        if (missingImportCache.has(fullCandidate)) continue
         const fileUriStr = monaco.Uri.file(fullCandidate).toString()
 
         if (monaco.editor.getModel(monaco.Uri.file(fullCandidate)) || registeredExtraLibs.has(fileUriStr)) {
-          resolvedCount++
-          break
+          return 1
         }
 
         try {
@@ -310,14 +319,18 @@ export async function resolveFileImports(
             if (ts.javascriptDefaults && typeof ts.javascriptDefaults.addExtraLib === 'function') {
               ts.javascriptDefaults.addExtraLib(fileContent, fileUriStr)
             }
-            resolvedCount++
-            break
+            return 1
           }
         } catch {
-          // Lanjut ke kandidat ekstensi berikutnya
+          if (missingImportCache.size > 500) missingImportCache.clear()
+          missingImportCache.add(fullCandidate)
         }
       }
-    }
+      return 0
+    })
+
+    const counts = await Promise.all(tasks)
+    resolvedCount = counts.reduce((acc, n) => acc + n, 0)
   } catch {
     // Abaikan kegagalan invoke
   }
@@ -354,11 +367,12 @@ export async function restartTypeScriptServer(
       }
     }
     registeredExtraLibs.clear()
+    missingImportCache.clear()
 
     // 2. Sinkronkan tsconfig.json dari project root
     let configMsg = ''
     if (projectRoot) {
-      const tsSync = await syncTsConfig(projectRoot)
+      const tsSync = await syncTsConfig(projectRoot, true)
       configMsg = tsSync.info
     }
 

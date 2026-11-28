@@ -41,6 +41,7 @@ let diffEditor: monaco.editor.IStandaloneDiffEditor | null = null
 let originalModel: monaco.editor.ITextModel | null = null
 let modifiedModel: monaco.editor.ITextModel | null = null
 let resizeObserver: ResizeObserver | null = null
+let layoutRafId: number | null = null
 
 let oldOriginalDecorationIds: string[] = []
 let oldModifiedDecorationIds: string[] = []
@@ -422,7 +423,11 @@ onMounted(() => {
   })
 
   resizeObserver = new ResizeObserver(() => {
-    diffEditor?.layout()
+    if (layoutRafId !== null) return
+    layoutRafId = requestAnimationFrame(() => {
+      layoutRafId = null
+      diffEditor?.layout()
+    })
   })
   resizeObserver.observe(containerRef.value)
 })
@@ -466,6 +471,10 @@ watch(
 
 onBeforeUnmount(() => {
   clearHunkWidgets()
+  if (layoutRafId !== null) {
+    cancelAnimationFrame(layoutRafId)
+    layoutRafId = null
+  }
   if (diffDebounceTimer) {
     clearTimeout(diffDebounceTimer)
     diffDebounceTimer = null

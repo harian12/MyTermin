@@ -165,16 +165,23 @@ const handleDrop = async (e: DragEvent) => {
   }
 }
 
+onBeforeUnmount(() => {
+  if (dragOverTimer) {
+    clearTimeout(dragOverTimer)
+    dragOverTimer = null
+  }
+})
+
 const currentGitStatus = computed(() => {
   const root = (props.rootPath || activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
   const entryNorm = props.entry.path.replace(/\\/g, '/')
-  
+
   if (!root) return props.entry.gitStatus
-  
-  const rel = entryNorm.startsWith(root)
-    ? entryNorm.substring(root.length).replace(/^\/+/, '')
+
+  const rel = entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+    ? entryNorm.substring(root.length + 1)
     : props.entry.name
-    
+
   return gitStatusMap.value[rel] || props.entry.gitStatus
 })
 
@@ -183,10 +190,10 @@ const folderHasGitChanges = computed(() => {
   const root = (props.rootPath || activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
   const entryNorm = props.entry.path.replace(/\\/g, '/')
   if (!root) return false
-  const rel = entryNorm.startsWith(root)
-    ? entryNorm.substring(root.length).replace(/^\/+/, '')
+  const rel = entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+    ? entryNorm.substring(root.length + 1)
     : props.entry.name
-  
+
   const prefix = rel + '/'
   return Object.keys(gitStatusMap.value).some((k) => k.startsWith(prefix))
 })

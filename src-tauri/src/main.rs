@@ -10,8 +10,18 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
 
+async fn run_blocking<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
+}
+
 #[tauri::command]
-fn create_pty(
+async fn create_pty(
     app: AppHandle,
     state: State<'_, PtyManager>,
     id: String,
@@ -22,7 +32,8 @@ fn create_pty(
     env: Option<HashMap<String, String>>,
     shell_integration: Option<bool>,
 ) -> Result<(), String> {
-    state.spawn_pty(app, id, shell, cwd, cols, rows, env, shell_integration)
+    let manager = state.inner().clone();
+    run_blocking(move || manager.spawn_pty(app, id, shell, cwd, cols, rows, env, shell_integration)).await
 }
 
 #[tauri::command]
@@ -36,24 +47,30 @@ fn resize_pty(state: State<'_, PtyManager>, id: String, cols: u16, rows: u16) ->
 }
 
 #[tauri::command]
-fn kill_pty(state: State<'_, PtyManager>, id: String) -> Result<(), String> {
-    state.kill_pty(&id)
+async fn kill_pty(state: State<'_, PtyManager>, id: String) -> Result<(), String> {
+    let manager = state.inner().clone();
+    run_blocking(move || manager.kill_pty(&id)).await
 }
 
 #[tauri::command]
-fn kill_all_ptys(state: State<'_, PtyManager>) -> Result<(), String> {
-    state.kill_all();
-    Ok(())
+async fn kill_all_ptys(state: State<'_, PtyManager>) -> Result<(), String> {
+    let manager = state.inner().clone();
+    run_blocking(move || {
+        manager.kill_all();
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-fn get_all_pty_stats(state: State<'_, PtyManager>) -> HashMap<String, PtyStats> {
-    state.get_all_stats()
+async fn get_all_pty_stats(state: State<'_, PtyManager>) -> Result<HashMap<String, PtyStats>, String> {
+    let manager = state.inner().clone();
+    run_blocking(move || Ok(manager.get_all_stats())).await
 }
 
 #[tauri::command]
-fn get_pty_cwd(state: State<'_, PtyManager>, id: String) -> Option<String> {
-    state.get_session_cwd(&id)
+async fn get_pty_cwd(state: State<'_, PtyManager>, id: String) -> Result<Option<String>, String> {
+    let manager = state.inner().clone();
+    run_blocking(move || Ok(manager.get_session_cwd(&id))).await
 }
 
 #[tauri::command]
@@ -62,66 +79,68 @@ fn set_pty_cwd(state: State<'_, PtyManager>, id: String, cwd: String) {
 }
 
 #[tauri::command]
-fn get_available_shells() -> Vec<ShellInfo> {
-    let mut shells = Vec::new();
+async fn get_available_shells() -> Result<Vec<ShellInfo>, String> {
+    run_blocking(|| {
+        let mut shells = Vec::new();
 
-    if cfg!(target_os = "windows") {
-        // PowerShell 7 (pwsh)
-        if Path::new("C:\\Program Files\\PowerShell\\7\\pwsh.exe").exists() {
+        if cfg!(target_os = "windows") {
+            // PowerShell 7 (pwsh)
+            if Path::new("C:\\Program Files\\PowerShell\\7\\pwsh.exe").exists() {
+                shells.push(ShellInfo {
+                    name: "PowerShell 7".into(),
+                    path: "C:\\Program Files\\PowerShell\\7\\pwsh.exe".into(),
+                    icon: "powershell".into(),
+                });
+            }
+            // Windows PowerShell (5.1)
             shells.push(ShellInfo {
-                name: "PowerShell 7".into(),
-                path: "C:\\Program Files\\PowerShell\\7\\pwsh.exe".into(),
+                name: "Windows PowerShell".into(),
+                path: "powershell.exe".into(),
                 icon: "powershell".into(),
             });
-        }
-        // Windows PowerShell (5.1)
-        shells.push(ShellInfo {
-            name: "Windows PowerShell".into(),
-            path: "powershell.exe".into(),
-            icon: "powershell".into(),
-        });
-        // Command Prompt
-        shells.push(ShellInfo {
-            name: "Command Prompt".into(),
-            path: "cmd.exe".into(),
-            icon: "terminal".into(),
-        });
-        // Git Bash
-        if Path::new("C:\\Program Files\\Git\\bin\\bash.exe").exists() {
+            // Command Prompt
             shells.push(ShellInfo {
-                name: "Git Bash".into(),
-                path: "C:\\Program Files\\Git\\bin\\bash.exe".into(),
-                icon: "git".into(),
+                name: "Command Prompt".into(),
+                path: "cmd.exe".into(),
+                icon: "terminal".into(),
             });
-        }
-        // WSL
-        shells.push(ShellInfo {
-            name: "WSL (Default)".into(),
-            path: "wsl.exe".into(),
-            icon: "linux".into(),
-        });
-        // Distro WSL terinstall sebagai pilihan shell terpisah
-        for distro in list_wsl_distros() {
+            // Git Bash
+            if Path::new("C:\\Program Files\\Git\\bin\\bash.exe").exists() {
+                shells.push(ShellInfo {
+                    name: "Git Bash".into(),
+                    path: "C:\\Program Files\\Git\\bin\\bash.exe".into(),
+                    icon: "git".into(),
+                });
+            }
+            // WSL
             shells.push(ShellInfo {
-                name: format!("WSL: {}", distro),
-                path: format!("wsl.exe -d {}", distro),
+                name: "WSL (Default)".into(),
+                path: "wsl.exe".into(),
                 icon: "linux".into(),
             });
+            // Distro WSL terinstall sebagai pilihan shell terpisah
+            for distro in list_wsl_distros() {
+                shells.push(ShellInfo {
+                    name: format!("WSL: {}", distro),
+                    path: format!("wsl.exe -d {}", distro),
+                    icon: "linux".into(),
+                });
+            }
+        } else {
+            shells.push(ShellInfo {
+                name: "Bash".into(),
+                path: "/bin/bash".into(),
+                icon: "terminal".into(),
+            });
+            shells.push(ShellInfo {
+                name: "Zsh".into(),
+                path: "/bin/zsh".into(),
+                icon: "terminal".into(),
+            });
         }
-    } else {
-        shells.push(ShellInfo {
-            name: "Bash".into(),
-            path: "/bin/bash".into(),
-            icon: "terminal".into(),
-        });
-        shells.push(ShellInfo {
-            name: "Zsh".into(),
-            path: "/bin/zsh".into(),
-            icon: "terminal".into(),
-        });
-    }
 
-    shells
+        Ok(shells)
+    }).await
 }
 
 #[tauri::command]
@@ -174,48 +193,50 @@ fn get_clipboard_files() -> Vec<String> {
 }
 
 #[tauri::command]
-fn paste_from_clipboard(state: State<'_, PtyManager>, id: String) -> Result<(), String> {
-    // OpenCode membaca attachment dari bracketed paste, bukan input PTY biasa.
-    let bracketed_paste = |content: &str| format!("\x1b[200~{}\x1b[201~", content);
+async fn paste_from_clipboard(state: State<'_, PtyManager>, id: String) -> Result<(), String> {
+    let manager = state.inner().clone();
+    run_blocking(move || {
+        // OpenCode membaca attachment dari bracketed paste, bukan input PTY biasa.
+        let bracketed_paste = |content: &str| format!("\x1b[200~{}\x1b[201~", content);
 
-    // 1. File/folder dari File Explorer: kirim path dalam bracketed paste.
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(_clip) = clipboard_win::Clipboard::new() {
-            let files: Vec<String> = clipboard_win::get_clipboard(clipboard_win::formats::FileList)
-                .unwrap_or_default();
-            if !files.is_empty() {
-                let quoted: Vec<String> = files.iter().map(|f| format!("\"{}\"", f)).collect();
-                let joined = format!("{} ", quoted.join(" "));
-                let payload = bracketed_paste(&joined);
-                return state.write_pty(&id, &payload);
+        // 1. File/folder dari File Explorer: kirim path dalam bracketed paste.
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(_clip) = clipboard_win::Clipboard::new() {
+                let files: Vec<String> = clipboard_win::get_clipboard(clipboard_win::formats::FileList)
+                    .unwrap_or_default();
+                if !files.is_empty() {
+                    let quoted: Vec<String> = files.iter().map(|f| format!("\"{}\"", f)).collect();
+                    let joined = format!("{} ", quoted.join(" "));
+                    let payload = bracketed_paste(&joined);
+                    return manager.write_pty(&id, &payload);
+                }
             }
         }
-    }
 
-    // 2. Image clipboard: empty bracketed paste membuat OpenCode membaca image
-    // langsung dari clipboard Windows dan membuat [Image 1]. Tidak ada file temp.
-    if clipboard_has_image() {
-        let payload = bracketed_paste("");
-        return state.write_pty(&id, &payload);
-    }
-
-    // 3. Jika bukan file/image, kirim teks biasa.
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    if let Ok(text) = clipboard.get_text() {
-        if !text.is_empty() {
-            let trimmed = text.trim();
-            // Jika teks berupa path Windows dengan spasi, bungkus tanda kutip
-            if (trimmed.starts_with("C:\\") || trimmed.starts_with("D:\\") || trimmed.starts_with("E:\\")) && trimmed.contains(' ') && !trimmed.starts_with('"') {
-                let quoted = format!("\"{}\" ", trimmed);
-                return state.write_pty(&id, &quoted);
-            }
-            let payload = bracketed_paste(&text);
-            return state.write_pty(&id, &payload);
+        // 2. Image clipboard: empty bracketed paste membuat OpenCode membaca image
+        // langsung dari clipboard Windows dan membuat [Image 1]. Tidak ada file temp.
+        if clipboard_has_image() {
+            let payload = bracketed_paste("");
+            return manager.write_pty(&id, &payload);
         }
-    }
 
-    Ok(())
+        // 3. Jika bukan file/image, kirim teks biasa.
+        let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        if let Ok(text) = clipboard.get_text() {
+            if !text.is_empty() {
+                let trimmed = text.trim();
+                if (trimmed.starts_with("C:\\") || trimmed.starts_with("D:\\") || trimmed.starts_with("E:\\")) && trimmed.contains(' ') && !trimmed.starts_with('"') {
+                    let quoted = format!("\"{}\" ", trimmed);
+                    return manager.write_pty(&id, &quoted);
+                }
+                let payload = bracketed_paste(&text);
+                return manager.write_pty(&id, &payload);
+            }
+        }
+
+        Ok(())
+    }).await
 }
 
 fn clipboard_has_image() -> bool {
@@ -243,70 +264,76 @@ async fn pick_folder() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn read_directory(path: String) -> Result<Vec<FileEntry>, String> {
-    let p = Path::new(&path);
-    if !p.exists() || !p.is_dir() {
-        return Err("Direktori tidak ditemukan".into());
-    }
-
-    let read_res = std::fs::read_dir(p).map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-
-    for entry in read_res.flatten() {
-        let file_type = entry.file_type().ok();
-        let is_dir = file_type.map(|ft| ft.is_dir()).unwrap_or(false);
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        let size = if !is_dir {
-            entry.metadata().ok().map(|m| m.len())
-        } else {
-            None
-        };
-
-        entries.push(FileEntry {
-            name,
-            path: entry.path().to_string_lossy().to_string(),
-            is_dir,
-            size,
-        });
-    }
-
-    entries.sort_by(|a, b| {
-        if a.is_dir && !b.is_dir {
-            std::cmp::Ordering::Less
-        } else if !a.is_dir && b.is_dir {
-            std::cmp::Ordering::Greater
-        } else {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+async fn read_directory(path: String) -> Result<Vec<FileEntry>, String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if !p.exists() || !p.is_dir() {
+            return Err("Direktori tidak ditemukan".into());
         }
-    });
 
-    Ok(entries)
+        let read_res = std::fs::read_dir(p).map_err(|e| e.to_string())?;
+        let mut entries = Vec::new();
+
+        for entry in read_res.flatten() {
+            let file_type = entry.file_type().ok();
+            let is_dir = file_type.map(|ft| ft.is_dir()).unwrap_or(false);
+            let name = entry.file_name().to_string_lossy().to_string();
+
+            let size = if !is_dir {
+                entry.metadata().ok().map(|m| m.len())
+            } else {
+                None
+            };
+
+            entries.push(FileEntry {
+                name,
+                path: entry.path().to_string_lossy().to_string(),
+                is_dir,
+                size,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            if a.is_dir && !b.is_dir {
+                std::cmp::Ordering::Less
+            } else if !a.is_dir && b.is_dir {
+                std::cmp::Ordering::Greater
+            } else {
+                a.name.to_lowercase().cmp(&b.name.to_lowercase())
+            }
+        });
+
+        Ok(entries)
+    }).await
 }
 
 #[tauri::command]
-fn read_file_content(path: String) -> Result<String, String> {
-    let p = Path::new(&path);
-    if !p.exists() || p.is_dir() {
-        return Err("File tidak ditemukan atau berupa folder".into());
-    }
+async fn read_file_content(path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if !p.exists() || p.is_dir() {
+            return Err("File tidak ditemukan atau berupa folder".into());
+        }
 
-    let metadata = std::fs::metadata(p).map_err(|e| e.to_string())?;
-    if metadata.len() > 5 * 1024 * 1024 {
-        return Err("Ukuran file terlalu besar (> 5MB)".into());
-    }
+        let metadata = std::fs::metadata(p).map_err(|e| e.to_string())?;
+        if metadata.len() > 5 * 1024 * 1024 {
+            return Err("Ukuran file terlalu besar (> 5MB)".into());
+        }
 
-    std::fs::read_to_string(p).map_err(|e| format!("Gagal membaca file: {}", e))
+        std::fs::read_to_string(p).map_err(|e| format!("Gagal membaca file: {}", e))
+    }).await
 }
 
 #[tauri::command]
-fn save_file_content(path: String, content: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if p.is_dir() {
-        return Err("Path target berupa folder".into());
-    }
+async fn save_file_content(path: String, content: String) -> Result<(), String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if p.is_dir() {
+            return Err("Path target berupa folder".into());
+        }
 
-    std::fs::write(p, content).map_err(|e| format!("Gagal menyimpan file: {}", e))
+        std::fs::write(p, content).map_err(|e| format!("Gagal menyimpan file: {}", e))
+    }).await
 }
 
 #[tauri::command]
@@ -382,29 +409,31 @@ fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result
 }
 
 #[tauri::command]
-fn copy_path(src: String, dst: String) -> Result<(), String> {
-    let src_p = Path::new(&src);
-    let dst_p = Path::new(&dst);
-    if !src_p.exists() {
-        return Err("Path sumber tidak ditemukan".into());
-    }
-    if dst_p.exists() {
-        return Err("Path tujuan sudah ada".into());
-    }
-    if src_p.is_dir() && dst_p.starts_with(src_p) {
-        return Err("Tidak dapat menyalin folder ke dalam dirinya sendiri".into());
-    }
-    if let Some(parent) = dst_p.parent() {
-        if !parent.exists() {
-            let _ = std::fs::create_dir_all(parent);
+async fn copy_path(src: String, dst: String) -> Result<(), String> {
+    run_blocking(move || {
+        let src_p = Path::new(&src);
+        let dst_p = Path::new(&dst);
+        if !src_p.exists() {
+            return Err("Path sumber tidak ditemukan".into());
         }
-    }
-    if src_p.is_dir() {
-        copy_dir_all(src_p, dst_p).map_err(|e| format!("Gagal menyalin folder: {}", e))
-    } else {
-        std::fs::copy(src_p, dst_p).map_err(|e| format!("Gagal menyalin file: {}", e))?;
-        Ok(())
-    }
+        if dst_p.exists() {
+            return Err("Path tujuan sudah ada".into());
+        }
+        if src_p.is_dir() && dst_p.starts_with(src_p) {
+            return Err("Tidak dapat menyalin folder ke dalam dirinya sendiri".into());
+        }
+        if let Some(parent) = dst_p.parent() {
+            if !parent.exists() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if src_p.is_dir() {
+            copy_dir_all(src_p, dst_p).map_err(|e| format!("Gagal menyalin folder: {}", e))
+        } else {
+            std::fs::copy(src_p, dst_p).map_err(|e| format!("Gagal menyalin file: {}", e))?;
+            Ok(())
+        }
+    }).await
 }
 
 #[tauri::command]
@@ -413,77 +442,81 @@ fn path_exists(path: String) -> bool {
 }
 
 #[tauri::command]
-fn delete_path(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if !p.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    if let Ok(metadata) = std::fs::metadata(p) {
-        let mut perms = metadata.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = std::fs::set_permissions(p, perms);
+async fn delete_path(path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if !p.exists() {
+            return Err("Path tidak ditemukan".into());
         }
-    }
-    if p.is_dir() {
-        std::fs::remove_dir_all(p).map_err(|e| format!("Gagal menghapus folder: {}", e))
-    } else {
-        std::fs::remove_file(p).map_err(|e| format!("Gagal menghapus file: {}", e))
-    }
+        if let Ok(metadata) = std::fs::metadata(p) {
+            let mut perms = metadata.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(p, perms);
+            }
+        }
+        if p.is_dir() {
+            std::fs::remove_dir_all(p).map_err(|e| format!("Gagal menghapus folder: {}", e))
+        } else {
+            std::fs::remove_file(p).map_err(|e| format!("Gagal menghapus file: {}", e))
+        }
+    }).await
 }
 
 #[tauri::command]
-fn list_all_files(root_path: String, max_files: Option<usize>) -> Result<Vec<String>, String> {
-    let root = Path::new(&root_path);
-    if !root.exists() || !root.is_dir() {
-        return Err("Root folder tidak valid".into());
-    }
-
-    let max_limit = max_files.unwrap_or(3000);
-    let mut results = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-
-    let ignored_names: std::collections::HashSet<&str> = [
-        ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode",
-    ].into_iter().collect();
-
-    while let Some(dir) = stack.pop() {
-        if results.len() >= max_limit {
-            break;
+async fn list_all_files(root_path: String, max_files: Option<usize>) -> Result<Vec<String>, String> {
+    run_blocking(move || {
+        let root = Path::new(&root_path);
+        if !root.exists() || !root.is_dir() {
+            return Err("Root folder tidak valid".into());
         }
 
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if let Ok(ft) = entry.file_type() {
-                    if ft.is_symlink() {
+        let max_limit = max_files.unwrap_or(3000);
+        let mut results = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+
+        let ignored_names: std::collections::HashSet<&str> = [
+            ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode",
+        ].into_iter().collect();
+
+        while let Some(dir) = stack.pop() {
+            if results.len() >= max_limit {
+                break;
+            }
+
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if let Ok(ft) = entry.file_type() {
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                    }
+
+                    let path = entry.path();
+                    let file_name = entry.file_name();
+                    let name_str = file_name.to_string_lossy();
+
+                    if ignored_names.contains(name_str.as_ref()) {
                         continue;
                     }
-                }
 
-                let path = entry.path();
-                let file_name = entry.file_name();
-                let name_str = file_name.to_string_lossy();
-
-                if ignored_names.contains(name_str.as_ref()) {
-                    continue;
-                }
-
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        results.push(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                    if results.len() >= max_limit {
-                        break;
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.is_file() {
+                        if let Ok(rel) = path.strip_prefix(root) {
+                            results.push(rel.to_string_lossy().replace('\\', "/"));
+                        }
+                        if results.len() >= max_limit {
+                            break;
+                        }
                     }
                 }
             }
         }
-    }
 
-    results.sort();
-    Ok(results)
+        results.sort();
+        Ok(results)
+    }).await
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -580,98 +613,97 @@ struct GitStatusOverview {
     untracked: Vec<GitFileEntry>,
 }
 
-#[tauri::command]
-fn get_git_status_overview(repo_path: String) -> Result<GitStatusOverview, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-
-    let mut branch_cmd = std::process::Command::new("git");
-    branch_cmd.arg("branch").arg("--show-current").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        branch_cmd.creation_flags(0x08000000);
-    }
-    let branch_out = branch_cmd.output().map_err(|e| e.to_string())?;
-    let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
-
-    let mut status_cmd = std::process::Command::new("git");
-    status_cmd.arg("status").arg("--porcelain=v1").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        status_cmd.creation_flags(0x08000000);
-    }
-    let status_out = status_cmd.output().map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&status_out.stdout);
-
-    let mut staged = Vec::new();
-    let mut unstaged = Vec::new();
-    let mut untracked = Vec::new();
-
-    for line in text.lines() {
-        if line.len() < 3 {
-            continue;
-        }
-        let x = line.chars().next().unwrap_or(' ');
-        let y = line.chars().nth(1).unwrap_or(' ');
-        let file_path = line[3..].trim().trim_matches('"').replace('\\', "/");
-        let name = file_path.split('/').last().unwrap_or(&file_path).to_string();
-
-        if x == '?' && y == '?' {
-            untracked.push(GitFileEntry {
-                path: file_path.clone(),
-                name: name.clone(),
-                status: "?".into(),
-                is_staged: false,
-                is_untracked: true,
-            });
-        } else {
-            if x != ' ' {
-                staged.push(GitFileEntry {
-                    path: file_path.clone(),
-                    name: name.clone(),
-                    status: x.to_string(),
-                    is_staged: true,
-                    is_untracked: false,
-                });
-            }
-            if y != ' ' {
-                unstaged.push(GitFileEntry {
-                    path: file_path.clone(),
-                    name: name.clone(),
-                    status: y.to_string(),
-                    is_staged: false,
-                    is_untracked: false,
-                });
-            }
-        }
-    }
-
-    Ok(GitStatusOverview {
-        branch,
-        staged,
-        unstaged,
-        untracked,
-    })
-}
-
-#[tauri::command]
-fn git_get_file_head(repo_path: String, rel_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let norm_path = rel_path.replace('\\', "/");
+fn new_git_cmd(root: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
-    cmd.arg("show").arg(format!("HEAD:{}", norm_path)).current_dir(root);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .current_dir(root);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
+    cmd
+}
+
+#[tauri::command]
+async fn get_git_status_overview(repo_path: String) -> Result<GitStatusOverview, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+
+        let mut branch_cmd = new_git_cmd(root);
+        branch_cmd.args(["branch", "--show-current"]);
+        let branch_out = branch_cmd.output().map_err(|e| e.to_string())?;
+        let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+
+        let mut status_cmd = new_git_cmd(root);
+        status_cmd.args(["-c", "core.quotepath=false", "status", "--porcelain=v1"]);
+        let status_out = status_cmd.output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&status_out.stdout);
+
+        let mut staged = Vec::new();
+        let mut unstaged = Vec::new();
+        let mut untracked = Vec::new();
+
+        for line in text.lines() {
+            if line.len() < 3 {
+                continue;
+            }
+            let x = line.chars().next().unwrap_or(' ');
+            let y = line.chars().nth(1).unwrap_or(' ');
+            let file_path = line[3..].trim().trim_matches('"').replace('\\', "/");
+            let name = file_path.split('/').last().unwrap_or(&file_path).to_string();
+
+            if x == '?' && y == '?' {
+                untracked.push(GitFileEntry {
+                    path: file_path.clone(),
+                    name: name.clone(),
+                    status: "?".into(),
+                    is_staged: false,
+                    is_untracked: true,
+                });
+            } else {
+                if x != ' ' {
+                    staged.push(GitFileEntry {
+                        path: file_path.clone(),
+                        name: name.clone(),
+                        status: x.to_string(),
+                        is_staged: true,
+                        is_untracked: false,
+                    });
+                }
+                if y != ' ' {
+                    unstaged.push(GitFileEntry {
+                        path: file_path.clone(),
+                        name: name.clone(),
+                        status: y.to_string(),
+                        is_staged: false,
+                        is_untracked: false,
+                    });
+                }
+            }
+        }
+
+        Ok(GitStatusOverview {
+            branch,
+            staged,
+            unstaged,
+            untracked,
+        })
+    }).await
+}
+
+fn git_get_file_head_sync(repo_path: &str, rel_path: &str) -> Result<String, String> {
+    let root = Path::new(repo_path);
+    if !root.exists() {
+        return Err("Path tidak ditemukan".into());
+    }
+    let norm_path = rel_path.replace('\\', "/");
+    let mut cmd = new_git_cmd(root);
+    cmd.arg("show").arg(format!("HEAD:{}", norm_path));
     let output = cmd.output().map_err(|e| format!("Git show error: {}", e))?;
     if !output.status.success() {
         return Ok("".into());
@@ -680,950 +712,803 @@ fn git_get_file_head(repo_path: String, rel_path: String) -> Result<String, Stri
 }
 
 #[tauri::command]
-fn git_get_file_index(repo_path: String, rel_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let norm_path = rel_path.replace('\\', "/");
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("show").arg(format!(":{}", norm_path)).current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| format!("Git show index error: {}", e))?;
-    if !output.status.success() {
-        return git_get_file_head(repo_path, rel_path);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+async fn git_get_file_head(repo_path: String, rel_path: String) -> Result<String, String> {
+    run_blocking(move || git_get_file_head_sync(&repo_path, &rel_path)).await
 }
 
 #[tauri::command]
-fn git_stage_content(repo_path: String, rel_path: String, content: String) -> Result<(), String> {
-    use std::io::Write;
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path repo tidak ditemukan".into());
-    }
-
-    let mut hash_cmd = std::process::Command::new("git");
-    hash_cmd
-        .arg("hash-object")
-        .arg("-w")
-        .arg("--stdin")
-        .current_dir(root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        hash_cmd.creation_flags(0x08000000);
-    }
-
-    let mut child = hash_cmd
-        .spawn()
-        .map_err(|e| format!("Gagal menjalankan git hash-object: {}", e))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(content.as_bytes())
-            .map_err(|e| format!("Gagal menulis konten ke stdin git: {}", e))?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Git hash-object selesai dengan error: {}", e))?;
-
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-
-    let blob_sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if blob_sha.is_empty() {
-        return Err("Blob SHA kosong dari git hash-object".into());
-    }
-
-    let norm_path = rel_path.replace('\\', "/");
-    let mut update_cmd = std::process::Command::new("git");
-    update_cmd
-        .arg("update-index")
-        .arg("--add")
-        .arg("--cacheinfo")
-        .arg(format!("100644,{},{}", blob_sha, norm_path))
-        .current_dir(root);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        update_cmd.creation_flags(0x08000000);
-    }
-
-    let update_out = update_cmd
-        .output()
-        .map_err(|e| format!("Git update-index error: {}", e))?;
-
-    if !update_out.status.success() {
-        return Err(String::from_utf8_lossy(&update_out.stderr).to_string());
-    }
-
-    Ok(())
-}
-
-#[tauri::command]
-fn git_stage(repo_path: String, rel_path: String) -> Result<(), String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("add").arg("--").arg(&rel_path).current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn git_unstage(repo_path: String, rel_path: String) -> Result<(), String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("restore").arg("--staged").arg("--").arg(&rel_path).current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let mut reset_cmd = std::process::Command::new("git");
-        reset_cmd.arg("reset").arg("HEAD").arg("--").arg(&rel_path).current_dir(root);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            reset_cmd.creation_flags(0x08000000);
+async fn git_get_file_index(repo_path: String, rel_path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
         }
-        let reset_out = reset_cmd.output().map_err(|e| e.to_string())?;
-        if !reset_out.status.success() {
-            return Err(String::from_utf8_lossy(&reset_out.stderr).to_string());
+        let norm_path = rel_path.replace('\\', "/");
+        let mut cmd = new_git_cmd(root);
+        cmd.arg("show").arg(format!(":{}", norm_path));
+        let output = cmd.output().map_err(|e| format!("Git show index error: {}", e))?;
+        if !output.status.success() {
+            return git_get_file_head_sync(&repo_path, &rel_path);
         }
-    }
-    Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
 }
 
 #[tauri::command]
-fn git_stage_all(repo_path: String) -> Result<(), String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("add").arg("-A").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-    Ok(())
+async fn git_stage_content(repo_path: String, rel_path: String, content: String) -> Result<(), String> {
+    run_blocking(move || {
+        use std::io::Write;
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path repo tidak ditemukan".into());
+        }
+
+        let mut hash_cmd = new_git_cmd(root);
+        hash_cmd
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = hash_cmd
+            .spawn()
+            .map_err(|e| format!("Gagal menjalankan git hash-object: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(content.as_bytes())
+                .map_err(|e| format!("Gagal menulis konten ke stdin git: {}", e))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Git hash-object selesai dengan error: {}", e))?;
+
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).to_string());
+        }
+
+        let blob_sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if blob_sha.is_empty() {
+            return Err("Blob SHA kosong dari git hash-object".into());
+        }
+
+        let norm_path = rel_path.replace('\\', "/");
+        let mut update_cmd = new_git_cmd(root);
+        update_cmd
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(format!("100644,{},{}", blob_sha, norm_path));
+
+        let update_out = update_cmd
+            .output()
+            .map_err(|e| format!("Git update-index error: {}", e))?;
+
+        if !update_out.status.success() {
+            return Err(String::from_utf8_lossy(&update_out.stderr).to_string());
+        }
+
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-fn git_unstage_all(repo_path: String) -> Result<(), String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("restore").arg("--staged").arg(".").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let mut reset_cmd = std::process::Command::new("git");
-        reset_cmd.arg("reset").arg("HEAD").current_dir(root);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            reset_cmd.creation_flags(0x08000000);
-        }
-        let _ = reset_cmd.output();
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn git_discard(repo_path: String, rel_path: String, is_untracked: bool) -> Result<(), String> {
-    let root = Path::new(&repo_path);
-    let target = root.join(&rel_path);
-    if is_untracked {
-        if target.is_dir() {
-            std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
-        } else if target.is_file() {
-            std::fs::remove_file(&target).map_err(|e| e.to_string())?;
-        }
-    } else {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("restore").arg("--").arg(&rel_path).current_dir(root);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
+async fn git_stage(repo_path: String, rel_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.arg("add").arg("--").arg(&rel_path);
         let output = cmd.output().map_err(|e| e.to_string())?;
         if !output.status.success() {
-            let mut co_cmd = std::process::Command::new("git");
-            co_cmd.arg("checkout").arg("HEAD").arg("--").arg(&rel_path).current_dir(root);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                co_cmd.creation_flags(0x08000000);
+            return Err(String::from_utf8_lossy(&output.stderr).to_string());
+        }
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+async fn git_unstage(repo_path: String, rel_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["restore", "--staged", "--"]).arg(&rel_path);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let mut reset_cmd = new_git_cmd(root);
+            reset_cmd.args(["reset", "HEAD", "--"]).arg(&rel_path);
+            let reset_out = reset_cmd.output().map_err(|e| e.to_string())?;
+            if !reset_out.status.success() {
+                return Err(String::from_utf8_lossy(&reset_out.stderr).to_string());
             }
-            let _ = co_cmd.output();
         }
-    }
-    Ok(())
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-fn git_push(repo_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("push").env("GIT_TERMINAL_PROMPT", "0").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| format!("Push error: {}", e))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-#[tauri::command]
-fn git_pull(repo_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("pull").arg("--no-edit").env("GIT_TERMINAL_PROMPT", "0").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| format!("Pull error: {}", e))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-#[tauri::command]
-fn git_get_branches(repo_path: String) -> Result<Vec<String>, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("branch").arg("-a").arg("--format=%(refname:short)").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut unique_branches = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    for l in text.lines() {
-        let trimmed = l.trim();
-        if trimmed.is_empty() || trimmed.ends_with("/HEAD") || trimmed == "origin" {
-            continue;
+async fn git_stage_all(repo_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["add", "-A"]);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).to_string());
         }
-        let clean = if let Some(stripped) = trimmed.strip_prefix("origin/") {
-            stripped
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+async fn git_unstage_all(repo_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["restore", "--staged", "."]);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let mut reset_cmd = new_git_cmd(root);
+            reset_cmd.args(["reset", "HEAD"]);
+            let _ = reset_cmd.output();
+        }
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+async fn git_discard(repo_path: String, rel_path: String, is_untracked: bool) -> Result<(), String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if is_untracked {
+            // Cegah path traversal keluar dari root repo
+            if Path::new(&rel_path)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+            {
+                return Err("Path tidak valid".into());
+            }
+            let target = root.join(&rel_path);
+            if let Ok(metadata) = std::fs::metadata(&target) {
+                let mut perms = metadata.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&target, perms);
+                }
+            }
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+            } else if target.is_file() {
+                std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+            }
         } else {
-            trimmed
-        };
-        if seen.insert(clean.to_string()) {
-            unique_branches.push(clean.to_string());
+            let mut cmd = new_git_cmd(root);
+            cmd.args(["restore", "--"]).arg(&rel_path);
+            let output = cmd.output().map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                let mut co_cmd = new_git_cmd(root);
+                co_cmd.args(["checkout", "HEAD", "--"]).arg(&rel_path);
+                let _ = co_cmd.output();
+            }
         }
-    }
-    Ok(unique_branches)
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-fn git_switch_branch(repo_path: String, branch_name: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut clean_name = branch_name.trim();
-    if let Some(stripped) = clean_name.strip_prefix("origin/") {
-        clean_name = stripped;
-    }
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("checkout")
-        .arg(clean_name)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-#[tauri::command]
-fn git_create_branch(repo_path: String, branch_name: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("checkout")
-        .arg("-b")
-        .arg(&branch_name)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-#[tauri::command]
-fn git_get_log(repo_path: String, limit: Option<usize>) -> Result<Vec<GitCommitItem>, String> {
-    let root = Path::new(&repo_path);
-    let max = limit.unwrap_or(15);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("log").arg(format!("-n{}", max)).arg("--pretty=format:%H|%s|%an|%cr").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut items = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.splitn(4, '|').collect();
-        if parts.len() == 4 {
-            let full_hash = parts[0].to_string();
-            let short_hash = if full_hash.len() >= 7 { full_hash[..7].to_string() } else { full_hash.clone() };
-            items.push(GitCommitItem {
-                hash: full_hash,
-                short_hash,
-                message: parts[1].to_string(),
-                author: parts[2].to_string(),
-                relative_time: parts[3].to_string(),
-            });
+async fn git_push(repo_path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.arg("push");
+        let output = cmd.output().map_err(|e| format!("Push error: {}", e))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
         }
-    }
-    Ok(items)
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
 }
 
 #[tauri::command]
-fn git_get_graph(repo_path: String, limit: Option<usize>) -> Result<Vec<GitGraphNode>, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path repo tidak ditemukan".into());
-    }
-    let max = limit.unwrap_or(100);
-    let mut cmd = std::process::Command::new("git");
-    // Format: %x1f separates fields, %x1e separates records
-    // Fields: Hash, Parents, AuthorName, AuthorEmail, CommitDate, RelativeTime, Subject, Body, RefNames
-    cmd.arg("log")
-        .arg("--all")
-        .arg("--topo-order")
-        .arg(format!("-n{}", max))
-        .arg("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%ci%x1f%cr%x1f%s%x1f%b%x1f%D%x1e")
-        .current_dir(root);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let mut nodes = Vec::new();
-
-    for record in raw.split('\x1e') {
-        let trimmed = record.trim();
-        if trimmed.is_empty() {
-            continue;
+async fn git_pull(repo_path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["pull", "--no-edit"]);
+        let output = cmd.output().map_err(|e| format!("Pull error: {}", e))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
         }
-        let fields: Vec<&str> = trimmed.split('\x1f').collect();
-        if fields.len() >= 9 {
-            let hash = fields[0].trim().to_string();
-            if hash.is_empty() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
+}
+
+#[tauri::command]
+async fn git_get_branches(repo_path: String) -> Result<Vec<String>, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["branch", "-a", "--format=%(refname:short)"]);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut unique_branches = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for l in text.lines() {
+            let trimmed = l.trim();
+            if trimmed.is_empty() || trimmed.ends_with("/HEAD") || trimmed == "origin" {
                 continue;
             }
-            let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
-            let parents: Vec<String> = fields[1]
-                .split_whitespace()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
-            let author = fields[2].to_string();
-            let author_email = fields[3].to_string();
-            let date = fields[4].to_string();
-            let relative_time = fields[5].to_string();
-            let subject = fields[6].to_string();
-            let body = fields[7].trim().to_string();
-            
-            let refs: Vec<String> = if !fields[8].trim().is_empty() {
-                fields[8]
-                    .split(',')
-                    .map(|r| r.trim().to_string())
-                    .filter(|r| !r.is_empty())
-                    .collect()
+            let clean = if let Some(stripped) = trimmed.strip_prefix("origin/") {
+                stripped
             } else {
-                Vec::new()
+                trimmed
             };
-
-            nodes.push(GitGraphNode {
-                hash,
-                short_hash,
-                parents,
-                author,
-                author_email,
-                date,
-                relative_time,
-                subject,
-                body,
-                refs,
-            });
+            if seen.insert(clean.to_string()) {
+                unique_branches.push(clean.to_string());
+            }
         }
-    }
-
-    Ok(nodes)
+        Ok(unique_branches)
+    }).await
 }
 
 #[tauri::command]
-fn git_get_commit_detail(repo_path: String, commit_hash: String) -> Result<GitCommitDetail, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path repo tidak ditemukan".into());
-    }
+async fn git_switch_branch(repo_path: String, branch_name: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut clean_name = branch_name.trim();
+        if let Some(stripped) = clean_name.strip_prefix("origin/") {
+            clean_name = stripped;
+        }
+        let mut cmd = new_git_cmd(root);
+        cmd.arg("checkout").arg(clean_name);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
+}
 
-    // 1. Get commit info
-    let mut info_cmd = std::process::Command::new("git");
-    info_cmd.arg("show")
-        .arg("-s")
-        .arg("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%ci%x1f%cr%x1f%s%x1f%b%x1f%D")
-        .arg(&commit_hash)
-        .current_dir(root);
+#[tauri::command]
+async fn git_create_branch(repo_path: String, branch_name: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["checkout", "-b"]).arg(&branch_name);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        info_cmd.creation_flags(0x08000000);
-    }
+#[tauri::command]
+async fn git_get_log(repo_path: String, limit: Option<usize>) -> Result<Vec<GitCommitItem>, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let max = limit.unwrap_or(15);
+        let mut cmd = new_git_cmd(root);
+        cmd.arg("log").arg(format!("-n{}", max)).arg("--pretty=format:%H|%s|%an|%cr");
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut items = Vec::new();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.splitn(4, '|').collect();
+            if parts.len() == 4 {
+                let full_hash = parts[0].to_string();
+                let short_hash = if full_hash.len() >= 7 { full_hash[..7].to_string() } else { full_hash.clone() };
+                items.push(GitCommitItem {
+                    hash: full_hash,
+                    short_hash,
+                    message: parts[1].to_string(),
+                    author: parts[2].to_string(),
+                    relative_time: parts[3].to_string(),
+                });
+            }
+        }
+        Ok(items)
+    }).await
+}
 
-    let info_output = info_cmd.output().map_err(|e| e.to_string())?;
-    if !info_output.status.success() {
-        return Err("Gagal membaca detail commit".into());
-    }
+#[tauri::command]
+async fn git_get_graph(repo_path: String, limit: Option<usize>) -> Result<Vec<GitGraphNode>, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path repo tidak ditemukan".into());
+        }
+        let max = limit.unwrap_or(100);
+        let mut cmd = new_git_cmd(root);
+        cmd.arg("log")
+            .arg("--all")
+            .arg("--topo-order")
+            .arg(format!("-n{}", max))
+            .arg("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%ci%x1f%cr%x1f%s%x1f%b%x1f%D%x1e");
 
-    let raw_info = String::from_utf8_lossy(&info_output.stdout);
-    let fields: Vec<&str> = raw_info.split('\x1f').collect();
-    if fields.len() < 9 {
-        return Err("Format commit detail tidak sesuai".into());
-    }
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
 
-    let hash = fields[0].trim().to_string();
-    let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
-    let parents: Vec<String> = fields[1].split_whitespace().map(|s| s.to_string()).collect();
-    let author = fields[2].to_string();
-    let author_email = fields[3].to_string();
-    let date = fields[4].to_string();
-    let relative_time = fields[5].to_string();
-    let subject = fields[6].to_string();
-    let body = fields[7].trim().to_string();
-    let refs: Vec<String> = if !fields[8].trim().is_empty() {
-        fields[8].split(',').map(|r| r.trim().to_string()).collect()
-    } else {
-        Vec::new()
-    };
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let mut nodes = Vec::new();
 
-    // 2. Get files diff with numstat
-    let mut stat_cmd = std::process::Command::new("git");
-    stat_cmd.arg("show")
-        .arg("--numstat")
-        .arg("--format=")
-        .arg(&commit_hash)
-        .current_dir(root);
+        for record in raw.split('\x1e') {
+            let trimmed = record.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split('\x1f').collect();
+            if fields.len() >= 9 {
+                let hash = fields[0].trim().to_string();
+                if hash.is_empty() {
+                    continue;
+                }
+                let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
+                let parents: Vec<String> = fields[1]
+                    .split_whitespace()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect();
+                let author = fields[2].to_string();
+                let author_email = fields[3].to_string();
+                let date = fields[4].to_string();
+                let relative_time = fields[5].to_string();
+                let subject = fields[6].to_string();
+                let body = fields[7].trim().to_string();
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        stat_cmd.creation_flags(0x08000000);
-    }
+                let refs: Vec<String> = if !fields[8].trim().is_empty() {
+                    fields[8]
+                        .split(',')
+                        .map(|r| r.trim().to_string())
+                        .filter(|r| !r.is_empty())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
-    let mut files = Vec::new();
-    if let Ok(stat_output) = stat_cmd.output() {
-        if stat_output.status.success() {
-            let stat_str = String::from_utf8_lossy(&stat_output.stdout);
-            for line in stat_str.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 3 {
-                    let insertions = parts[0].parse::<usize>().unwrap_or(0);
-                    let deletions = parts[1].parse::<usize>().unwrap_or(0);
-                    let raw_path = parts[2].trim();
-                    let (status, path, old_path) = if raw_path.contains(" => ") {
-                        ("renamed".to_string(), raw_path.to_string(), None)
-                    } else if insertions > 0 && deletions == 0 {
-                        ("added".to_string(), raw_path.to_string(), None)
-                    } else if insertions == 0 && deletions > 0 {
-                        ("deleted".to_string(), raw_path.to_string(), None)
-                    } else {
-                        ("modified".to_string(), raw_path.to_string(), None)
-                    };
+                nodes.push(GitGraphNode {
+                    hash,
+                    short_hash,
+                    parents,
+                    author,
+                    author_email,
+                    date,
+                    relative_time,
+                    subject,
+                    body,
+                    refs,
+                });
+            }
+        }
 
-                    files.push(GitCommitDiffFile {
-                        path,
-                        status,
-                        old_path,
-                        insertions,
-                        deletions,
-                    });
+        Ok(nodes)
+    }).await
+}
+
+#[tauri::command]
+async fn git_get_commit_detail(repo_path: String, commit_hash: String) -> Result<GitCommitDetail, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path repo tidak ditemukan".into());
+        }
+
+        let mut info_cmd = new_git_cmd(root);
+        info_cmd.arg("show")
+            .arg("-s")
+            .arg("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%ci%x1f%cr%x1f%s%x1f%b%x1f%D")
+            .arg(&commit_hash);
+
+        let info_output = info_cmd.output().map_err(|e| e.to_string())?;
+        if !info_output.status.success() {
+            return Err("Gagal membaca detail commit".into());
+        }
+
+        let raw_info = String::from_utf8_lossy(&info_output.stdout);
+        let fields: Vec<&str> = raw_info.split('\x1f').collect();
+        if fields.len() < 9 {
+            return Err("Format commit detail tidak sesuai".into());
+        }
+
+        let hash = fields[0].trim().to_string();
+        let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
+        let parents: Vec<String> = fields[1].split_whitespace().map(|s| s.to_string()).collect();
+        let author = fields[2].to_string();
+        let author_email = fields[3].to_string();
+        let date = fields[4].to_string();
+        let relative_time = fields[5].to_string();
+        let subject = fields[6].to_string();
+        let body = fields[7].trim().to_string();
+        let refs: Vec<String> = if !fields[8].trim().is_empty() {
+            fields[8].split(',').map(|r| r.trim().to_string()).collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut stat_cmd = new_git_cmd(root);
+        stat_cmd.arg("show")
+            .arg("--numstat")
+            .arg("--format=")
+            .arg(&commit_hash);
+
+        let mut files = Vec::new();
+        if let Ok(stat_output) = stat_cmd.output() {
+            if stat_output.status.success() {
+                let stat_str = String::from_utf8_lossy(&stat_output.stdout);
+                for line in stat_str.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() >= 3 {
+                        let insertions = parts[0].parse::<usize>().unwrap_or(0);
+                        let deletions = parts[1].parse::<usize>().unwrap_or(0);
+                        let raw_path = parts[2].trim();
+                        let (status, path, old_path) = if raw_path.contains(" => ") {
+                            ("renamed".to_string(), raw_path.to_string(), None)
+                        } else if insertions > 0 && deletions == 0 {
+                            ("added".to_string(), raw_path.to_string(), None)
+                        } else if insertions == 0 && deletions > 0 {
+                            ("deleted".to_string(), raw_path.to_string(), None)
+                        } else {
+                            ("modified".to_string(), raw_path.to_string(), None)
+                        };
+
+                        files.push(GitCommitDiffFile {
+                            path,
+                            status,
+                            old_path,
+                            insertions,
+                            deletions,
+                        });
+                    }
                 }
             }
         }
-    }
 
-    Ok(GitCommitDetail {
-        hash,
-        short_hash,
-        parents,
-        author,
-        author_email,
-        date,
-        relative_time,
-        subject,
-        body,
-        refs,
-        files,
-    })
+        Ok(GitCommitDetail {
+            hash,
+            short_hash,
+            parents,
+            author,
+            author_email,
+            date,
+            relative_time,
+            subject,
+            body,
+            refs,
+            files,
+        })
+    }).await
 }
 
 #[tauri::command]
-fn git_checkout_commit(repo_path: String, target: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("checkout")
-        .arg(&target)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+async fn git_checkout_commit(repo_path: String, target: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.arg("checkout").arg(&target);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
 }
 
 #[tauri::command]
-fn git_revert_commit(repo_path: String, commit_hash: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    // Revert commit safely without opening editor
-    cmd.arg("revert")
-        .arg("--no-edit")
-        .arg(&commit_hash)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+async fn git_revert_commit(repo_path: String, commit_hash: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["revert", "--no-edit"]).arg(&commit_hash);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
 }
 
 #[tauri::command]
-fn git_get_commit_file_diff(
+async fn git_get_commit_file_diff(
     repo_path: String,
     commit_hash: String,
     file_path: String,
     old_path: Option<String>,
 ) -> Result<GitFileDiffContent, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path repo tidak ditemukan".into());
-    }
-
-    const MAX_BYTES: usize = 2 * 1024 * 1024;
-
-    // Parent pertama commit (merge commit -> main line). Root commit -> None.
-    let parent = {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("rev-parse")
-            .arg("--verify")
-            .arg("--quiet")
-            .arg(format!("{}^", commit_hash))
-            .current_dir(root);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path repo tidak ditemukan".into());
         }
-        match cmd.output() {
-            Ok(out) if out.status.success() => {
-                let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if hash.is_empty() { None } else { Some(hash) }
+
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+        let parent = {
+            let mut cmd = new_git_cmd(root);
+            cmd.args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("{}^", commit_hash));
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if hash.is_empty() { None } else { Some(hash) }
+                }
+                _ => None,
             }
-            _ => None,
+        };
+
+        let normalize = |p: &str| p.replace('\\', "/");
+
+        let blob_at = |rev: &str, path: &str| -> Option<Vec<u8>> {
+            let mut cmd = new_git_cmd(root);
+            cmd.arg("show").arg(format!("{}:{}", rev, normalize(path)));
+            match cmd.output() {
+                Ok(out) if out.status.success() => Some(out.stdout),
+                _ => None,
+            }
+        };
+
+        let parent_path = old_path.clone().unwrap_or_else(|| file_path.clone());
+        let original_bytes = match &parent {
+            Some(rev) => blob_at(rev, &parent_path),
+            None => None,
+        };
+        let modified_bytes = blob_at(&commit_hash, &file_path);
+
+        let is_binary = |bytes: &Option<Vec<u8>>| {
+            bytes
+                .as_ref()
+                .map(|b| b.iter().take(8000).any(|&byte| byte == 0))
+                .unwrap_or(false)
+        };
+
+        if is_binary(&original_bytes) || is_binary(&modified_bytes) {
+            return Ok(GitFileDiffContent {
+                path: file_path,
+                old_path,
+                original: String::new(),
+                modified: String::new(),
+                is_binary: true,
+                is_truncated: false,
+            });
         }
-    };
 
-    let normalize = |p: &str| p.replace('\\', "/");
+        let decode = |bytes: Option<Vec<u8>>| -> (String, bool) {
+            match bytes {
+                Some(raw) => {
+                    let truncated = raw.len() > MAX_BYTES;
+                    let slice = if truncated { &raw[..MAX_BYTES] } else { &raw[..] };
+                    (String::from_utf8_lossy(slice).to_string(), truncated)
+                }
+                None => (String::new(), false),
+            }
+        };
 
-    let blob_at = |rev: &str, path: &str| -> Option<Vec<u8>> {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("show")
-            .arg(format!("{}:{}", rev, normalize(path)))
-            .current_dir(root);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        match cmd.output() {
-            Ok(out) if out.status.success() => Some(out.stdout),
-            _ => None,
-        }
-    };
+        let (original, original_truncated) = decode(original_bytes);
+        let (modified, modified_truncated) = decode(modified_bytes);
 
-    // Path pada parent: untuk rename pakai old_path, selain itu path yang sama.
-    let parent_path = old_path.clone().unwrap_or_else(|| file_path.clone());
-    let original_bytes = match &parent {
-        Some(rev) => blob_at(rev, &parent_path),
-        None => None,
-    };
-    let modified_bytes = blob_at(&commit_hash, &file_path);
-
-    // File binary tidak bisa ditampilkan sebagai diff teks.
-    let is_binary = |bytes: &Option<Vec<u8>>| {
-        bytes
-            .as_ref()
-            .map(|b| b.iter().take(8000).any(|&byte| byte == 0))
-            .unwrap_or(false)
-    };
-
-    if is_binary(&original_bytes) || is_binary(&modified_bytes) {
-        return Ok(GitFileDiffContent {
+        Ok(GitFileDiffContent {
             path: file_path,
             old_path,
-            original: String::new(),
-            modified: String::new(),
-            is_binary: true,
-            is_truncated: false,
-        });
-    }
+            original,
+            modified,
+            is_binary: false,
+            is_truncated: original_truncated || modified_truncated,
+        })
+    }).await
+}
 
-    let decode = |bytes: Option<Vec<u8>>| -> (String, bool) {
-        match bytes {
-            Some(raw) => {
-                let truncated = raw.len() > MAX_BYTES;
-                let slice = if truncated { &raw[..MAX_BYTES] } else { &raw[..] };
-                (String::from_utf8_lossy(slice).to_string(), truncated)
-            }
-            None => (String::new(), false),
+#[tauri::command]
+async fn git_reset_to_commit(repo_path: String, commit_hash: String, mode: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        let flag = match mode.as_str() {
+            "hard" => "--hard",
+            "soft" => "--soft",
+            _ => "--mixed",
+        };
+        cmd.arg("reset").arg(flag).arg(&commit_hash);
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
         }
-    };
-
-    let (original, original_truncated) = decode(original_bytes);
-    let (modified, modified_truncated) = decode(modified_bytes);
-
-    Ok(GitFileDiffContent {
-        path: file_path,
-        old_path,
-        original,
-        modified,
-        is_binary: false,
-        is_truncated: original_truncated || modified_truncated,
-    })
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
 }
 
 #[tauri::command]
-fn git_reset_to_commit(repo_path: String, commit_hash: String, mode: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    let flag = match mode.as_str() {
-        "hard" => "--hard",
-        "soft" => "--soft",
-        _ => "--mixed",
-    };
-    cmd.arg("reset")
-        .arg(flag)
-        .arg(&commit_hash)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-#[tauri::command]
-fn git_compare_branches(
+async fn git_compare_branches(
     repo_path: String,
     base_branch: String,
     compare_branch: String,
 ) -> Result<GitBranchCompareResult, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path repo tidak ditemukan".into());
-    }
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path repo tidak ditemukan".into());
+        }
 
-    // 1. Commits Ahead (in compare_branch but not in base_branch: base..compare)
-    let mut ahead_cmd = std::process::Command::new("git");
-    ahead_cmd.arg("log")
-        .arg(format!("{}..{}", base_branch, compare_branch))
-        .arg("--pretty=format:%H|%s|%an|%cr")
-        .current_dir(root);
+        let mut ahead_cmd = new_git_cmd(root);
+        ahead_cmd.arg("log")
+            .arg(format!("{}..{}", base_branch, compare_branch))
+            .arg("--pretty=format:%H|%s|%an|%cr");
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        ahead_cmd.creation_flags(0x08000000);
-    }
-
-    let mut ahead_commits = Vec::new();
-    if let Ok(output) = ahead_cmd.output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.splitn(4, '|').collect();
-                if parts.len() == 4 {
-                    let hash = parts[0].to_string();
-                    let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
-                    ahead_commits.push(GitCommitItem {
-                        hash,
-                        short_hash,
-                        message: parts[1].to_string(),
-                        author: parts[2].to_string(),
-                        relative_time: parts[3].to_string(),
-                    });
+        let mut ahead_commits = Vec::new();
+        if let Ok(output) = ahead_cmd.output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.splitn(4, '|').collect();
+                    if parts.len() == 4 {
+                        let hash = parts[0].to_string();
+                        let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
+                        ahead_commits.push(GitCommitItem {
+                            hash,
+                            short_hash,
+                            message: parts[1].to_string(),
+                            author: parts[2].to_string(),
+                            relative_time: parts[3].to_string(),
+                        });
+                    }
                 }
             }
         }
-    }
 
-    // 2. Commits Behind (in base_branch but not in compare_branch: compare..base)
-    let mut behind_cmd = std::process::Command::new("git");
-    behind_cmd.arg("log")
-        .arg(format!("{}..{}", compare_branch, base_branch))
-        .arg("--pretty=format:%H|%s|%an|%cr")
-        .current_dir(root);
+        let mut behind_cmd = new_git_cmd(root);
+        behind_cmd.arg("log")
+            .arg(format!("{}..{}", compare_branch, base_branch))
+            .arg("--pretty=format:%H|%s|%an|%cr");
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        behind_cmd.creation_flags(0x08000000);
-    }
-
-    let mut behind_commits = Vec::new();
-    if let Ok(output) = behind_cmd.output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.splitn(4, '|').collect();
-                if parts.len() == 4 {
-                    let hash = parts[0].to_string();
-                    let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
-                    behind_commits.push(GitCommitItem {
-                        hash,
-                        short_hash,
-                        message: parts[1].to_string(),
-                        author: parts[2].to_string(),
-                        relative_time: parts[3].to_string(),
-                    });
+        let mut behind_commits = Vec::new();
+        if let Ok(output) = behind_cmd.output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.splitn(4, '|').collect();
+                    if parts.len() == 4 {
+                        let hash = parts[0].to_string();
+                        let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
+                        behind_commits.push(GitCommitItem {
+                            hash,
+                            short_hash,
+                            message: parts[1].to_string(),
+                            author: parts[2].to_string(),
+                            relative_time: parts[3].to_string(),
+                        });
+                    }
                 }
             }
         }
-    }
 
-    // 3. Changed Files between base and compare
-    let mut diff_cmd = std::process::Command::new("git");
-    diff_cmd.arg("diff")
-        .arg("--numstat")
-        .arg(format!("{}...{}", base_branch, compare_branch))
-        .current_dir(root);
+        let mut diff_cmd = new_git_cmd(root);
+        diff_cmd.arg("diff")
+            .arg("--numstat")
+            .arg(format!("{}...{}", base_branch, compare_branch));
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        diff_cmd.creation_flags(0x08000000);
-    }
+        let mut changed_files = Vec::new();
+        if let Ok(output) = diff_cmd.output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() >= 3 {
+                        let insertions = parts[0].parse::<usize>().unwrap_or(0);
+                        let deletions = parts[1].parse::<usize>().unwrap_or(0);
+                        let raw_path = parts[2].trim();
+                        let (status, path, old_path) = if raw_path.contains(" => ") {
+                            ("renamed".to_string(), raw_path.to_string(), None)
+                        } else if insertions > 0 && deletions == 0 {
+                            ("added".to_string(), raw_path.to_string(), None)
+                        } else if insertions == 0 && deletions > 0 {
+                            ("deleted".to_string(), raw_path.to_string(), None)
+                        } else {
+                            ("modified".to_string(), raw_path.to_string(), None)
+                        };
 
-    let mut changed_files = Vec::new();
-    if let Ok(output) = diff_cmd.output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 3 {
-                    let insertions = parts[0].parse::<usize>().unwrap_or(0);
-                    let deletions = parts[1].parse::<usize>().unwrap_or(0);
-                    let raw_path = parts[2].trim();
-                    let (status, path, old_path) = if raw_path.contains(" => ") {
-                        ("renamed".to_string(), raw_path.to_string(), None)
-                    } else if insertions > 0 && deletions == 0 {
-                        ("added".to_string(), raw_path.to_string(), None)
-                    } else if insertions == 0 && deletions > 0 {
-                        ("deleted".to_string(), raw_path.to_string(), None)
-                    } else {
-                        ("modified".to_string(), raw_path.to_string(), None)
-                    };
-
-                    changed_files.push(GitCommitDiffFile {
-                        path,
-                        status,
-                        old_path,
-                        insertions,
-                        deletions,
-                    });
+                        changed_files.push(GitCommitDiffFile {
+                            path,
+                            status,
+                            old_path,
+                            insertions,
+                            deletions,
+                        });
+                    }
                 }
             }
         }
-    }
 
-    let ahead_count = ahead_commits.len();
-    let behind_count = behind_commits.len();
+        let ahead_count = ahead_commits.len();
+        let behind_count = behind_commits.len();
 
-    Ok(GitBranchCompareResult {
-        base_branch,
-        compare_branch,
-        ahead_count,
-        behind_count,
-        ahead_commits,
-        behind_commits,
-        changed_files,
-    })
+        Ok(GitBranchCompareResult {
+            base_branch,
+            compare_branch,
+            ahead_count,
+            behind_count,
+            ahead_commits,
+            behind_commits,
+            changed_files,
+        })
+    }).await
 }
 
 #[tauri::command]
-fn git_get_file_at_ref(repo_path: String, git_ref: String, rel_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    let target = format!("{}:{}", git_ref, rel_path.replace('\\', "/"));
-    cmd.arg("show").arg(&target).current_dir(root);
+async fn git_get_file_at_ref(repo_path: String, git_ref: String, rel_path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        let target = format!("{}:{}", git_ref, rel_path.replace('\\', "/"));
+        cmd.arg("show").arg(&target);
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Ok(String::new()); // Return empty string if file doesn't exist in that ref (new file)
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-#[tauri::command]
-fn git_merge_branch(repo_path: String, source_branch: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("merge").arg("--no-edit").arg(&source_branch).env("GIT_TERMINAL_PROMPT", "0").current_dir(root);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-#[tauri::command]
-fn get_git_status(repo_path: String) -> Result<HashMap<String, String>, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("status").arg("--porcelain").current_dir(root);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-
-    let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
-    if !output.status.success() {
-        return Ok(HashMap::new());
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut status_map = HashMap::new();
-
-    for line in text.lines() {
-        if line.len() < 3 {
-            continue;
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Ok(String::new());
         }
-        let status_code = line[..2].trim().to_string();
-        let file_rel = line[3..].trim().trim_matches('"').replace('\\', "/");
-        status_map.insert(file_rel, status_code);
-    }
 
-    Ok(status_map)
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
+}
+
+#[tauri::command]
+async fn git_merge_branch(repo_path: String, source_branch: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["merge", "--no-edit"]).arg(&source_branch);
+
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }).await
+}
+
+#[tauri::command]
+async fn get_git_status(repo_path: String) -> Result<HashMap<String, String>, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["-c", "core.quotepath=false", "status", "--porcelain"]);
+
+        let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
+        if !output.status.success() {
+            return Ok(HashMap::new());
+        }
+
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut status_map = HashMap::new();
+
+        for line in text.lines() {
+            if line.len() < 3 {
+                continue;
+            }
+            let status_code = line[..2].trim().to_string();
+            let file_rel = line[3..].trim().trim_matches('"').replace('\\', "/");
+            status_map.insert(file_rel, status_code);
+        }
+
+        Ok(status_map)
+    }).await
 }
 
 #[derive(serde::Serialize)]
@@ -1637,28 +1522,24 @@ struct SearchResultItem {
 }
 
 #[tauri::command]
-fn get_git_branch(repo_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
+async fn get_git_branch(repo_path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
 
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("branch").arg("--show-current").current_dir(root);
+        let mut cmd = new_git_cmd(root);
+        cmd.args(["branch", "--show-current"]);
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
+        let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
+        if !output.status.success() {
+            return Ok("".into());
+        }
 
-    let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
-    if !output.status.success() {
-        return Ok("".into());
-    }
-
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(branch)
+        let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(branch)
+    }).await
 }
 
 #[derive(serde::Serialize)]
@@ -1670,293 +1551,231 @@ struct GitBlameLine {
 }
 
 #[tauri::command]
-fn git_blame_line(repo_path: String, file_path: String, line: usize) -> Result<Option<GitBlameLine>, String> {
-    let repo = Path::new(&repo_path);
-    if !repo.exists() {
-        return Ok(None);
-    }
-    let mut cmd = std::process::Command::new("git");
-    let line_arg = format!("{},{}", line, line);
-    cmd.arg("blame")
-        .arg("-L")
-        .arg(&line_arg)
-        .arg("--porcelain")
-        .arg(&file_path)
-        .current_dir(repo);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-
-    let output = match cmd.output() {
-        Ok(o) => o,
-        Err(_) => return Ok(None),
-    };
-
-    if !output.status.success() {
-        return Ok(None);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut commit = String::new();
-    let mut author = String::new();
-    let mut summary = String::new();
-    let mut author_time: i64 = 0;
-
-    for (idx, line_str) in stdout.lines().enumerate() {
-        if idx == 0 {
-            commit = line_str.split_whitespace().next().unwrap_or("").chars().take(8).collect();
-        } else if line_str.starts_with("author ") {
-            author = line_str.trim_start_matches("author ").to_string();
-        } else if line_str.starts_with("author-time ") {
-            author_time = line_str.trim_start_matches("author-time ").parse().unwrap_or(0);
-        } else if line_str.starts_with("summary ") {
-            summary = line_str.trim_start_matches("summary ").to_string();
+async fn git_blame_line(repo_path: String, file_path: String, line: usize) -> Result<Option<GitBlameLine>, String> {
+    run_blocking(move || {
+        let repo = Path::new(&repo_path);
+        if !repo.exists() {
+            return Ok(None);
         }
-    }
+        let mut cmd = new_git_cmd(repo);
+        let line_arg = format!("{},{}", line, line);
+        cmd.arg("blame")
+            .arg("-L")
+            .arg(&line_arg)
+            .arg("--porcelain")
+            .arg(&file_path);
 
-    let date = if author_time > 0 {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let diff = now.saturating_sub(author_time);
-        if diff < 60 {
-            "baru saja".into()
-        } else if diff < 3600 {
-            format!("{}m lalu", diff / 60)
-        } else if diff < 86400 {
-            format!("{}j lalu", diff / 3600)
-        } else if diff < 86400 * 30 {
-            format!("{}h lalu", diff / 86400)
-        } else if diff < 86400 * 365 {
-            format!("{}bln lalu", diff / (86400 * 30))
-        } else {
-            format!("{}th lalu", diff / (86400 * 365))
-        }
-    } else {
-        String::new()
-    };
-
-    if commit.is_empty() || commit.starts_with("0000000") {
-        return Ok(Some(GitBlameLine {
-            commit: "uncommitted".into(),
-            author: "You".into(),
-            date: "now".into(),
-            summary: "Perubahan belum di-commit".into(),
-        }));
-    }
-
-    Ok(Some(GitBlameLine {
-        commit,
-        author,
-        date,
-        summary,
-    }))
-}
-
-#[tauri::command]
-fn git_commit(repo_path: String, message: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    if message.trim().is_empty() {
-        return Err("Pesan commit tidak boleh kosong".into());
-    }
-
-    // Cek apakah sudah ada perubahan yang di-stage
-    let mut check_staged = std::process::Command::new("git");
-    check_staged.arg("diff").arg("--staged").arg("--quiet").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        check_staged.creation_flags(0x08000000);
-    }
-    let has_staged = match check_staged.status() {
-        Ok(status) => status.code() == Some(1),
-        Err(_) => false,
-    };
-
-    // Jika belum ada file yang di-stage, auto-stage semua perubahan (git add -A)
-    if !has_staged {
-        let mut add_cmd = std::process::Command::new("git");
-        add_cmd.arg("add").arg("-A").current_dir(root);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            add_cmd.creation_flags(0x08000000);
-        }
-        let add_out = add_cmd.output().map_err(|e| format!("Git add error: {}", e))?;
-        if !add_out.status.success() {
-            return Err(String::from_utf8_lossy(&add_out.stderr).to_string());
-        }
-    }
-
-    // git commit -m
-    let mut commit_cmd = std::process::Command::new("git");
-    commit_cmd
-        .arg("commit")
-        .arg("-m")
-        .arg(&message)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        commit_cmd.creation_flags(0x08000000);
-    }
-    let commit_out = commit_cmd.output().map_err(|e| format!("Git commit error: {}", e))?;
-    if !commit_out.status.success() {
-        let err_str = String::from_utf8_lossy(&commit_out.stderr).to_string();
-        return if err_str.is_empty() {
-            Err(String::from_utf8_lossy(&commit_out.stdout).to_string())
-        } else {
-            Err(err_str)
+        let output = match cmd.output() {
+            Ok(o) => o,
+            Err(_) => return Ok(None),
         };
-    }
 
-    Ok(String::from_utf8_lossy(&commit_out.stdout).to_string())
+        if !output.status.success() {
+            return Ok(None);
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut commit = String::new();
+        let mut author = String::new();
+        let mut summary = String::new();
+        let mut author_time: i64 = 0;
+
+        for (idx, line_str) in stdout.lines().enumerate() {
+            if idx == 0 {
+                commit = line_str.split_whitespace().next().unwrap_or("").chars().take(8).collect();
+            } else if line_str.starts_with("author ") {
+                author = line_str.trim_start_matches("author ").to_string();
+            } else if line_str.starts_with("author-time ") {
+                author_time = line_str.trim_start_matches("author-time ").parse().unwrap_or(0);
+            } else if line_str.starts_with("summary ") {
+                summary = line_str.trim_start_matches("summary ").to_string();
+            }
+        }
+
+        let date = if author_time > 0 {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let diff = now.saturating_sub(author_time);
+            if diff < 60 {
+                "baru saja".into()
+            } else if diff < 3600 {
+                format!("{}m lalu", diff / 60)
+            } else if diff < 86400 {
+                format!("{}j lalu", diff / 3600)
+            } else if diff < 86400 * 30 {
+                format!("{}h lalu", diff / 86400)
+            } else if diff < 86400 * 365 {
+                format!("{}bln lalu", diff / (86400 * 30))
+            } else {
+                format!("{}th lalu", diff / (86400 * 365))
+            }
+        } else {
+            String::new()
+        };
+
+        if commit.is_empty() || commit.starts_with("0000000") {
+            return Ok(Some(GitBlameLine {
+                commit: "uncommitted".into(),
+                author: "You".into(),
+                date: "now".into(),
+                summary: "Perubahan belum di-commit".into(),
+            }));
+        }
+
+        Ok(Some(GitBlameLine {
+            commit,
+            author,
+            date,
+            summary,
+        }))
+    }).await
 }
 
 #[tauri::command]
-fn search_in_files(
+async fn git_commit(repo_path: String, message: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        if message.trim().is_empty() {
+            return Err("Pesan commit tidak boleh kosong".into());
+        }
+
+        let mut check_staged = new_git_cmd(root);
+        check_staged.args(["diff", "--staged", "--quiet"]);
+        let has_staged = match check_staged.status() {
+            Ok(status) => status.code() == Some(1),
+            Err(_) => false,
+        };
+
+        if !has_staged {
+            let mut add_cmd = new_git_cmd(root);
+            add_cmd.args(["add", "-A"]);
+            let add_out = add_cmd.output().map_err(|e| format!("Git add error: {}", e))?;
+            if !add_out.status.success() {
+                return Err(String::from_utf8_lossy(&add_out.stderr).to_string());
+            }
+        }
+
+        let mut commit_cmd = new_git_cmd(root);
+        commit_cmd.args(["commit", "-m"]).arg(&message);
+        let commit_out = commit_cmd.output().map_err(|e| format!("Git commit error: {}", e))?;
+        if !commit_out.status.success() {
+            let err_str = String::from_utf8_lossy(&commit_out.stderr).to_string();
+            return if err_str.is_empty() {
+                Err(String::from_utf8_lossy(&commit_out.stdout).to_string())
+            } else {
+                Err(err_str)
+            };
+        }
+
+        Ok(String::from_utf8_lossy(&commit_out.stdout).to_string())
+    }).await
+}
+
+fn replace_case_insensitive_safe(content: &str, query: &str, replacement: &str) -> (String, usize) {
+    if query.is_empty() {
+        return (content.to_string(), 0);
+    }
+    // Fast path ASCII: byte index 1-to-1 identik
+    if content.is_ascii() && query.is_ascii() {
+        let lower_content = content.to_ascii_lowercase();
+        let lower_query = query.to_ascii_lowercase();
+        let mut result = String::with_capacity(content.len());
+        let mut last_idx = 0;
+        let mut count = 0;
+        while let Some(pos) = lower_content[last_idx..].find(&lower_query) {
+            let actual_idx = last_idx + pos;
+            result.push_str(&content[last_idx..actual_idx]);
+            result.push_str(replacement);
+            last_idx = actual_idx + lower_query.len();
+            count += 1;
+        }
+        if count == 0 {
+            return (content.to_string(), 0);
+        }
+        result.push_str(&content[last_idx..]);
+        return (result, count);
+    }
+
+    // Unicode-safe fallback: mapping setiap char lowercase ke rentang byte asli
+    let lower_query: Vec<char> = query.to_lowercase().chars().collect();
+    if lower_query.is_empty() {
+        return (content.to_string(), 0);
+    }
+    let mut mapped: Vec<(usize, usize, char)> = Vec::new();
+    for (byte_start, ch) in content.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            mapped.push((byte_start, byte_end, lc));
+        }
+    }
+
+    let q_len = lower_query.len();
+    if mapped.len() < q_len {
+        return (content.to_string(), 0);
+    }
+
+    let mut result = String::with_capacity(content.len());
+    let mut last_byte = 0;
+    let mut count = 0;
+    let mut i = 0;
+    while i + q_len <= mapped.len() {
+        // Pastikan match hanya dimulai di awal karakter asli agar tidak membelah char multi-codepoint
+        let at_char_start = i == 0 || mapped[i].0 != mapped[i - 1].0;
+        if at_char_start
+            && mapped[i..i + q_len]
+                .iter()
+                .zip(lower_query.iter())
+                .all(|(m, q)| m.2 == *q)
+        {
+            let match_start_byte = mapped[i].0;
+            let match_end_byte = mapped[i + q_len - 1].1;
+            result.push_str(&content[last_byte..match_start_byte]);
+            result.push_str(replacement);
+            last_byte = match_end_byte;
+            count += 1;
+            i += q_len;
+        } else {
+            i += 1;
+        }
+    }
+    if count == 0 {
+        return (content.to_string(), 0);
+    }
+    result.push_str(&content[last_byte..]);
+    (result, count)
+}
+
+#[tauri::command]
+async fn search_in_files(
     root_path: String,
     query: String,
     match_case: bool,
     max_results: Option<usize>,
 ) -> Result<Vec<SearchResultItem>, String> {
-    let root = Path::new(&root_path);
-    if !root.exists() || !root.is_dir() {
-        return Err("Folder root tidak valid".into());
-    }
-
-    if query.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let limit = max_results.unwrap_or(200);
-    let mut results = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-
-    let ignored_names: std::collections::HashSet<&str> = [
-        ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode",
-        "package-lock.json", "Cargo.lock", "build", ".next", ".svelte-kit", "vendor", "__pycache__",
-        ".venv", "venv", "env", ".turbo", ".cache", "coverage"
-    ].into_iter().collect();
-
-    let ignored_extensions: std::collections::HashSet<&str> = [
-        "png", "jpg", "jpeg", "gif", "ico", "webp", "bmp", "tiff", "mp4", "mp3", "wav", "ogg",
-        "zip", "tar", "gz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "iso", "pdf",
-        "woff", "woff2", "ttf", "eot", "pyc", "class", "o", "obj", "map"
-    ].into_iter().collect();
-
-    let query_lower = if match_case { query.clone() } else { query.to_lowercase() };
-    let mut scanned_files = 0usize;
-    const MAX_SCANNED_FILES: usize = 25_000;
-
-    while let Some(dir) = stack.pop() {
-        if results.len() >= limit || scanned_files >= MAX_SCANNED_FILES {
-            break;
+    run_blocking(move || {
+        let root = Path::new(&root_path);
+        if !root.exists() || !root.is_dir() {
+            return Err("Folder root tidak valid".into());
         }
 
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if results.len() >= limit || scanned_files >= MAX_SCANNED_FILES {
-                    break;
-                }
-
-                if let Ok(ft) = entry.file_type() {
-                    if ft.is_symlink() {
-                        continue;
-                    }
-                }
-
-                let path = entry.path();
-                let file_name = entry.file_name();
-                let name_str = file_name.to_string_lossy();
-
-                if ignored_names.contains(name_str.as_ref()) {
-                    continue;
-                }
-
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
-                    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                        if ignored_extensions.contains(ext.to_ascii_lowercase().as_str()) {
-                            continue;
-                        }
-                    }
-
-                    if let Ok(metadata) = path.metadata() {
-                        if metadata.len() > 1024 * 1024 {
-                            continue; // Skip files > 1MB for fast search
-                        }
-                    }
-
-                    scanned_files += 1;
-
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        let rel_str = path.strip_prefix(root)
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_else(|_| name_str.to_string());
-
-                        let file_path_str = path.to_string_lossy().to_string();
-
-                        for (line_idx, line) in content.lines().enumerate() {
-                            let line_to_check = if match_case { line.to_string() } else { line.to_lowercase() };
-                            if let Some(col_idx) = line_to_check.find(&query_lower) {
-                                results.push(SearchResultItem {
-                                    file_path: file_path_str.clone(),
-                                    rel_path: rel_str.clone(),
-                                    line_number: line_idx + 1,
-                                    line_content: line.trim().to_string(),
-                                    col_start: col_idx,
-                                    col_end: col_idx + query.len(),
-                                });
-
-                                if results.len() >= limit {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
         }
-    }
 
-    Ok(results)
-}
-
-#[tauri::command]
-fn replace_in_files(
-    root_path: String,
-    query: String,
-    replacement: String,
-    match_case: bool,
-    target_files: Option<Vec<String>>,
-) -> Result<usize, String> {
-    let root = Path::new(&root_path);
-    if !root.exists() || !root.is_dir() {
-        return Err("Folder root tidak valid".into());
-    }
-
-    if query.is_empty() {
-        return Ok(0);
-    }
-
-    let files_to_process: Vec<std::path::PathBuf> = if let Some(files) = target_files {
-        files.into_iter().map(std::path::PathBuf::from).collect()
-    } else {
-        let mut list = Vec::new();
+        let limit = max_results.unwrap_or(200);
+        let mut results = Vec::new();
         let mut stack = vec![root.to_path_buf()];
+
         let ignored_names: std::collections::HashSet<&str> = [
-            ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode", "package-lock.json", "Cargo.lock"
+            ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode",
+            "package-lock.json", "Cargo.lock", "build", ".next", ".svelte-kit", "vendor", "__pycache__",
+            ".venv", "venv", "env", ".turbo", ".cache", "coverage"
         ].into_iter().collect();
 
         let ignored_extensions: std::collections::HashSet<&str> = [
@@ -1965,12 +1784,28 @@ fn replace_in_files(
             "woff", "woff2", "ttf", "eot", "pyc", "class", "o", "obj", "map"
         ].into_iter().collect();
 
+        let query_ascii = query.is_ascii();
+        let query_lower = if match_case {
+            query.clone()
+        } else if query_ascii {
+            query.to_ascii_lowercase()
+        } else {
+            query.to_lowercase()
+        };
+        let mut scanned_files = 0usize;
+        const MAX_SCANNED_FILES: usize = 25_000;
+
         while let Some(dir) = stack.pop() {
-            if list.len() >= 5000 {
+            if results.len() >= limit || scanned_files >= MAX_SCANNED_FILES {
                 break;
             }
+
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
+                    if results.len() >= limit || scanned_files >= MAX_SCANNED_FILES {
+                        break;
+                    }
+
                     if let Ok(ft) = entry.file_type() {
                         if ft.is_symlink() {
                             continue;
@@ -1978,10 +1813,13 @@ fn replace_in_files(
                     }
 
                     let path = entry.path();
-                    let name_str = entry.file_name().to_string_lossy().to_string();
-                    if ignored_names.contains(name_str.as_str()) {
+                    let file_name = entry.file_name();
+                    let name_str = file_name.to_string_lossy();
+
+                    if ignored_names.contains(name_str.as_ref()) {
                         continue;
                     }
+
                     if path.is_dir() {
                         stack.push(path);
                     } else if path.is_file() {
@@ -1990,56 +1828,156 @@ fn replace_in_files(
                                 continue;
                             }
                         }
-                        if let Ok(meta) = path.metadata() {
-                            if meta.len() <= 2 * 1024 * 1024 {
-                                list.push(path);
+
+                        if let Ok(metadata) = path.metadata() {
+                            if metadata.len() > 1024 * 1024 {
+                                continue;
+                            }
+                        }
+
+                        scanned_files += 1;
+
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            let rel_str = path.strip_prefix(root)
+                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_else(|_| name_str.to_string());
+
+                            let file_path_str = path.to_string_lossy().to_string();
+
+                            for (line_idx, line) in content.lines().enumerate() {
+                                let found = if match_case {
+                                    line.find(&query_lower)
+                                } else if query_ascii && line.is_ascii() {
+                                    line.to_ascii_lowercase().find(&query_lower)
+                                } else {
+                                    line.to_lowercase().find(&query_lower)
+                                };
+
+                                if let Some(col_idx) = found {
+                                    results.push(SearchResultItem {
+                                        file_path: file_path_str.clone(),
+                                        rel_path: rel_str.clone(),
+                                        line_number: line_idx + 1,
+                                        line_content: line.trim().to_string(),
+                                        col_start: col_idx,
+                                        col_end: col_idx + query.len(),
+                                    });
+
+                                    if results.len() >= limit {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        list
-    };
 
-    let mut total_replacements = 0usize;
+        Ok(results)
+    }).await
+}
 
-    for path in files_to_process {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let (new_content, count) = if match_case {
-                let count = content.matches(&query).count();
-                if count > 0 {
-                    (content.replace(&query, &replacement), count)
+#[tauri::command]
+async fn replace_in_files(
+    root_path: String,
+    query: String,
+    replacement: String,
+    match_case: bool,
+    target_files: Option<Vec<String>>,
+) -> Result<usize, String> {
+    run_blocking(move || {
+        let root = Path::new(&root_path);
+        if !root.exists() || !root.is_dir() {
+            return Err("Folder root tidak valid".into());
+        }
+
+        if query.is_empty() {
+            return Ok(0);
+        }
+
+        let files_to_process: Vec<std::path::PathBuf> = if let Some(files) = target_files {
+            files
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .filter(|p| {
+                    p.is_file()
+                        && p.symlink_metadata().map(|m| !m.file_type().is_symlink() && m.len() <= 2 * 1024 * 1024).unwrap_or(false)
+                })
+                .collect()
+        } else {
+            let mut list = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            let ignored_names: std::collections::HashSet<&str> = [
+                ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode", "package-lock.json", "Cargo.lock"
+            ].into_iter().collect();
+
+            let ignored_extensions: std::collections::HashSet<&str> = [
+                "png", "jpg", "jpeg", "gif", "ico", "webp", "bmp", "tiff", "mp4", "mp3", "wav", "ogg",
+                "zip", "tar", "gz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "iso", "pdf",
+                "woff", "woff2", "ttf", "eot", "pyc", "class", "o", "obj", "map"
+            ].into_iter().collect();
+
+            while let Some(dir) = stack.pop() {
+                if list.len() >= 5000 {
+                    break;
+                }
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        if let Ok(ft) = entry.file_type() {
+                            if ft.is_symlink() {
+                                continue;
+                            }
+                        }
+
+                        let path = entry.path();
+                        let name_str = entry.file_name().to_string_lossy().to_string();
+                        if ignored_names.contains(name_str.as_str()) {
+                            continue;
+                        }
+                        if path.is_dir() {
+                            stack.push(path);
+                        } else if path.is_file() {
+                            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                                if ignored_extensions.contains(ext.to_ascii_lowercase().as_str()) {
+                                    continue;
+                                }
+                            }
+                            if let Ok(meta) = path.metadata() {
+                                if meta.len() <= 2 * 1024 * 1024 {
+                                    list.push(path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            list
+        };
+
+        let mut total_replacements = 0usize;
+
+        for path in files_to_process {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let (new_content, count) = if match_case {
+                    let count = content.matches(&query).count();
+                    if count > 0 {
+                        (content.replace(&query, &replacement), count)
+                    } else {
+                        (content, 0)
+                    }
                 } else {
-                    (content, 0)
-                }
-            } else {
-                let mut result = String::new();
-                let mut last_idx = 0;
-                let mut count = 0;
-                let lower_content = content.to_lowercase();
-                let lower_query = query.to_lowercase();
+                    replace_case_insensitive_safe(&content, &query, &replacement)
+                };
 
-                while let Some(pos) = lower_content[last_idx..].find(&lower_query) {
-                    let actual_idx = last_idx + pos;
-                    result.push_str(&content[last_idx..actual_idx]);
-                    result.push_str(&replacement);
-                    last_idx = actual_idx + query.len();
-                    count += 1;
-                }
-                result.push_str(&content[last_idx..]);
-                (result, count)
-            };
-
-            if count > 0 {
-                if std::fs::write(&path, new_content).is_ok() {
+                if count > 0 && std::fs::write(&path, new_content).is_ok() {
                     total_replacements += count;
                 }
             }
         }
-    }
 
-    Ok(total_replacements)
+        Ok(total_replacements)
+    }).await
 }
 
 #[tauri::command]
@@ -2095,10 +2033,12 @@ fn open_path_default(path: String) -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let win_path = path.replace('/', "\\");
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &win_path])
-            .spawn()
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", &win_path]);
+        cmd.creation_flags(0x08000000);
+        cmd.spawn()
             .map_err(|e| format!("Gagal membuka file: {}", e))?;
     }
 
@@ -2122,139 +2062,139 @@ fn open_path_default(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_listening_ports() -> Result<Vec<ListeningPortInfo>, String> {
-    let mut ports = Vec::new();
+async fn get_listening_ports() -> Result<Vec<ListeningPortInfo>, String> {
+    run_blocking(|| {
+        let mut ports = Vec::new();
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("netstat");
-        cmd.arg("-ano");
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("netstat");
+            cmd.arg("-ano");
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                let mut raw_items = Vec::new();
-                let mut pids = Vec::new();
+            if let Ok(output) = cmd.output() {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    let mut raw_items = Vec::new();
+                    let mut pids = Vec::new();
 
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.starts_with("TCP") {
-                        continue;
-                    }
-                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                    // TCP | Local Address | Foreign Address | State | PID
-                    if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {
-                        let local_addr = parts[1];
-                        if let Some(port_str) = local_addr.split(':').last() {
-                            if let Ok(port) = port_str.parse::<u16>() {
-                                if let Ok(pid) = parts[4].parse::<u32>() {
-                                    if !raw_items.iter().any(|(p, pid_val, _)| *p == port && *pid_val == pid) {
-                                        raw_items.push((port, pid, local_addr.to_string()));
-                                        pids.push(sysinfo::Pid::from_u32(pid));
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.starts_with("TCP") {
+                            continue;
+                        }
+                        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                        if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {
+                            let local_addr = parts[1];
+                            if let Some(port_str) = local_addr.split(':').last() {
+                                if let Ok(port) = port_str.parse::<u16>() {
+                                    if let Ok(pid) = parts[4].parse::<u32>() {
+                                        if !raw_items.iter().any(|(p, pid_val, _)| *p == port && *pid_val == pid) {
+                                            raw_items.push((port, pid, local_addr.to_string()));
+                                            pids.push(sysinfo::Pid::from_u32(pid));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                // Refresh HANYA proses yang sedang mendengarkan port TCP
-                let mut sys = sysinfo::System::new();
-                if !pids.is_empty() {
-                    sys.refresh_processes_specifics(
-                        sysinfo::ProcessesToUpdate::Some(&pids),
-                        true,
-                        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
-                    );
-                }
+                    let mut sys = sysinfo::System::new();
+                    if !pids.is_empty() {
+                        sys.refresh_processes_specifics(
+                            sysinfo::ProcessesToUpdate::Some(&pids),
+                            true,
+                            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+                        );
+                    }
 
-                for (port, pid, local_addr) in raw_items {
-                    let proc_pid = sysinfo::Pid::from_u32(pid);
-                    let process_name = sys.process(proc_pid)
-                        .map(|p| p.name().to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Unknown".to_string());
+                    for (port, pid, local_addr) in raw_items {
+                        let proc_pid = sysinfo::Pid::from_u32(pid);
+                        let process_name = sys.process(proc_pid)
+                            .map(|p| p.name().to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Unknown".to_string());
 
-                    ports.push(ListeningPortInfo {
-                        protocol: "TCP".to_string(),
-                        local_address: local_addr,
-                        port,
-                        pid,
-                        process_name,
-                    });
+                        ports.push(ListeningPortInfo {
+                            protocol: "TCP".to_string(),
+                            local_address: local_addr,
+                            port,
+                            pid,
+                            process_name,
+                        });
+                    }
                 }
             }
         }
-    }
 
-    #[cfg(not(windows))]
-    {
-        let mut cmd = std::process::Command::new("lsof");
-        cmd.arg("-iTCP").arg("-sTCP:LISTEN").arg("-n").arg("-P");
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines().skip(1) {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 9 {
-                        let proc_name = parts[0].to_string();
-                        let pid = parts[1].parse::<u32>().unwrap_or(0);
-                        let name_col = parts[8];
-                        if let Some(port_str) = name_col.split(':').last() {
-                            if let Ok(port) = port_str.parse::<u16>() {
-                                ports.push(ListeningPortInfo {
-                                    protocol: "TCP".to_string(),
-                                    local_address: name_col.to_string(),
-                                    port,
-                                    pid,
-                                    process_name: proc_name,
-                                });
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new("lsof");
+            cmd.arg("-iTCP").arg("-sTCP:LISTEN").arg("-n").arg("-P");
+            if let Ok(output) = cmd.output() {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for line in text.lines().skip(1) {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 9 {
+                            let proc_name = parts[0].to_string();
+                            let pid = parts[1].parse::<u32>().unwrap_or(0);
+                            let name_col = parts[8];
+                            if let Some(port_str) = name_col.split(':').last() {
+                                if let Ok(port) = port_str.parse::<u16>() {
+                                    ports.push(ListeningPortInfo {
+                                        protocol: "TCP".to_string(),
+                                        local_address: name_col.to_string(),
+                                        port,
+                                        pid,
+                                        process_name: proc_name,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    ports.sort_by_key(|p| p.port);
-    Ok(ports)
+        ports.sort_by_key(|p| p.port);
+        Ok(ports)
+    }).await
 }
 
 #[tauri::command]
-fn kill_process_by_pid(pid: u32, tree: Option<bool>) -> Result<(), String> {
-    // tree = true memakai /T agar seluruh process tree (node/vite/cargo) ikut mati,
-    // bukan hanya parent-nya. Port pun langsung lepas tanpa sisa proses yatim.
-    let kill_tree = tree.unwrap_or(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("taskkill");
-        cmd.arg("/F");
-        if kill_tree {
-            cmd.arg("/T");
+async fn kill_process_by_pid(pid: u32, tree: Option<bool>) -> Result<(), String> {
+    run_blocking(move || {
+        let kill_tree = tree.unwrap_or(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("taskkill");
+            cmd.arg("/F");
+            if kill_tree {
+                cmd.arg("/T");
+            }
+            cmd.arg("/PID").arg(pid.to_string());
+            cmd.creation_flags(0x08000000);
+            let output = cmd.output().map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).to_string();
+                return Err(if err.trim().is_empty() { "Gagal mematikan proses".to_string() } else { err });
+            }
+            Ok(())
         }
-        cmd.arg("/PID").arg(pid.to_string());
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).to_string();
-            return Err(if err.trim().is_empty() { "Gagal mematikan proses".to_string() } else { err });
-        }
-        Ok(())
-    }
 
-    #[cfg(not(windows))]
-    {
-        let mut cmd = std::process::Command::new("kill");
-        cmd.arg("-9").arg(pid.to_string());
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("Gagal mematikan proses".to_string());
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new("kill");
+            cmd.arg("-9").arg(pid.to_string());
+            let output = cmd.output().map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err("Gagal mematikan proses".to_string());
+            }
+            Ok(())
         }
-        Ok(())
-    }
+    }).await
 }
 
 // ===== WSL =====
@@ -2296,15 +2236,17 @@ fn list_wsl_distros() -> Vec<String> {
 }
 
 #[tauri::command]
-fn get_wsl_distros() -> Vec<ShellInfo> {
-    list_wsl_distros()
-        .into_iter()
-        .map(|d| ShellInfo {
-            name: format!("WSL: {}", d),
-            path: format!("wsl.exe -d {}", d),
-            icon: "linux".into(),
-        })
-        .collect()
+async fn get_wsl_distros() -> Result<Vec<ShellInfo>, String> {
+    run_blocking(|| {
+        Ok(list_wsl_distros()
+            .into_iter()
+            .map(|d| ShellInfo {
+                name: format!("WSL: {}", d),
+                path: format!("wsl.exe -d {}", d),
+                icon: "linux".into(),
+            })
+            .collect())
+    }).await
 }
 
 // ===== Task Runner =====
@@ -2417,13 +2359,8 @@ fn discover_tasks(root_path: String) -> Vec<TaskDefinition> {
 
 // ===== Utilitas Git =====
 fn run_git_output(root: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(args).env("GIT_TERMINAL_PROMPT", "0").current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    let mut cmd = new_git_cmd(root);
+    cmd.args(args);
     let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2446,34 +2383,38 @@ struct GitAheadBehind {
 }
 
 #[tauri::command]
-fn git_fetch(repo_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    run_git_output(root, &["fetch", "--all", "--prune"])
+async fn git_fetch(repo_path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        run_git_output(root, &["fetch", "--all", "--prune"])
+    }).await
 }
 
 #[tauri::command]
-fn git_ahead_behind(repo_path: String) -> Result<GitAheadBehind, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let upstream = run_git_output(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        .unwrap_or_default();
+async fn git_ahead_behind(repo_path: String) -> Result<GitAheadBehind, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let upstream = run_git_output(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            .unwrap_or_default();
 
-    if upstream.is_empty() {
-        return Ok(GitAheadBehind { ahead: 0, behind: 0, upstream: String::new(), has_upstream: false });
-    }
+        if upstream.is_empty() {
+            return Ok(GitAheadBehind { ahead: 0, behind: 0, upstream: String::new(), has_upstream: false });
+        }
 
-    let counts = run_git_output(root, &["rev-list", "--left-right", "--count", &format!("HEAD...{}", upstream)])
-        .unwrap_or_default();
-    let mut parts = counts.split_whitespace();
-    let ahead = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    let behind = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let counts = run_git_output(root, &["rev-list", "--left-right", "--count", &format!("HEAD...{}", upstream)])
+            .unwrap_or_default();
+        let mut parts = counts.split_whitespace();
+        let ahead = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let behind = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
 
-    Ok(GitAheadBehind { ahead, behind, upstream, has_upstream: true })
+        Ok(GitAheadBehind { ahead, behind, upstream, has_upstream: true })
+    }).await
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -2486,109 +2427,124 @@ struct GitStashEntry {
 }
 
 #[tauri::command]
-fn git_stash_list(repo_path: String) -> Result<Vec<GitStashEntry>, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let raw = run_git_output(root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"])?;
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
+async fn git_stash_list(repo_path: String) -> Result<Vec<GitStashEntry>, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let raw = run_git_output(root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"])?;
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
 
-    Ok(raw
-        .lines()
-        .filter_map(|line| {
-            let mut cols = line.split('\u{1f}');
-            let selector = cols.next()?.trim().to_string();
-            let message = cols.next().unwrap_or("").to_string();
-            let date = cols.next().unwrap_or("").trim().to_string();
-            // "On main: pesan" -> branch "main"
-            let branch = message
-                .strip_prefix("On ")
-                .and_then(|rest| rest.split(':').next())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let index: u32 = selector.trim_start_matches("stash@{").trim_end_matches('}').parse().unwrap_or(0);
-            Some(GitStashEntry { index, selector, message, branch, date })
-        })
-        .collect())
+        Ok(raw
+            .lines()
+            .filter_map(|line| {
+                let mut cols = line.split('\u{1f}');
+                let selector = cols.next()?.trim().to_string();
+                let message = cols.next().unwrap_or("").to_string();
+                let date = cols.next().unwrap_or("").trim().to_string();
+                let branch = message
+                    .strip_prefix("On ")
+                    .and_then(|rest| rest.split(':').next())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let index: u32 = selector.trim_start_matches("stash@{").trim_end_matches('}').parse().unwrap_or(0);
+                Some(GitStashEntry { index, selector, message, branch, date })
+            })
+            .collect())
+    }).await
 }
 
 #[tauri::command]
-fn git_stash_save(repo_path: String, message: Option<String>) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    match message {
-        Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["stash", "push", "-m", msg.trim()]),
-        _ => run_git_output(root, &["stash", "push"]),
-    }
+async fn git_stash_save(repo_path: String, message: Option<String>) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        match message {
+            Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["stash", "push", "-m", msg.trim()]),
+            _ => run_git_output(root, &["stash", "push"]),
+        }
+    }).await
 }
 
 #[tauri::command]
-fn git_stash_apply(repo_path: String, selector: String, pop: Option<bool>) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let args = if pop.unwrap_or(false) {
-        vec!["stash", "pop", selector.as_str()]
-    } else {
-        vec!["stash", "apply", selector.as_str()]
-    };
-    run_git_output(root, &args)
+async fn git_stash_apply(repo_path: String, selector: String, pop: Option<bool>) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let args = if pop.unwrap_or(false) {
+            vec!["stash", "pop", selector.as_str()]
+        } else {
+            vec!["stash", "apply", selector.as_str()]
+        };
+        run_git_output(root, &args)
+    }).await
 }
 
 #[tauri::command]
-fn git_stash_drop(repo_path: String, selector: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    run_git_output(root, &["stash", "drop", selector.as_str()])
+async fn git_stash_drop(repo_path: String, selector: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        run_git_output(root, &["stash", "drop", selector.as_str()])
+    }).await
 }
 
 #[tauri::command]
-fn git_stash_show(repo_path: String, selector: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    run_git_output(root, &["stash", "show", "-p", selector.as_str()])
+async fn git_stash_show(repo_path: String, selector: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        run_git_output(root, &["stash", "show", "-p", selector.as_str()])
+    }).await
 }
 
 #[tauri::command]
-fn git_amend(repo_path: String, message: Option<String>) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    match message {
-        Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["commit", "--amend", "-m", msg.trim()]),
-        _ => run_git_output(root, &["commit", "--amend", "--no-edit"]),
-    }
+async fn git_amend(repo_path: String, message: Option<String>) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        match message {
+            Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["commit", "--amend", "-m", msg.trim()]),
+            _ => run_git_output(root, &["commit", "--amend", "--no-edit"]),
+        }
+    }).await
 }
 
 #[tauri::command]
-fn git_cherry_pick(repo_path: String, commit_hash: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    run_git_output(root, &["cherry-pick", "--no-edit", commit_hash.trim()])
+async fn git_cherry_pick(repo_path: String, commit_hash: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        run_git_output(root, &["cherry-pick", "--no-edit", commit_hash.trim()])
+    }).await
 }
 
 #[tauri::command]
-fn git_get_tags(repo_path: String) -> Result<Vec<String>, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let raw = run_git_output(root, &["tag", "--sort=-creatordate"])?;
-    Ok(raw.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+async fn git_get_tags(repo_path: String) -> Result<Vec<String>, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let raw = run_git_output(root, &["tag", "--sort=-creatordate"])?;
+        Ok(raw.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    }).await
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -2603,132 +2559,140 @@ pub struct GitWorktreeEntry {
 }
 
 #[tauri::command]
-fn git_worktree_list(repo_path: String) -> Result<Vec<GitWorktreeEntry>, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let raw = run_git_output(root, &["worktree", "list", "--porcelain"])?;
-    let mut entries = Vec::new();
-    let mut current_path = String::new();
-    let mut current_head = String::new();
-    let mut current_branch = String::new();
-    let mut current_locked = false;
-    let mut current_lock_reason = None;
-    let mut current_prunable = false;
+async fn git_worktree_list(repo_path: String) -> Result<Vec<GitWorktreeEntry>, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let raw = run_git_output(root, &["worktree", "list", "--porcelain"])?;
+        let mut entries = Vec::new();
+        let mut current_path = String::new();
+        let mut current_head = String::new();
+        let mut current_branch = String::new();
+        let mut current_locked = false;
+        let mut current_lock_reason = None;
+        let mut current_prunable = false;
 
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            if !current_path.is_empty() {
-                entries.push(GitWorktreeEntry {
-                    path: current_path.clone(),
-                    head: current_head.clone(),
-                    branch: current_branch.clone(),
-                    is_main: entries.is_empty(),
-                    is_locked: current_locked,
-                    lock_reason: current_lock_reason.clone(),
-                    is_prunable: current_prunable,
-                });
-                current_path.clear();
-                current_head.clear();
-                current_branch.clear();
-                current_locked = false;
-                current_lock_reason = None;
-                current_prunable = false;
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                if !current_path.is_empty() {
+                    entries.push(GitWorktreeEntry {
+                        path: current_path.clone(),
+                        head: current_head.clone(),
+                        branch: current_branch.clone(),
+                        is_main: entries.is_empty(),
+                        is_locked: current_locked,
+                        lock_reason: current_lock_reason.clone(),
+                        is_prunable: current_prunable,
+                    });
+                    current_path.clear();
+                    current_head.clear();
+                    current_branch.clear();
+                    current_locked = false;
+                    current_lock_reason = None;
+                    current_prunable = false;
+                }
+                continue;
             }
-            continue;
+
+            if let Some(p) = line.strip_prefix("worktree ") {
+                current_path = p.trim().to_string();
+            } else if let Some(h) = line.strip_prefix("HEAD ") {
+                current_head = h.trim().to_string();
+            } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+                current_branch = b.trim().to_string();
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                current_branch = b.trim().to_string();
+            } else if line == "detached" {
+                current_branch = "HEAD (detached)".to_string();
+            } else if line.starts_with("locked") {
+                current_locked = true;
+                let reason = line.strip_prefix("locked").unwrap_or("").trim();
+                if !reason.is_empty() {
+                    current_lock_reason = Some(reason.to_string());
+                }
+            } else if line.starts_with("prunable") {
+                current_prunable = true;
+            }
         }
 
-        if let Some(p) = line.strip_prefix("worktree ") {
-            current_path = p.trim().to_string();
-        } else if let Some(h) = line.strip_prefix("HEAD ") {
-            current_head = h.trim().to_string();
-        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
-            current_branch = b.trim().to_string();
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            current_branch = b.trim().to_string();
-        } else if line == "detached" {
-            current_branch = "HEAD (detached)".to_string();
-        } else if line.starts_with("locked") {
-            current_locked = true;
-            let reason = line.strip_prefix("locked").unwrap_or("").trim();
-            if !reason.is_empty() {
-                current_lock_reason = Some(reason.to_string());
-            }
-        } else if line.starts_with("prunable") {
-            current_prunable = true;
+        if !current_path.is_empty() {
+            entries.push(GitWorktreeEntry {
+                path: current_path,
+                head: current_head,
+                branch: current_branch,
+                is_main: entries.is_empty(),
+                is_locked: current_locked,
+                lock_reason: current_lock_reason,
+                is_prunable: current_prunable,
+            });
         }
-    }
 
-    if !current_path.is_empty() {
-        entries.push(GitWorktreeEntry {
-            path: current_path,
-            head: current_head,
-            branch: current_branch,
-            is_main: entries.is_empty(),
-            is_locked: current_locked,
-            lock_reason: current_lock_reason,
-            is_prunable: current_prunable,
-        });
-    }
-
-    Ok(entries)
+        Ok(entries)
+    }).await
 }
 
 #[tauri::command]
-fn git_worktree_add(
+async fn git_worktree_add(
     repo_path: String,
     path: String,
     branch: String,
     new_branch: bool,
 ) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path repo tidak ditemukan".into());
-    }
-    let target_path = path.trim();
-    let target_branch = branch.trim();
-    if target_path.is_empty() {
-        return Err("Path folder worktree tidak boleh kosong".into());
-    }
-    if target_branch.is_empty() {
-        return Err("Branch tidak boleh kosong".into());
-    }
-    if new_branch {
-        run_git_output(root, &["worktree", "add", "-b", target_branch, target_path])
-    } else {
-        run_git_output(root, &["worktree", "add", target_path, target_branch])
-    }
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path repo tidak ditemukan".into());
+        }
+        let target_path = path.trim();
+        let target_branch = branch.trim();
+        if target_path.is_empty() {
+            return Err("Path folder worktree tidak boleh kosong".into());
+        }
+        if target_branch.is_empty() {
+            return Err("Branch tidak boleh kosong".into());
+        }
+        if new_branch {
+            run_git_output(root, &["worktree", "add", "-b", target_branch, target_path])
+        } else {
+            run_git_output(root, &["worktree", "add", target_path, target_branch])
+        }
+    }).await
 }
 
 #[tauri::command]
-fn git_worktree_remove(repo_path: String, worktree_path: String, force: bool) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path repo tidak ditemukan".into());
-    }
-    if force {
-        run_git_output(root, &["worktree", "remove", "--force", worktree_path.trim()])
-    } else {
-        run_git_output(root, &["worktree", "remove", worktree_path.trim()])
-    }
+async fn git_worktree_remove(repo_path: String, worktree_path: String, force: bool) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path repo tidak ditemukan".into());
+        }
+        if force {
+            run_git_output(root, &["worktree", "remove", "--force", worktree_path.trim()])
+        } else {
+            run_git_output(root, &["worktree", "remove", worktree_path.trim()])
+        }
+    }).await
 }
 
 #[tauri::command]
-fn git_create_tag(repo_path: String, tag_name: String, message: Option<String>) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let name = tag_name.trim();
-    if name.is_empty() {
-        return Err("Nama tag tidak boleh kosong".into());
-    }
-    match message {
-        Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["tag", "-a", name, "-m", msg.trim()]),
-        _ => run_git_output(root, &["tag", name]),
-    }
+async fn git_create_tag(repo_path: String, tag_name: String, message: Option<String>) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let name = tag_name.trim();
+        if name.is_empty() {
+            return Err("Nama tag tidak boleh kosong".into());
+        }
+        match message {
+            Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["tag", "-a", name, "-m", msg.trim()]),
+            _ => run_git_output(root, &["tag", name]),
+        }
+    }).await
 }
 
 // ===== Utilitas GitHub CLI & Remote =====
@@ -2757,96 +2721,110 @@ fn run_gh_output(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn git_get_remote_url(repo_path: String) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    run_git_output(root, &["config", "--get", "remote.origin.url"])
-        .or_else(|_| run_git_output(root, &["remote", "get-url", "origin"]))
-}
-
-#[tauri::command]
-fn gh_is_available() -> bool {
-    let mut cmd = std::process::Command::new("gh");
-    cmd.arg("--version");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.output().map(|o| o.status.success()).unwrap_or(false)
-}
-
-#[tauri::command]
-fn gh_run_list(repo_path: String, branch: Option<String>, limit: Option<usize>) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let limit_str = limit.unwrap_or(20).to_string();
-    let mut args = vec![
-        "run", "list",
-        "--json", "databaseId,name,headBranch,headSha,status,conclusion,event,createdAt,updatedAt,url,number,workflowName,displayTitle",
-        "-L", &limit_str,
-    ];
-    let branch_str;
-    if let Some(b) = &branch {
-        if !b.trim().is_empty() {
-            branch_str = b.trim();
-            args.push("-b");
-            args.push(branch_str);
+async fn git_get_remote_url(repo_path: String) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
         }
-    }
-    run_gh_output(root, &args)
+        run_git_output(root, &["config", "--get", "remote.origin.url"])
+            .or_else(|_| run_git_output(root, &["remote", "get-url", "origin"]))
+    }).await
 }
 
 #[tauri::command]
-fn gh_run_view_jobs(repo_path: String, run_id: u64) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let id_str = run_id.to_string();
-    run_gh_output(root, &["run", "view", &id_str, "--json", "jobs"])
-}
-
-#[tauri::command]
-fn gh_run_rerun(repo_path: String, run_id: u64) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let id_str = run_id.to_string();
-    run_gh_output(root, &["run", "rerun", &id_str])
-}
-
-#[tauri::command]
-fn gh_run_cancel(repo_path: String, run_id: u64) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let id_str = run_id.to_string();
-    run_gh_output(root, &["run", "cancel", &id_str])
-}
-
-#[tauri::command]
-fn gh_workflow_run(repo_path: String, workflow: String, branch: Option<String>) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let mut args = vec!["workflow", "run", workflow.trim()];
-    let branch_str;
-    if let Some(b) = &branch {
-        if !b.trim().is_empty() {
-            branch_str = b.trim();
-            args.push("--ref");
-            args.push(branch_str);
+async fn gh_is_available() -> Result<bool, String> {
+    run_blocking(|| {
+        let mut cmd = std::process::Command::new("gh");
+        cmd.arg("--version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
         }
-    }
-    run_gh_output(root, &args)
+        Ok(cmd.output().map(|o| o.status.success()).unwrap_or(false))
+    }).await
+}
+
+#[tauri::command]
+async fn gh_run_list(repo_path: String, branch: Option<String>, limit: Option<usize>) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let limit_str = limit.unwrap_or(20).to_string();
+        let mut args = vec![
+            "run", "list",
+            "--json", "databaseId,name,headBranch,headSha,status,conclusion,event,createdAt,updatedAt,url,number,workflowName,displayTitle",
+            "-L", &limit_str,
+        ];
+        let branch_str;
+        if let Some(b) = &branch {
+            if !b.trim().is_empty() {
+                branch_str = b.trim();
+                args.push("-b");
+                args.push(branch_str);
+            }
+        }
+        run_gh_output(root, &args)
+    }).await
+}
+
+#[tauri::command]
+async fn gh_run_view_jobs(repo_path: String, run_id: u64) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let id_str = run_id.to_string();
+        run_gh_output(root, &["run", "view", &id_str, "--json", "jobs"])
+    }).await
+}
+
+#[tauri::command]
+async fn gh_run_rerun(repo_path: String, run_id: u64) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let id_str = run_id.to_string();
+        run_gh_output(root, &["run", "rerun", &id_str])
+    }).await
+}
+
+#[tauri::command]
+async fn gh_run_cancel(repo_path: String, run_id: u64) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let id_str = run_id.to_string();
+        run_gh_output(root, &["run", "cancel", &id_str])
+    }).await
+}
+
+#[tauri::command]
+async fn gh_workflow_run(repo_path: String, workflow: String, branch: Option<String>) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let mut args = vec!["workflow", "run", workflow.trim()];
+        let branch_str;
+        if let Some(b) = &branch {
+            if !b.trim().is_empty() {
+                branch_str = b.trim();
+                args.push("--ref");
+                args.push(branch_str);
+            }
+        }
+        run_gh_output(root, &args)
+    }).await
 }
 
 // ===== Utilitas GitLab CLI =====
@@ -2875,93 +2853,106 @@ fn run_glab_output(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn glab_is_available() -> bool {
-    let mut cmd = std::process::Command::new("glab");
-    cmd.arg("--version");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+async fn glab_is_available() -> Result<bool, String> {
+    run_blocking(|| {
+        let mut cmd = std::process::Command::new("glab");
+        cmd.arg("--version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        Ok(cmd.output().map(|o| o.status.success()).unwrap_or(false))
+    }).await
 }
 
 #[tauri::command]
-fn glab_pipeline_list(repo_path: String, limit: Option<usize>) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let limit_str = limit.unwrap_or(20).to_string();
-    run_glab_output(root, &["pipeline", "list", "--output", "json", "-p", "1", "-P", &limit_str])
+async fn glab_pipeline_list(repo_path: String, limit: Option<usize>) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let limit_str = limit.unwrap_or(20).to_string();
+        run_glab_output(root, &["pipeline", "list", "--output", "json", "-p", "1", "-P", &limit_str])
+    }).await
 }
 
 #[tauri::command]
-fn glab_pipeline_view(repo_path: String, pipeline_id: u64) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let id_str = pipeline_id.to_string();
-    run_glab_output(root, &["ci", "view", &id_str, "--output", "json"])
+async fn glab_pipeline_view(repo_path: String, pipeline_id: u64) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let id_str = pipeline_id.to_string();
+        run_glab_output(root, &["ci", "view", &id_str, "--output", "json"])
+    }).await
 }
 
 #[tauri::command]
-fn glab_pipeline_retry(repo_path: String, pipeline_id: u64) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let id_str = pipeline_id.to_string();
-    run_glab_output(root, &["ci", "retry", &id_str])
+async fn glab_pipeline_retry(repo_path: String, pipeline_id: u64) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let id_str = pipeline_id.to_string();
+        run_glab_output(root, &["ci", "retry", &id_str])
+    }).await
 }
 
 #[tauri::command]
-fn glab_pipeline_cancel(repo_path: String, pipeline_id: u64) -> Result<String, String> {
-    let root = Path::new(&repo_path);
-    if !root.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-    let id_str = pipeline_id.to_string();
-    run_glab_output(root, &["ci", "cancel", &id_str])
+async fn glab_pipeline_cancel(repo_path: String, pipeline_id: u64) -> Result<String, String> {
+    run_blocking(move || {
+        let root = Path::new(&repo_path);
+        if !root.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
+        let id_str = pipeline_id.to_string();
+        run_glab_output(root, &["ci", "cancel", &id_str])
+    }).await
 }
 
 #[tauri::command]
-fn git_get_credential_token(host: String) -> Result<String, String> {
-    use std::io::Write;
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(&["credential", "fill"])
-        .env("GIT_TERMINAL_PROMPT", "0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.stdin(std::process::Stdio::piped());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
+async fn git_get_credential_token(host: String) -> Result<String, String> {
+    run_blocking(move || {
+        use std::io::Write;
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(&["credential", "fill"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.stdin(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::null());
 
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let input = format!("protocol=https\nhost={}\n\n", host.trim());
-        let _ = stdin.write_all(input.as_bytes());
-    }
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let input = format!("protocol=https\nhost={}\n\n", host.trim());
+            let _ = stdin.write_all(input.as_bytes());
+        }
 
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Gagal mengambil credential dari git".into());
-    }
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("Gagal mengambil credential dari git".into());
+        }
 
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if let Some(token) = line.strip_prefix("password=") {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if let Some(token) = line.strip_prefix("password=") {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_string());
+                }
             }
         }
-    }
-    Err("Password tidak ditemukan di credential helper".into())
+        Err("Password tidak ditemukan di credential helper".into())
+    }).await
 }
 
 #[tauri::command]
@@ -3059,7 +3050,7 @@ fn setup_taskbar_jumplist() {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{Interface, GUID, PCWSTR};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
@@ -3068,65 +3059,76 @@ fn setup_taskbar_jumplist() {
         IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink,
     };
 
-    let _ = unsafe {
+    // Set AppUserModelID di main thread sebelum window dibuat
+    unsafe {
         let app_id: Vec<u16> = OsStr::new("com.mytermin.workspace")
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_id.as_ptr()));
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
 
-        let custom_list: ICustomDestinationList = match CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER) {
-            Ok(cl) => cl,
-            Err(_) => return,
-        };
+    // COM JumpList dipindah ke background thread agar tidak memblokir startup window
+    std::thread::spawn(|| {
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        let mut max_slots: u32 = 0;
-        let _removed: windows::core::Result<IObjectArray> = custom_list.BeginList(&mut max_slots);
-
-        let exe_path = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let exe_str: Vec<u16> = exe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-
-        // Task 1: New Blank Window
-        let link_blank: IShellLinkW = match CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) {
-            Ok(l) => l,
-            Err(_) => return,
-        };
-        let _ = link_blank.SetPath(PCWSTR(exe_str.as_ptr()));
-        let args_blank: Vec<u16> = OsStr::new("--blank").encode_wide().chain(std::iter::once(0)).collect();
-        let _ = link_blank.SetArguments(PCWSTR(args_blank.as_ptr()));
-        let desc_blank: Vec<u16> = OsStr::new("Buka instance baru dengan workspace kosong").encode_wide().chain(std::iter::once(0)).collect();
-        let _ = link_blank.SetDescription(PCWSTR(desc_blank.as_ptr()));
-
-        // Set Title Property on IShellLink (PKEY_Title: {F29F85E0-4FF9-1068-AB91-08002B27B3D9}, 2)
-        if let Ok(prop_store) = link_blank.cast::<IPropertyStore>() {
-            use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
-            let key = PROPERTYKEY {
-                fmtid: GUID::from_u128(0xF29F85E0_4FF9_1068_AB91_08002B27B3D9),
-                pid: 2,
+            let custom_list: ICustomDestinationList = match CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER) {
+                Ok(cl) => cl,
+                Err(_) => {
+                    if com_hr.is_ok() { CoUninitialize(); }
+                    return;
+                }
             };
-            let title_wide: Vec<u16> = OsStr::new("New Blank Window").encode_wide().chain(std::iter::once(0)).collect();
-            if let Ok(pv) = windows::Win32::System::Com::StructuredStorage::InitPropVariantFromStringVector(
-                Some(&[PCWSTR(title_wide.as_ptr())]),
-            ) {
-                let _ = prop_store.SetValue(&key, &pv);
-                let _ = prop_store.Commit();
+
+            let mut max_slots: u32 = 0;
+            let _removed: windows::core::Result<IObjectArray> = custom_list.BeginList(&mut max_slots);
+
+            let exe_path = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(_) => {
+                    if com_hr.is_ok() { CoUninitialize(); }
+                    return;
+                }
+            };
+            let exe_str: Vec<u16> = exe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+
+            if let Ok(link_blank) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+                let _ = link_blank.SetPath(PCWSTR(exe_str.as_ptr()));
+                let args_blank: Vec<u16> = OsStr::new("--blank").encode_wide().chain(std::iter::once(0)).collect();
+                let _ = link_blank.SetArguments(PCWSTR(args_blank.as_ptr()));
+                let desc_blank: Vec<u16> = OsStr::new("Buka instance baru dengan workspace kosong").encode_wide().chain(std::iter::once(0)).collect();
+                let _ = link_blank.SetDescription(PCWSTR(desc_blank.as_ptr()));
+
+                if let Ok(prop_store) = link_blank.cast::<IPropertyStore>() {
+                    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+                    let key = PROPERTYKEY {
+                        fmtid: GUID::from_u128(0xF29F85E0_4FF9_1068_AB91_08002B27B3D9),
+                        pid: 2,
+                    };
+                    let title_wide: Vec<u16> = OsStr::new("New Blank Window").encode_wide().chain(std::iter::once(0)).collect();
+                    if let Ok(pv) = windows::Win32::System::Com::StructuredStorage::InitPropVariantFromStringVector(
+                        Some(&[PCWSTR(title_wide.as_ptr())]),
+                    ) {
+                        let _ = prop_store.SetValue(&key, &pv);
+                        let _ = prop_store.Commit();
+                    }
+                }
+
+                if let Ok(task_collection) = CoCreateInstance::<_, IObjectCollection>(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER) {
+                    let _ = task_collection.AddObject(&link_blank);
+                    if let Ok(obj_array) = task_collection.cast::<IObjectArray>() {
+                        let _ = custom_list.AddUserTasks(&obj_array);
+                    }
+                }
+            }
+
+            let _ = custom_list.CommitList();
+            if com_hr.is_ok() {
+                CoUninitialize();
             }
         }
-
-        // Add to Tasks category via IObjectCollection
-        if let Ok(task_collection) = CoCreateInstance::<_, IObjectCollection>(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER) {
-            let _ = task_collection.AddObject(&link_blank);
-            if let Ok(obj_array) = task_collection.cast::<IObjectArray>() {
-                let _ = custom_list.AddUserTasks(&obj_array);
-            }
-        }
-
-        let _ = custom_list.CommitList();
-    };
+    });
 }
 
 fn main() {
@@ -3303,4 +3305,25 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_case_insensitive_safe;
+
+    #[test]
+    fn test_replace_case_insensitive_ascii_and_unicode() {
+        let (out, count) = replace_case_insensitive_safe("Hello WORLD world", "world", "Rust");
+        assert_eq!(out, "Hello Rust Rust");
+        assert_eq!(count, 2);
+
+        // Karakter Unicode dengan panjang byte berubah saat lowercase (İ -> i\u{307}, ẞ -> ß)
+        let (u_out, u_count) = replace_case_insensitive_safe("İstanbul FOO foo", "foo", "bar");
+        assert_eq!(u_out, "İstanbul bar bar");
+        assert_eq!(u_count, 2);
+
+        let (u2_out, u2_count) = replace_case_insensitive_safe("Straße STRASSE", "strasse", "weg");
+        assert_eq!(u2_out, "Straße weg");
+        assert_eq!(u2_count, 1);
+    }
 }

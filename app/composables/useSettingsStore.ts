@@ -187,12 +187,29 @@ export const sendDesktopNotification = (title: string, body: string) => {
   }
 }
 
-export const playCompletionChime = () => {
-  if (typeof window === 'undefined') return
+let sharedAudioCtx: AudioContext | null = null
+
+export const getSharedAudioContext = (): AudioContext | null => {
+  if (typeof window === 'undefined') return null
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
-    if (!AudioCtx) return
-    const ctx = new AudioCtx()
+    if (!AudioCtx) return null
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx()
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {})
+    }
+    return sharedAudioCtx
+  } catch {
+    return null
+  }
+}
+
+export const playCompletionChime = () => {
+  const ctx = getSharedAudioContext()
+  if (!ctx) return
+  try {
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
     osc.type = 'sine'

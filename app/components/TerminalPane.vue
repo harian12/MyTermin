@@ -28,7 +28,7 @@ import {
 import { TERMINAL_THEMES } from '~/composables/useThemes'
 import { winPathToWsl } from '~/utils/msysPath'
 import type { PtyStats } from '~/types/terminal'
-import { sendDesktopNotification, playCompletionChime } from '~/composables/useSettingsStore'
+import { sendDesktopNotification, playCompletionChime, getSharedAudioContext } from '~/composables/useSettingsStore'
 import { useEditorStore } from '~/composables/useEditorStore'
 
 interface Props {
@@ -114,6 +114,8 @@ let wasProcessBusy = false
 let commandStartTime = 0
 let lastPromptCwdAt = 0
 let cwdDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let bellTimer: ReturnType<typeof setTimeout> | null = null
+let initialCmdTimer: ReturnType<typeof setTimeout> | null = null
 
 const isPtyReady = ref(false)
 const isPtyExited = ref(false)
@@ -379,15 +381,21 @@ const handleCommandCompletion = (exactDurationMs?: number) => {
 // untuk notification rule, lalu tangkap metadata shell integration & cwd.
 const handleIncomingData = (data: string) => {
   term?.write(data)
-  trackOutput(props.paneId, data)
+  const rules = settings.value.notificationRules || []
+  const needsOutputBuffer =
+    settings.value.enableNotifications !== false &&
+    rules.some(r => r.enabled && (r.kind === 'keyword' || r.kind === 'regex'))
+  if (needsOutputBuffer) {
+    trackOutput(props.paneId, data)
+  }
 
-    const payload = parsePayload(data)
-    if (payload) {
-      reportIdle(props.paneId, payload)
-      if (payload.ms !== undefined) {
-        handleCommandCompletion(payload.ms)
-      }
-      if (payload.cwd) {
+  const payload = parsePayload(data)
+  if (payload) {
+    reportIdle(props.paneId, payload)
+    if (payload.ms !== undefined) {
+      handleCommandCompletion(payload.ms)
+    }
+    if (payload.cwd) {
       updateTerminalCwd(props.paneId, payload.cwd)
     }
     triggerGitRefresh()
@@ -397,7 +405,7 @@ const handleIncomingData = (data: string) => {
         props.paneId,
         props.title,
         status,
-        settings.value.notificationRules || [],
+        rules,
         settings.value.enableNotifications !== false
       )
       if (reason) {
@@ -531,7 +539,7 @@ const initTerminal = async () => {
   term.registerLinkProvider({
     provideLinks: (bufferLineNumber: number, callback: (links: any[]) => void) => {
       const line = term?.buffer.active.getLine(bufferLineNumber - 1)?.translateToString(true)
-      if (!line) return callback([])
+      if (!line || line.length > 2000) return callback([])
 
       const links: any[] = []
       const regex = /(?:(?:[a-zA-Z]:[\\/]|(?:\.{1,2}[\\/])|[a-zA-Z0-9_.-]+[\\/])[a-zA-Z0-9_.\-\\/]+\.[a-zA-Z0-9]+)(?::(\d+)(?::(\d+))?)?/g
@@ -582,7 +590,8 @@ const initTerminal = async () => {
     }
   }
 
-  if (settings.value.enableWebgl !== false) {
+  const attachWebgl = () => {
+    if (webglAddon || !term || !props.isTabActive || settings.value.enableWebgl === false) return
     try {
       webglAddon = new WebglAddon()
       webglAddon.onContextLoss(() => {
@@ -597,6 +606,8 @@ const initTerminal = async () => {
       webglAddon = null
     }
   }
+
+  attachWebgl()
 
   // Forward critical shortcuts (Ctrl+C selection copy, Ctrl+Tab, Custom Keybindings, etc.)
   term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
@@ -722,7 +733,8 @@ const initTerminal = async () => {
 
   term.onBell(() => {
     isBellRinging.value = true
-    setTimeout(() => {
+    if (bellTimer) clearTimeout(bellTimer)
+    bellTimer = setTimeout(() => {
       isBellRinging.value = false
     }, 250)
     if (settings.value.audioBell) {
@@ -810,7 +822,8 @@ const initTerminal = async () => {
     // hanya direktori terakhir yang dipulihkan via props.cwd.
       if (props.initialCommand) {
         const initialCommand = props.initialCommand
-        setTimeout(() => {
+        if (initialCmdTimer) clearTimeout(initialCmdTimer)
+        initialCmdTimer = setTimeout(() => {
           const formattedCmd = initialCommand.endsWith('\r') || initialCommand.endsWith('\n') ? initialCommand : `${initialCommand}\r`
           if (commandStartTime === 0) commandStartTime = Date.now()
           writePty(props.paneId, formattedCmd)
@@ -904,11 +917,9 @@ const resetTerminal = () => {
 }
 
 const playAudioBell = () => {
-  if (typeof window === 'undefined') return
+  const ctx = getSharedAudioContext()
+  if (!ctx) return
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext
-    if (!AudioContextClass) return
-    const ctx = new AudioContextClass()
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
     osc.type = 'sine'
@@ -1087,12 +1098,28 @@ watch(
   (isActive) => {
     if (isActive) {
       clearTerminalAlert(props.paneId)
+      if (settings.value.enableWebgl !== false && !webglAddon && term) {
+        try {
+          webglAddon = new WebglAddon()
+          webglAddon.onContextLoss(() => {
+            try { webglAddon?.dispose() } catch {}
+            webglAddon = null
+          })
+          term.loadAddon(webglAddon)
+        } catch {
+          webglAddon = null
+        }
+      }
       nextTick(() => {
         safeFit()
         if (props.isActive) {
           term?.focus()
         }
       })
+    } else if (webglAddon) {
+      // Lepas WebGL context saat tab tidak tampil agar tidak tembus batas context WebView2 di spek rendah
+      try { webglAddon.dispose() } catch {}
+      webglAddon = null
     }
   }
 )
@@ -1157,7 +1184,7 @@ watch(
 watch(
   () => settings.value.enableWebgl,
   (enabled) => {
-    if (enabled) {
+    if (enabled && props.isTabActive) {
       if (!webglAddon && term) {
         try {
           webglAddon = new WebglAddon()
@@ -1285,6 +1312,8 @@ onMounted(() => {
 
 onBeforeUnmount(async () => {
   if (cwdDebounceTimer) clearTimeout(cwdDebounceTimer)
+  if (bellTimer) clearTimeout(bellTimer)
+  if (initialCmdTimer) clearTimeout(initialCmdTimer)
   if (fitRafId !== null) {
     cancelAnimationFrame(fitRafId)
     fitRafId = null

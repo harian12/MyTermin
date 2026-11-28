@@ -38,6 +38,7 @@ const { settings } = useSettingsStore()
 const containerRef = ref<HTMLDivElement | null>(null)
 let editor: monaco.editor.IStandaloneCodeEditor | null = null
 let resizeObserver: ResizeObserver | null = null
+let layoutRafId: number | null = null
 let currentModelUri = ''
 
 const getLanguageFromFilename = (filename: string): string => {
@@ -311,9 +312,13 @@ onMounted(() => {
     emit('restart-ts')
   })
 
-  // Auto resize observer
+  // Auto resize observer (rAF-throttled agar drag divider tidak memicu layout sync berlebihan)
   resizeObserver = new ResizeObserver(() => {
-    editor?.layout()
+    if (layoutRafId !== null) return
+    layoutRafId = requestAnimationFrame(() => {
+      layoutRafId = null
+      editor?.layout()
+    })
   })
   resizeObserver.observe(containerRef.value)
 
@@ -430,6 +435,10 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  if (layoutRafId !== null) {
+    cancelAnimationFrame(layoutRafId)
+    layoutRafId = null
+  }
   if (resizeObserver) {
     resizeObserver.disconnect()
     resizeObserver = null

@@ -95,14 +95,19 @@ const handleResize = () => {
   emit('close')
 }
 
+const handleBlur = () => {
+  emit('close')
+}
+
 onMounted(() => {
   window.addEventListener('click', handleClickOutside)
-  window.addEventListener('blur', () => emit('close'))
+  window.addEventListener('blur', handleBlur)
   window.addEventListener('resize', handleResize)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', handleClickOutside)
+  window.removeEventListener('blur', handleBlur)
   window.removeEventListener('resize', handleResize)
 })
 </script>
