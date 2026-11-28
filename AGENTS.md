@@ -130,9 +130,9 @@ cargo clean --manifest-path src-tauri/Cargo.toml
 Setiap perubahan kode pada backend Rust (`src-tauri/`) maupun frontend Nuxt/Vue (`app/`) **WAJIB** mematuhi aturan berikut agar aplikasi tidak mengalami freeze / **Not Responding** di Windows maupun kehabisan memori/GPU di komputer berspesifikasi rendah:
 
 ### A. Backend Rust (`src-tauri/`)
-1. **Dilarang Menjalankan I/O atau Subproses Secara Sinkron di `#[tauri::command]`**:
-   - Semua command yang melakukan eksekusi subproses (`git`, `gh`, `glab`, `wsl.exe`, `netstat`, `taskkill`), traversal direktori (`read_dir` rekursif), pembacaan/penulisan file massal, pembacaan clipboard gambar, atau refresh `sysinfo` **WAJIB** menggunakan `async fn` dengan `run_blocking(...)` (`tokio::task::spawn_blocking`).
-   - Command sinkron hanya diizinkan untuk operasi mikro berurutan ketat yang tidak memblokir (mis. `write_pty`, `resize_pty`, `set_pty_cwd`, `window_*`).
+1. **Dilarang Menjalankan I/O, Clipboard, atau Subproses Secara Sinkron di `#[tauri::command]`**:
+   - Semua command yang melakukan eksekusi subproses (`git`, `gh`, `glab`, `wsl.exe`, `netstat`, `taskkill`, `explorer`, `cmd`), akses filesystem (`std::fs::*`, `Path::exists()`, `read_dir`), pembacaan/penulisan clipboard (`arboard`, `clipboard_win`), atau refresh `sysinfo` **WAJIB** menggunakan `async fn` dengan `run_blocking(...)` (`tokio::task::spawn_blocking`).
+   - Command sinkron hanya diizinkan untuk operasi memori/channel mikro berurutan ketat yang tidak memblokir (mis. `write_pty`, `resize_pty`, `set_pty_cwd`, `is_blank_startup`, `window_*`).
 2. **Dilarang Menahan Mutex Saat Operasi Lambat**:
    - Jangan pernah memanggil `Command::output()`, `taskkill`, network call, atau sleep saat masih memegang lock `sessions.lock()` atau `sys.lock()`. Keluarkan data dari `Mutex`, `drop` guard-nya terlebih dahulu, baru jalankan proses kill/I/O.
 3. **Subproses Non-Interaktif & Tanpa Kedipan Console di Windows**:
@@ -146,6 +146,7 @@ Setiap perubahan kode pada backend Rust (`src-tauri/`) maupun frontend Nuxt/Vue 
 5. **Keamanan Path, Symlink, & UTF-8 String Slicing**:
    - Penjelajahan direktori rekursif (`list_all_files`, `search_in_files`, `replace_in_files`, `copy_dir_all`) wajib melewati `ft.is_symlink()` untuk mencegah infinite loop junction/symlink Windows.
    - Operasi tulis/hapus dari path relatif (`git_discard`, temp file) wajib menolak komponen `ParentDir` (`..`) dan mencabut atribut `readonly` sebelum menghapus.
+   - Guard subfolder di Windows (`rename_path`, `copy_path`) **DILARANG** memakai `Path::starts_with` langsung karena bersifat case-sensitive pada nama folder Windows; wajib gunakan `is_same_or_subpath()` (normalisasi slash + case-insensitive + boundary `/`).
    - Pencarian/penggantian teks case-insensitive di Rust **DILARANG** mengiris `&content[..]` memakai byte offset dari `content.to_lowercase()`. Gunakan ASCII fast-path atau pemetaan indeks `char_indices()`.
 
 ### B. Frontend Nuxt / Vue / Monaco / xterm (`app/`)
@@ -161,6 +162,6 @@ Setiap perubahan kode pada backend Rust (`src-tauri/`) maupun frontend Nuxt/Vue 
    - `ResizeObserver` untuk Monaco Editor/DiffEditor wajib di-throttle dengan `requestAnimationFrame`.
    - `AudioContext` wajib memakai singleton `getSharedAudioContext()` (dilarang `new AudioContext()` per bunyi).
 4. **Perbandingan Path Windows Case-Insensitive & Performa Editor**:
-   - Semua pencocokan prefix path root Windows (`startsWith`) wajib menggunakan `.toLowerCase()` agar perbedaan huruf kapital drive (`C:\` vs `c:\`) tidak memutus Git badge, breadcrumb, dan relative path.
+   - Semua pencocokan prefix path root Windows (`startsWith`) wajib menormalisasi slash (`/`), menghapus trailing slash, menggunakan `.toLowerCase()`, dan mengecek boundary segmen (`path === root || path.startsWith(root + '/')`) agar `D:\app` tidak cocok dengan `D:\app2` dan perbedaan huruf kapital drive (`C:\` vs `c:\`) tidak memutus Git badge, breadcrumb, filter history, maupun update tab saat rename.
    - Jangan menjalankan `computeLineDiff` sinkron di computed properti saat mengetik jika hunks dari `MonacoDiffEditor` sudah tersedia.
    - Filter/skip parsing berat (`trackOutput` ANSI regex, `registerLinkProvider` pada baris >2000 karakter, `resolveFileImports` pada aset non-TS) bila tidak diperlukan.

@@ -121,6 +121,10 @@ onMounted(() => {
   window.addEventListener('keydown', onGridShortcut, true)
 })
 
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGridShortcut, true)
+})
+
 const editingTermId = ref<string | null>(null)
 const editingTitle = ref('')
 

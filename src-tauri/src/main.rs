@@ -144,52 +144,57 @@ async fn get_available_shells() -> Result<Vec<ShellInfo>, String> {
 }
 
 #[tauri::command]
-fn save_temp_image(bytes: Vec<u8>, ext: Option<String>) -> Result<String, String> {
-    let extension = ext
-        .as_deref()
-        .unwrap_or("png")
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect::<String>();
-    let clean_ext = if extension.is_empty() { "png".to_string() } else { extension };
-    let filename = format!("mytermin_img_{}.{}", uuid::Uuid::new_v4(), clean_ext);
-    let temp_path = std::env::temp_dir().join(filename);
-    
-    std::fs::write(&temp_path, bytes).map_err(|e| e.to_string())?;
-    
-    // Kembalikan path absolut sebagai string
-    Ok(temp_path.to_string_lossy().to_string())
+async fn save_temp_image(bytes: Vec<u8>, ext: Option<String>) -> Result<String, String> {
+    run_blocking(move || {
+        let extension = ext
+            .as_deref()
+            .unwrap_or("png")
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>();
+        let clean_ext = if extension.is_empty() { "png".to_string() } else { extension };
+        let filename = format!("mytermin_img_{}.{}", uuid::Uuid::new_v4(), clean_ext);
+        let temp_path = std::env::temp_dir().join(filename);
+
+        std::fs::write(&temp_path, bytes).map_err(|e| e.to_string())?;
+
+        Ok(temp_path.to_string_lossy().to_string())
+    }).await
 }
 
 #[tauri::command]
-fn save_temp_file(bytes: Vec<u8>, filename: String) -> Result<String, String> {
-    let file_stem = Path::new(&filename)
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or("");
-    let safe_filename = if file_stem.is_empty() {
-        format!("mytermin_file_{}.bin", uuid::Uuid::new_v4())
-    } else {
-        format!("mytermin_{}_{}", uuid::Uuid::new_v4(), file_stem)
-    };
-    let temp_path = std::env::temp_dir().join(safe_filename);
-    
-    std::fs::write(&temp_path, bytes).map_err(|e| e.to_string())?;
-    
-    Ok(temp_path.to_string_lossy().to_string())
+async fn save_temp_file(bytes: Vec<u8>, filename: String) -> Result<String, String> {
+    run_blocking(move || {
+        let file_stem = Path::new(&filename)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("");
+        let safe_filename = if file_stem.is_empty() {
+            format!("mytermin_file_{}.bin", uuid::Uuid::new_v4())
+        } else {
+            format!("mytermin_{}_{}", uuid::Uuid::new_v4(), file_stem)
+        };
+        let temp_path = std::env::temp_dir().join(safe_filename);
+
+        std::fs::write(&temp_path, bytes).map_err(|e| e.to_string())?;
+
+        Ok(temp_path.to_string_lossy().to_string())
+    }).await
 }
 
 #[tauri::command]
-fn get_clipboard_files() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(_clip) = clipboard_win::Clipboard::new() {
-            if let Ok(files) = clipboard_win::get_clipboard(clipboard_win::formats::FileList) {
-                return files;
+async fn get_clipboard_files() -> Result<Vec<String>, String> {
+    run_blocking(|| {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(_clip) = clipboard_win::Clipboard::new() {
+                if let Ok(files) = clipboard_win::get_clipboard(clipboard_win::formats::FileList) {
+                    return Ok(files);
+                }
             }
         }
-    }
-    Vec::new()
+        Ok(Vec::new())
+    }).await
 }
 
 #[tauri::command]
@@ -336,59 +341,80 @@ async fn save_file_content(path: String, content: String) -> Result<(), String> 
     }).await
 }
 
-#[tauri::command]
-fn create_file(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if let Some(parent) = p.parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+fn is_same_or_subpath(parent: &Path, child: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let trimmed = s.trim_end_matches('/');
+        if cfg!(windows) {
+            trimmed.to_lowercase()
+        } else {
+            trimmed.to_string()
         }
-    }
-    if p.exists() {
-        return Err("File sudah ada".into());
-    }
-    std::fs::write(p, "").map_err(|e| format!("Gagal membuat file: {}", e))
+    };
+    let p_str = norm(parent);
+    let c_str = norm(child);
+    c_str == p_str || c_str.starts_with(&format!("{}/", p_str))
 }
 
 #[tauri::command]
-fn create_dir(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if p.exists() {
-        return Err("Folder sudah ada".into());
-    }
-    std::fs::create_dir_all(p).map_err(|e| format!("Gagal membuat folder: {}", e))
+async fn create_file(path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if let Some(parent) = p.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        if p.exists() {
+            return Err("File sudah ada".into());
+        }
+        std::fs::write(p, "").map_err(|e| format!("Gagal membuat file: {}", e))
+    }).await
 }
 
 #[tauri::command]
-fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
-    let old_p = Path::new(&old_path);
-    let new_p = Path::new(&new_path);
-    if !old_p.exists() {
-        return Err("Path asal tidak ditemukan".into());
-    }
-
-    let is_case_only_rename = old_p.to_string_lossy().eq_ignore_ascii_case(&new_p.to_string_lossy())
-        && old_p.to_string_lossy() != new_p.to_string_lossy();
-
-    if new_p.exists() && !is_case_only_rename {
-        return Err("Path tujuan sudah ada".into());
-    }
-    if old_p.is_dir() && new_p.starts_with(old_p) && !is_case_only_rename {
-        return Err("Tidak dapat memindahkan folder ke dalam dirinya sendiri".into());
-    }
-    if let Some(parent) = new_p.parent() {
-        if !parent.exists() {
-            let _ = std::fs::create_dir_all(parent);
+async fn create_dir(path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if p.exists() {
+            return Err("Folder sudah ada".into());
         }
-    }
-    if is_case_only_rename {
-        let temp_name = format!("{}_{}.tmp", old_path, uuid::Uuid::new_v4().simple());
-        let temp_p = Path::new(&temp_name);
-        std::fs::rename(old_p, temp_p).map_err(|e| format!("Gagal mengubah nama: {}", e))?;
-        std::fs::rename(temp_p, new_p).map_err(|e| format!("Gagal mengubah nama: {}", e))?;
-        return Ok(());
-    }
-    std::fs::rename(old_p, new_p).map_err(|e| format!("Gagal memindahkan / mengubah nama: {}", e))
+        std::fs::create_dir_all(p).map_err(|e| format!("Gagal membuat folder: {}", e))
+    }).await
+}
+
+#[tauri::command]
+async fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let old_p = Path::new(&old_path);
+        let new_p = Path::new(&new_path);
+        if !old_p.exists() {
+            return Err("Path asal tidak ditemukan".into());
+        }
+
+        let is_case_only_rename = old_p.to_string_lossy().eq_ignore_ascii_case(&new_p.to_string_lossy())
+            && old_p.to_string_lossy() != new_p.to_string_lossy();
+
+        if new_p.exists() && !is_case_only_rename {
+            return Err("Path tujuan sudah ada".into());
+        }
+        if old_p.is_dir() && is_same_or_subpath(old_p, new_p) && !is_case_only_rename {
+            return Err("Tidak dapat memindahkan folder ke dalam dirinya sendiri".into());
+        }
+        if let Some(parent) = new_p.parent() {
+            if !parent.exists() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if is_case_only_rename {
+            let temp_name = format!("{}_{}.tmp", old_path, uuid::Uuid::new_v4().simple());
+            let temp_p = Path::new(&temp_name);
+            std::fs::rename(old_p, temp_p).map_err(|e| format!("Gagal mengubah nama: {}", e))?;
+            std::fs::rename(temp_p, new_p).map_err(|e| format!("Gagal mengubah nama: {}", e))?;
+            return Ok(());
+        }
+        std::fs::rename(old_p, new_p).map_err(|e| format!("Gagal memindahkan / mengubah nama: {}", e))
+    }).await
 }
 
 fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
@@ -419,7 +445,7 @@ async fn copy_path(src: String, dst: String) -> Result<(), String> {
         if dst_p.exists() {
             return Err("Path tujuan sudah ada".into());
         }
-        if src_p.is_dir() && dst_p.starts_with(src_p) {
+        if src_p.is_dir() && is_same_or_subpath(src_p, dst_p) {
             return Err("Tidak dapat menyalin folder ke dalam dirinya sendiri".into());
         }
         if let Some(parent) = dst_p.parent() {
@@ -437,8 +463,8 @@ async fn copy_path(src: String, dst: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn path_exists(path: String) -> bool {
-    Path::new(&path).exists()
+async fn path_exists(path: String) -> Result<bool, String> {
+    run_blocking(move || Ok(Path::new(&path).exists())).await
 }
 
 #[tauri::command]
@@ -1981,84 +2007,88 @@ async fn replace_in_files(
 }
 
 #[tauri::command]
-fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if !p.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
-
-    #[cfg(windows)]
-    {
-        let win_path = path.replace('/', "\\");
-        let mut cmd = std::process::Command::new("explorer");
-        if p.is_file() {
-            cmd.arg(format!("/select,{}", win_path));
-        } else {
-            cmd.arg(win_path);
+async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if !p.exists() {
+            return Err("Path tidak ditemukan".into());
         }
-        cmd.spawn().map_err(|e| format!("Gagal membuka explorer: {}", e))?;
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Gagal membuka finder: {}", e))?;
-    }
+        #[cfg(windows)]
+        {
+            let win_path = path.replace('/', "\\");
+            let mut cmd = std::process::Command::new("explorer");
+            if p.is_file() {
+                cmd.arg(format!("/select,{}", win_path));
+            } else {
+                cmd.arg(win_path);
+            }
+            cmd.spawn().map_err(|e| format!("Gagal membuka explorer: {}", e))?;
+        }
 
-    #[cfg(target_os = "linux")]
-    {
-        let target = if p.is_file() {
-            p.parent().unwrap_or(p).to_string_lossy().to_string()
-        } else {
-            path
-        };
-        std::process::Command::new("xdg-open")
-            .arg(target)
-            .spawn()
-            .map_err(|e| format!("Gagal membuka file manager: {}", e))?;
-    }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| format!("Gagal membuka finder: {}", e))?;
+        }
 
-    Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let target = if p.is_file() {
+                p.parent().unwrap_or(p).to_string_lossy().to_string()
+            } else {
+                path
+            };
+            std::process::Command::new("xdg-open")
+                .arg(target)
+                .spawn()
+                .map_err(|e| format!("Gagal membuka file manager: {}", e))?;
+        }
+
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-fn open_path_default(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if !p.exists() {
-        return Err("Path tidak ditemukan".into());
-    }
+async fn open_path_default(path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let p = Path::new(&path);
+        if !p.exists() {
+            return Err("Path tidak ditemukan".into());
+        }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let win_path = path.replace('/', "\\");
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", &win_path]);
-        cmd.creation_flags(0x08000000);
-        cmd.spawn()
-            .map_err(|e| format!("Gagal membuka file: {}", e))?;
-    }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let win_path = path.replace('/', "\\");
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "start", "", &win_path]);
+            cmd.creation_flags(0x08000000);
+            cmd.spawn()
+                .map_err(|e| format!("Gagal membuka file: {}", e))?;
+        }
 
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Gagal membuka file: {}", e))?;
-    }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| format!("Gagal membuka file: {}", e))?;
+        }
 
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Gagal membuka file: {}", e))?;
-    }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| format!("Gagal membuka file: {}", e))?;
+        }
 
-    Ok(())
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
@@ -2264,97 +2294,99 @@ fn task_is_watch(label: &str) -> bool {
 }
 
 #[tauri::command]
-fn discover_tasks(root_path: String) -> Vec<TaskDefinition> {
-    let root = Path::new(&root_path);
-    if !root.exists() || !root.is_dir() {
-        return Vec::new();
-    }
+async fn discover_tasks(root_path: String) -> Result<Vec<TaskDefinition>, String> {
+    run_blocking(move || {
+        let root = Path::new(&root_path);
+        if !root.exists() || !root.is_dir() {
+            return Ok(Vec::new());
+        }
 
-    let mut tasks: Vec<TaskDefinition> = Vec::new();
+        let mut tasks: Vec<TaskDefinition> = Vec::new();
 
-    // package.json scripts
-    let pkg_path = root.join("package.json");
-    if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(scripts) = json.get("scripts").and_then(|s| s.as_object()) {
-                let pkg_name = json
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("package");
-                for (name, _) in scripts {
-                    tasks.push(TaskDefinition {
-                        label: name.clone(),
-                        command: format!("npm run {}", name),
-                        source: pkg_name.to_string(),
-                        is_watch: task_is_watch(name),
-                    });
+        // package.json scripts
+        let pkg_path = root.join("package.json");
+        if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(scripts) = json.get("scripts").and_then(|s| s.as_object()) {
+                    let pkg_name = json
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("package");
+                    for (name, _) in scripts {
+                        tasks.push(TaskDefinition {
+                            label: name.clone(),
+                            command: format!("npm run {}", name),
+                            source: pkg_name.to_string(),
+                            is_watch: task_is_watch(name),
+                        });
+                    }
                 }
             }
         }
-    }
 
-    // Makefile targets (sebelum "." dan tanpa indentasi)
-    let makefile = root.join("Makefile");
-    let makefile_alt = root.join("makefile");
-    let make_path = if makefile.exists() { Some(makefile) } else if makefile_alt.exists() { Some(makefile_alt) } else { None };
-    if let Some(path) = make_path {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            for line in content.lines() {
-                if line.starts_with('\t') || line.trim().is_empty() || line.trim_start().starts_with('#') {
-                    continue;
-                }
-                if line.starts_with('.') || line.contains('=') && !line.contains(':') {
-                    continue;
-                }
-                if let Some(colon) = line.find(':') {
-                    let name = line[..colon].trim();
-                    if name.is_empty() || name.contains(' ') && !name.contains('/') {
+        // Makefile targets (sebelum "." dan tanpa indentasi)
+        let makefile = root.join("Makefile");
+        let makefile_alt = root.join("makefile");
+        let make_path = if makefile.exists() { Some(makefile) } else if makefile_alt.exists() { Some(makefile_alt) } else { None };
+        if let Some(path) = make_path {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                for line in content.lines() {
+                    if line.starts_with('\t') || line.trim().is_empty() || line.trim_start().starts_with('#') {
                         continue;
                     }
-                    if name == "PHONY" || name == "DEFAULT" {
+                    if line.starts_with('.') || line.contains('=') && !line.contains(':') {
                         continue;
                     }
-                    tasks.push(TaskDefinition {
-                        label: name.to_string(),
-                        command: format!("make {}", name),
-                        source: "Makefile".into(),
-                        is_watch: task_is_watch(name),
-                    });
+                    if let Some(colon) = line.find(':') {
+                        let name = line[..colon].trim();
+                        if name.is_empty() || name.contains(' ') && !name.contains('/') {
+                            continue;
+                        }
+                        if name == "PHONY" || name == "DEFAULT" {
+                            continue;
+                        }
+                        tasks.push(TaskDefinition {
+                            label: name.to_string(),
+                            command: format!("make {}", name),
+                            source: "Makefile".into(),
+                            is_watch: task_is_watch(name),
+                        });
+                    }
                 }
             }
         }
-    }
 
-    // justfile recipes
-    let just_path = root.join("justfile");
-    if just_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&just_path) {
-            for line in content.lines() {
-                if line.starts_with(' ') || line.starts_with('\t') || line.trim_start().starts_with('#') {
-                    continue;
-                }
-                let trimmed = line.trim();
-                if let Some(colon) = trimmed.find(':') {
-                    let name = trimmed[..colon].trim();
-                    if name.is_empty() || name == "set" || name == "export" || name == "alias" {
+        // justfile recipes
+        let just_path = root.join("justfile");
+        if just_path.exists() {
+            if let Ok(content) = std::fs::read_to_string(&just_path) {
+                for line in content.lines() {
+                    if line.starts_with(' ') || line.starts_with('\t') || line.trim_start().starts_with('#') {
                         continue;
                     }
-                    // Abaikan blok variabel (baris pertama "nama = value" tanpa recipe command)
-                    if line.contains('=') && !trimmed.starts_with('[') {
-                        continue;
+                    let trimmed = line.trim();
+                    if let Some(colon) = trimmed.find(':') {
+                        let name = trimmed[..colon].trim();
+                        if name.is_empty() || name == "set" || name == "export" || name == "alias" {
+                            continue;
+                        }
+                        // Abaikan blok variabel (baris pertama "nama = value" tanpa recipe command)
+                        if line.contains('=') && !trimmed.starts_with('[') {
+                            continue;
+                        }
+                        tasks.push(TaskDefinition {
+                            label: name.to_string(),
+                            command: format!("just {}", name),
+                            source: "justfile".into(),
+                            is_watch: task_is_watch(name),
+                        });
                     }
-                    tasks.push(TaskDefinition {
-                        label: name.to_string(),
-                        command: format!("just {}", name),
-                        source: "justfile".into(),
-                        is_watch: task_is_watch(name),
-                    });
                 }
             }
         }
-    }
 
-    tasks
+        Ok(tasks)
+    }).await
 }
 
 // ===== Utilitas Git =====
@@ -2981,15 +3013,17 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn copy_to_clipboard(text: String) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        if clipboard_win::set_clipboard_string(&text).is_ok() {
-            return Ok(());
+async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    run_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            if clipboard_win::set_clipboard_string(&text).is_ok() {
+                return Ok(());
+            }
         }
-    }
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    clipboard.set_text(text).map_err(|e| e.to_string())
+        let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        clipboard.set_text(text).map_err(|e| e.to_string())
+    }).await
 }
 
 #[tauri::command]
@@ -3309,7 +3343,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_case_insensitive_safe;
+    use super::{is_same_or_subpath, replace_case_insensitive_safe};
+    use std::path::Path;
+
+    #[test]
+    fn test_is_same_or_subpath() {
+        assert!(is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App")));
+        assert!(is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App\\sub")));
+        assert!(!is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App2\\sub")));
+        #[cfg(windows)]
+        assert!(is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("d:/myp/app/sub")));
+    }
 
     #[test]
     fn test_replace_case_insensitive_ascii_and_unicode() {

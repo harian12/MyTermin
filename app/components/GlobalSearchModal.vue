@@ -189,6 +189,10 @@ const scrollToSelected = () => {
     }
   })
 }
+
+onBeforeUnmount(() => {
+  clearTimeout(searchTimeout)
+})
 </script>
 
 <template>

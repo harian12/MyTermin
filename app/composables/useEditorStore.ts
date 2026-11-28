@@ -962,18 +962,20 @@ export const useEditorStore = () => {
   }
 
   const updateFilePath = (oldPath: string, newPath: string) => {
-    const normOld = oldPath.replace(/\\/g, '/')
+    const normOld = oldPath.replace(/\\/g, '/').replace(/\/+$/, '')
+    const normOldLower = normOld.toLowerCase()
     const newName = newPath.split(/[\\/]/).pop() || newPath
     for (const state of Object.values(workstationEditors.value)) {
       for (const f of state.openFiles) {
         const normF = f.path.replace(/\\/g, '/')
-        if (normF === normOld) {
+        const normFLower = normF.toLowerCase()
+        if (normFLower === normOldLower) {
           f.path = newPath
           f.name = newName
-        } else if (normF.startsWith(`${normOld}/`)) {
+        } else if (normFLower.startsWith(`${normOldLower}/`)) {
           const sub = normF.slice(normOld.length)
           const sep = newPath.includes('/') ? '/' : '\\'
-          f.path = `${newPath}${sep}${sub.replace(/^\//, '').replace(/\//g, sep)}`
+          f.path = `${newPath.replace(/[\\/]+$/, '')}${sep}${sub.replace(/^\//, '').replace(/\//g, sep)}`
           f.name = f.path.split(/[\\/]/).pop() || f.path
         }
       }

@@ -83,9 +83,11 @@ export const useProjectExplorer = () => {
   const getRelativeFolderPath = (fullPath: string, rootPath: string): string => {
     const normFull = normalizeFolderPath(fullPath)
     const normRoot = normalizeFolderPath(rootPath)
-    if (normFull.toLowerCase().startsWith(normRoot.toLowerCase())) {
-      const rel = normFull.slice(normRoot.length).replace(/^\/+/, '')
-      return rel
+    const normFullLower = normFull.toLowerCase()
+    const normRootLower = normRoot.toLowerCase()
+    if (normFullLower === normRootLower) return ''
+    if (normFullLower.startsWith(`${normRootLower}/`)) {
+      return normFull.slice(normRoot.length + 1)
     }
     return normFull
   }
@@ -763,11 +765,15 @@ export const useProjectExplorer = () => {
 
   const isEntryOrChildrenChanged = (entry: FileEntry, rootPath: string): boolean => {
     if (!rootPath) return false
-    const normRoot = normalizeFolderPath(rootPath)
+    const normRoot = normalizeFolderPath(rootPath).replace(/\/+$/, '')
     const normEntry = normalizeFolderPath(entry.path)
-    const rel = normEntry.toLowerCase().startsWith(normRoot.toLowerCase())
-      ? normEntry.slice(normRoot.length).replace(/^\/+/, '')
-      : entry.name
+    const normRootLower = normRoot.toLowerCase()
+    const normEntryLower = normEntry.toLowerCase()
+    const rel = normEntryLower.startsWith(`${normRootLower}/`)
+      ? normEntry.slice(normRoot.length + 1)
+      : normEntryLower === normRootLower
+        ? ''
+        : entry.name
 
     if (!entry.is_dir) {
       return !!gitStatusMap.value[rel]

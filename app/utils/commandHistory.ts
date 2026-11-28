@@ -56,12 +56,11 @@ export function filterByScope(
   projectFolder: string
 ): CommandHistoryEntry[] {
   if (scope === 'all') return entries
+  const pFolder = projectFolder.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  if (!pFolder) return entries
   return entries.filter((e) => {
     if (!e.cwd) return false
-    // Normalize slashes for comparison
-    const eCwd = e.cwd.replace(/\\/g, '/')
-    const pFolder = projectFolder.replace(/\\/g, '/')
-    // project scope: cwd starts with projectFolder
-    return eCwd.startsWith(pFolder)
+    const eCwd = e.cwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    return eCwd === pFolder || eCwd.startsWith(`${pFolder}/`)
   })
 }
