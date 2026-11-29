@@ -1,15 +1,15 @@
 {
-  "version": "0.2.29",
-  "notes": "Release v0.2.29 - Peningkatan stabilitas thread, pencegahan ANR/freeze subproses Git/CLI (--no-edit, GIT_TERMINAL_PROMPT=0), mitigasi circular symlink traversal, debounce CWD stream parsing, dan perluasan PTY reader buffer ke 32KB.",
-  "pub_date": "2026-11-13T12:21:25.920Z",
+  "version": "0.2.30",
+  "notes": "Release v0.2.30 - Perbaikan anti-freeze backend/frontend, optimasi performa spek rendah, serta perbaikan path handling Windows.",
+  "pub_date": "2026-11-29T00:00:00.000Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVhHUWE1QUhjT0dVdE9IcTRUelYwZWpZc3ZOOXhTMTd2cVU1V0hVYmlRV3NNL0F3YVFodGkzOTVNaDNQcVUxK3ZuUjA3em9aaWJ6K1dnRUJwbkd4MVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0NTcyNDEyCWZpbGU6TXlUZXJtaW5fMC4yLjI5X3g2NC1zZXR1cC5leGUKZnhrV1hVL1B6QVlYUm02OWVWdEhmblhGY0FWUnptcS9PNWVRMFRvcFczM2NWWC9tYTdjd1BMbndhd2I5UTdoZGFCOHljaVNESHd4RDFVNzVqVGZMQkE9PQo=",
-      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.29/MyTermin_0.2.29_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZWVteFFmZElhWmFzaW5ybmQxbG1lbmpyM2w5eEdRRG1mdFI4ckdyWEYzZWYwVFVOUzBSWU5NU2JrS3JJUmJuMGVhT2hGdERMQzVpV0plK0ZwOEIvdUFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTExOTY4CWZpbGU6TXlUZXJtaW5fMC4yLjMwX3g2NC1zZXR1cC5leGUKVnBwdTFjZklkTHZTL1JsUFhNMGpON2RsS2VUSTB1UGZkRmlZVitkVndGOHdWQUQyb1RxQlRpRHBSSGszTENpL09nU3krTVZwejljdU1CNXoxSTBmRGc9PQo=",
+      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.30/MyTermin_0.2.30_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVhHUWE1QUhjT0dVdE9IcTRUelYwZWpZc3ZOOXhTMTd2cVU1V0hVYmlRV3NNL0F3YVFodGkzOTVNaDNQcVUxK3ZuUjA3em9aaWJ6K1dnRUJwbkd4MVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0NTcyNDEyCWZpbGU6TXlUZXJtaW5fMC4yLjI5X3g2NC1zZXR1cC5leGUKZnhrV1hVL1B6QVlYUm02OWVWdEhmblhGY0FWUnptcS9PNWVRMFRvcFczM2NWWC9tYTdjd1BMbndhd2I5UTdoZGFCOHljaVNESHd4RDFVNzVqVGZMQkE9PQo=",
-      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.29/MyTermin_0.2.29_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZWVteFFmZElhWmFzaW5ybmQxbG1lbmpyM2w5eEdRRG1mdFI4ckdyWEYzZWYwVFVOUzBSWU5NU2JrS3JJUmJuMGVhT2hGdERMQzVpV0plK0ZwOEIvdUFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTExOTY4CWZpbGU6TXlUZXJtaW5fMC4yLjMwX3g2NC1zZXR1cC5leGUKVnBwdTFjZklkTHZTL1JsUFhNMGpON2RsS2VUSTB1UGZkRmlZVitkVndGOHdWQUQyb1RxQlRpRHBSSGszTENpL09nU3krTVZwejljdU1CNXoxSTBmRGc9PQo=",
+      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.30/MyTermin_0.2.30_x64-setup.exe"
     }
   }
 }
