@@ -1828,7 +1828,7 @@ onBeforeUnmount(() => {
         v-if="isFileDraggingOver"
         class="absolute inset-0 bg-primary/20 backdrop-blur-[2px] border-2 border-dashed border-primary flex flex-col items-center justify-center gap-2 z-30 pointer-events-none"
       >
-        <div class="p-3 bg-[#12131a] rounded-full border border-primary/50 shadow-xl animate-bounce">
+        <div class="p-3 bg-[#12131a] rounded-full border border-primary/50 shadow-xl">
           <AppLogo :size="24" />
         </div>
         <span class="text-xs font-semibold text-white tracking-wide bg-[#12131a]/90 px-3 py-1 rounded-full border border-border">

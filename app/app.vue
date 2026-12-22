@@ -144,10 +144,10 @@ const handleFooterPull = async () => {
       await refreshGitStatus()
     } else {
       await showAppConfirm(
-        `Gagal melakukan pull: ${res.error || 'Terjadi kesalahan saat git pull'}`,
-        'Git Pull',
-        'info',
-        'OK'
+        `Gagal melakukan Git Pull: ${res.error || 'Terjadi kesalahan saat git pull'}`,
+        'Git Pull Gagal',
+        'destructive',
+        'Tutup'
       )
     }
   } finally {
@@ -1050,7 +1050,7 @@ onBeforeUnmount(() => {
             @click="handleFooterPull"
           >
             <RefreshCw v-if="isPullingFooter" class="w-3 h-3 text-amber-400 animate-spin" />
-            <ArrowDown v-else class="w-3 h-3 text-amber-400 animate-bounce" />
+            <ArrowDown v-else class="w-3 h-3 text-amber-400" />
             <span>Pull {{ aheadBehind.behind }}</span>
           </button>
         </UiTooltip>
@@ -1118,7 +1118,7 @@ onBeforeUnmount(() => {
             @click="isGitActionsModalOpen = true"
           >
             <span v-if="actionsRunningCount > 0" class="relative flex h-2 w-2 shrink-0">
-              <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+              <span class="absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-50"></span>
               <span class="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
             </span>
             <span class="text-[10px] bg-purple-500/10 text-purple-300 border border-purple-500/20 px-1 py-0.2 rounded font-mono font-medium">CI/CD</span>
@@ -1149,7 +1149,7 @@ onBeforeUnmount(() => {
             class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 transition-colors cursor-pointer"
             @click="isPortManagerModalOpen = true"
           >
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             <span class="text-[10px] font-mono font-semibold">{{ activePortsList.length }} Ports</span>
           </button>
         </UiTooltip>
@@ -1157,7 +1157,7 @@ onBeforeUnmount(() => {
         <!-- Update Available Badge -->
         <UiTooltip v-if="hasUpdate" :text="`Versi baru v${newVersion} tersedia. Buka Pengaturan untuk memperbarui.`" side="top" class="flex-shrink-0">
           <button
-            class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30 hover:bg-blue-500/30 transition-colors animate-pulse"
+            class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30 hover:bg-blue-500/30 transition-colors"
             @click="isUpdateModalOpen = true"
           >
             <Sparkles class="w-3 h-3 text-blue-400" />

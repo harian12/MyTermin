@@ -1416,7 +1416,7 @@ const resetSidebarWidth = () => {
               >
                 <PlayCircle class="w-3.5 h-3.5" :class="actionsRunningCount > 0 ? 'text-sky-400' : 'text-indigo-400'" />
                 <span v-if="actionsRunningCount > 0" class="absolute -top-0.5 -right-0.5 flex h-2 w-2 z-10 pointer-events-none">
-                  <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+                  <span class="absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-50"></span>
                   <span class="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
                 </span>
               </button>
@@ -1432,7 +1432,7 @@ const resetSidebarWidth = () => {
 
             <UiTooltip :text="isFetchingGit ? 'Fetching...' : 'Fetch dari remote (git fetch --all --prune)'" side="bottom">
               <button class="p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-colors" :disabled="isFetchingGit" @click="handleFetch">
-                <CloudDownload :class="['w-3.5 h-3.5', isFetchingGit && 'animate-bounce text-primary']" />
+                <CloudDownload :class="['w-3.5 h-3.5', isFetchingGit && 'opacity-60 text-primary']" />
               </button>
             </UiTooltip>
 
@@ -1444,13 +1444,13 @@ const resetSidebarWidth = () => {
 
             <UiTooltip text="Pull Perubahan Remote (git pull)" side="bottom">
               <button class="p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-colors" :disabled="isPulling" @click="handlePull">
-                <DownloadCloud :class="['w-3.5 h-3.5', isPulling && 'animate-bounce text-primary']" />
+                <DownloadCloud :class="['w-3.5 h-3.5', isPulling && 'opacity-60 text-primary']" />
               </button>
             </UiTooltip>
 
             <UiTooltip text="Push Commit ke Remote (git push)" side="bottom">
               <button class="p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-colors" :disabled="isPushing" @click="handlePush">
-                <UploadCloud :class="['w-3.5 h-3.5', isPushing && 'animate-bounce text-primary']" />
+                <UploadCloud :class="['w-3.5 h-3.5', isPushing && 'opacity-60 text-primary']" />
               </button>
             </UiTooltip>
 

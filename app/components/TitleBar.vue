@@ -412,10 +412,11 @@ const closeWindow = async () => {
           </span>
 
           <!-- Workstation Actions: Rename, Close -->
-          <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-            <UiTooltip v-if="editingWsId !== ws.id" text="Rename Workstation" side="bottom">
+          <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <UiTooltip v-if="editingWsId !== ws.id" text="Ubah Nama Workstation (F2)" side="bottom">
               <button
                 type="button"
+                aria-label="Ubah nama workstation"
                 class="hover:bg-accent rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
                 @pointerdown.stop
                 @click.stop="startRename(ws.id, ws.name)"
@@ -426,6 +427,7 @@ const closeWindow = async () => {
             <UiTooltip v-if="workstations.length > 1" text="Tutup Workstation" side="bottom">
               <button
                 type="button"
+                aria-label="Tutup workstation"
                 class="hover:bg-accent rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
                 @pointerdown.stop
                 @click.stop="removeWorkstation(ws.id)"
@@ -467,7 +469,9 @@ const closeWindow = async () => {
     <!-- Notification Toast -->
     <div
       v-if="saveNotification"
-      class="absolute left-1/2 -translate-x-1/2 top-1.5 px-3 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[11px] font-medium animate-in fade-in zoom-in-95 pointer-events-none z-50"
+      role="status"
+      aria-live="polite"
+      class="absolute left-1/2 -translate-x-1/2 top-11 px-3 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[11px] font-medium animate-in fade-in zoom-in-95 pointer-events-none z-50"
     >
       {{ saveNotification }}
     </div>
@@ -483,7 +487,7 @@ const closeWindow = async () => {
           @click="emit('open-palette')"
         >
           <Search class="w-3.5 h-3.5 text-white/80" />
-          <span class="text-[11px] font-medium hidden sm:inline">Search</span>
+          <span class="text-[11px] font-medium hidden sm:inline">Cari</span>
           <kbd class="px-1 py-0.2 rounded bg-muted/60 text-[9px] font-mono text-muted-foreground ml-0.5">Ctrl+K</kbd>
         </UiButton>
       </UiTooltip>
@@ -492,10 +496,10 @@ const closeWindow = async () => {
       <UiButton
         variant="secondary"
         size="sm"
-        class="h-7 text-xs gap-1.5 bg-gradient-to-r from-indigo-500/20 to-purple-500/20 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/30"
+        class="h-7 text-xs gap-1.5 bg-secondary/70 text-foreground border border-border/60 hover:bg-secondary hover:border-primary/40"
         @click="emit('open-presets')"
       >
-        <Sparkles class="w-3.5 h-3.5 text-indigo-400" />
+        <Sparkles class="w-3.5 h-3.5 text-primary" />
         <span class="text-[11px]">Presets</span>
       </UiButton>
 
@@ -524,10 +528,11 @@ const closeWindow = async () => {
       </UiTooltip>
 
       <!-- Settings Button -->
-      <UiTooltip text="Settings" side="bottom">
+      <UiTooltip text="Pengaturan" side="bottom">
         <UiButton
           variant="ghost"
           size="icon"
+          aria-label="Pengaturan"
           class="h-7 w-7 text-muted-foreground hover:text-foreground"
           @click="emit('open-settings')"
         >
@@ -538,6 +543,8 @@ const closeWindow = async () => {
       <!-- Windows Controls (Minimize, Maximize, Close) -->
       <div class="flex items-center ml-2 border-l border-border/40 pl-2">
         <button
+          title="Minimize"
+          aria-label="Minimize window"
           class="h-7 w-7 inline-flex items-center justify-center hover:bg-white/10 text-muted-foreground hover:text-foreground rounded transition-colors cursor-pointer"
           @click="minimizeWindow"
         >
@@ -546,12 +553,15 @@ const closeWindow = async () => {
         <button
           class="h-7 w-7 inline-flex items-center justify-center hover:bg-white/10 text-muted-foreground hover:text-foreground rounded transition-colors cursor-pointer"
           :title="isMaximized ? 'Restore' : 'Maximize'"
+          :aria-label="isMaximized ? 'Restore window' : 'Maximize window'"
           @click="toggleMaximizeWindow"
         >
           <Copy v-if="isMaximized" class="w-3 h-3 -scale-x-100" />
           <Maximize2 v-else class="w-3 h-3" />
         </button>
         <button
+          title="Tutup"
+          aria-label="Tutup jendela"
           class="h-7 w-7 inline-flex items-center justify-center hover:bg-red-500 text-muted-foreground hover:text-white rounded transition-colors cursor-pointer"
           @click="closeWindow"
         >

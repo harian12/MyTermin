@@ -645,21 +645,26 @@ const gridClass = computed(() => {
         <!-- Broadcast Input Toggle -->
         <UiTooltip :text="isBroadcastInput ? 'Broadcast Input Aktif: Input diketik ke semua terminal serentak (Klik / Ctrl+Alt+B untuk matikan)' : 'Broadcast Input: Ketik ke semua terminal aktif serentak (Ctrl+Alt+B)'">
           <button
+            aria-label="Toggle Broadcast Input"
             :class="[
-              'p-1.5 rounded border transition-colors flex items-center justify-center',
+              'px-1.5 py-1 rounded border transition-colors flex items-center justify-center gap-1',
               isBroadcastInput
-                ? 'bg-rose-500/20 text-rose-400 border-rose-500/50 shadow-xs shadow-rose-500/50 animate-pulse'
+                ? 'bg-rose-500/20 text-rose-400 border-rose-500/50'
                 : 'bg-[#181924] border-border/50 text-muted-foreground hover:text-foreground hover:border-border'
             ]"
             @click="toggleBroadcastInput()"
           >
             <Radio class="w-3.5 h-3.5" />
+            <span v-if="isBroadcastInput" class="text-[9px] font-bold tracking-wider uppercase">LIVE</span>
           </button>
         </UiTooltip>
+
+        <div class="w-px h-4 bg-border/50 mx-0.5 flex-shrink-0" aria-hidden="true" />
 
         <!-- Unified Search (buffer semua terminal + file project) -->
         <UiTooltip text="Cari di semua Terminal & File (Ctrl+Shift+U)">
           <button
+            aria-label="Cari di semua Terminal dan File"
             class="p-1 rounded hover:bg-[#181924] text-muted-foreground hover:text-foreground transition-colors"
             @click="isUnifiedSearchOpen = true"
           >
@@ -670,6 +675,7 @@ const gridClass = computed(() => {
         <!-- Task Panel Toggle -->
         <UiTooltip :text="isTaskPanelOpen ? 'Tutup Panel Tasks (Ctrl+Shift+M)' : 'Buka Panel Tasks (Ctrl+Shift+M)'">
           <button
+            aria-label="Toggle Panel Tasks"
             :class="[
               'p-1 rounded transition-colors',
               isTaskPanelOpen ? 'bg-primary text-primary-foreground' : 'hover:bg-[#181924] text-muted-foreground hover:text-foreground'
@@ -677,16 +683,6 @@ const gridClass = computed(() => {
             @click="isTaskPanelOpen = !isTaskPanelOpen"
           >
             <ListTodo class="w-3.5 h-3.5" />
-          </button>
-        </UiTooltip>
-
-        <!-- Presets Button -->
-        <UiTooltip text="Buka Preset Workspace">
-          <button
-            class="p-1 rounded hover:bg-[#181924] text-muted-foreground hover:text-foreground transition-colors"
-            @click="emit('open-presets')"
-          >
-            <Sparkles class="w-3.5 h-3.5 text-indigo-400" />
           </button>
         </UiTooltip>
 

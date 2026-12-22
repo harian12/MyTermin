@@ -211,7 +211,7 @@ onBeforeUnmount(() => {
             @click="contexts.gitDiff = !contexts.gitDiff"
           >
             <GitCompare class="h-3 w-3" />
-            Git status
+            Daftar file berubah
             <span v-if="changedFiles.length" class="text-muted-foreground">({{ changedFiles.length }})</span>
           </button>
           <button
