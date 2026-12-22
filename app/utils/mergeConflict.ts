@@ -9,7 +9,8 @@ export interface ConflictBlock {
 
 export function detectConflicts(content: string): ConflictBlock[] {
   if (!content || !content.includes('<<<<<<<')) return []
-  const lines = content.split('\n')
+  const eol = content.includes('\r\n') ? '\r\n' : '\n'
+  const lines = content.split(/\r?\n/)
   const conflicts: ConflictBlock[] = []
 
   let inConflict = false
@@ -19,7 +20,7 @@ export function detectConflicts(content: string): ConflictBlock[] {
   let incomingBranch = ''
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.trim()
+    const line = lines[i]!
     if (!inConflict && line.startsWith('<<<<<<<')) {
       inConflict = true
       startIdx = i
@@ -34,8 +35,8 @@ export function detectConflicts(content: string): ConflictBlock[] {
       if (midIdx !== -1) {
         incomingBranch = line.substring(7).trim() || 'Incoming'
         const currentEnd = baseIdx !== -1 ? baseIdx : midIdx
-        const currentText = lines.slice(startIdx + 1, currentEnd).join('\n')
-        const incomingText = lines.slice(midIdx + 1, i).join('\n')
+        const currentText = lines.slice(startIdx + 1, currentEnd).join(eol)
+        const incomingText = lines.slice(midIdx + 1, i).join(eol)
         conflicts.push({
           startLine: startIdx + 1,
           midLine: midIdx + 1,
@@ -62,7 +63,8 @@ export function resolveAllConflicts(
   const conflicts = detectConflicts(content)
   if (conflicts.length === 0) return content
 
-  const lines = content.split('\n')
+  const eol = content.includes('\r\n') ? '\r\n' : '\n'
+  const lines = content.split(/\r?\n/)
   // Selesaikan dari bawah ke atas agar index baris tidak bergeser
   for (let i = conflicts.length - 1; i >= 0; i--) {
     const c = conflicts[i]!
@@ -71,7 +73,7 @@ export function resolveAllConflicts(
     const mid = c.midLine - 1
 
     let currentLines = lines.slice(start + 1, mid)
-    const baseLineRel = currentLines.findIndex(l => l.trim().startsWith('|||||||'))
+    const baseLineRel = currentLines.findIndex(l => l.startsWith('|||||||'))
     if (baseLineRel !== -1) {
       currentLines = currentLines.slice(0, baseLineRel)
     }
@@ -91,5 +93,5 @@ export function resolveAllConflicts(
     lines.splice(start, end - start + 1, ...replacement)
   }
 
-  return lines.join('\n')
+  return lines.join(eol)
 }

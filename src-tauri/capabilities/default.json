@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default permissions for MyTermin app",
-  "windows": ["*"],
+  "windows": ["main", "window-*"],
   "permissions": [
     "core:default",
     "core:window:default",

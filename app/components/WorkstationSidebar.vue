@@ -123,7 +123,8 @@ const {
 } = useProjectExplorer()
 
 const { openFile, openGitDiffTab } = useEditorStore()
-const { showAppAlert, showAppConfirm, showAppPrompt } = useAppDialog()
+const { showAppAlert, showAppConfirm, showAppPrompt, dialog: appDialog } = useAppDialog()
+const { copyToClipboard } = useTauriPty()
 const { runningCount: actionsRunningCount } = useGitHubActions()
 
 const emit = defineEmits<{
@@ -153,9 +154,10 @@ const showGitActionsModal = ref(false)
 const showCommitHistory = ref(false)
 const gitViewMode = ref<'tree' | 'list'>('tree')
 
-// Helper untuk membangun struktur folder tree dari daftar Git File Entry
+// Helper untuk membangun struktur folder tree dari daftar Git File Entry (O(N) dengan Map)
 const buildGitTree = (files: { path: string; name: string; status: string; is_staged?: boolean; is_untracked?: boolean }[]): GitTreeNode[] => {
   const rootNodes: GitTreeNode[] = []
+  const folderMap = new Map<string, GitTreeNode>()
 
   for (const file of files) {
     const normPath = file.path.replace(/\\/g, '/')
@@ -179,16 +181,16 @@ const buildGitTree = (files: { path: string; name: string; status: string; is_st
           isUntracked: file.is_untracked
         })
       } else {
-        let folderNode = currentChildren.find(n => n.isDir && n.name === part)
+        let folderNode = folderMap.get(accumulatedPath)
         if (!folderNode) {
-          const newFolderNode: GitTreeNode = {
+          folderNode = {
             name: part,
             path: accumulatedPath,
             isDir: true,
             children: []
           }
-          currentChildren.push(newFolderNode)
-          folderNode = newFolderNode
+          folderMap.set(accumulatedPath, folderNode)
+          currentChildren.push(folderNode)
         }
         currentChildren = folderNode.children!
       }
@@ -275,6 +277,7 @@ const closeTreeContextMenu = () => {
   treeContextMenu.value.visible = false
 }
 
+const fileTreeContainerRef = ref<HTMLElement | null>(null)
 const selectedTreeEntry = ref<FileEntry | null>(null)
 const isContainerDragOver = ref(false)
 const isRootHeaderDragOver = ref(false)
@@ -372,28 +375,53 @@ const handleContainerContextMenu = (e: MouseEvent) => {
   }
 }
 
-const handleTreeKeydown = async (e: KeyboardEvent) => {
-  const target = e.target as HTMLElement | null
-  const tag = target?.tagName?.toLowerCase()
-  if (
-    tag === 'input' ||
-    tag === 'textarea' ||
-    target?.isContentEditable ||
-    target?.closest('.monaco-editor') ||
-    target?.closest('.xterm')
-  ) {
-    return
-  }
+const hasBlockingModalOpen = () => {
+  return (
+    appDialog.value.isOpen ||
+    showBranchPicker.value ||
+    showGitGraphModal.value ||
+    showBranchCompareModal.value ||
+    showGitActionsModal.value ||
+    showStashModal.value
+  )
+}
 
+const handleTreeKeydown = async (e: KeyboardEvent) => {
   if (e.key === 'Escape') {
-    if (fileClipboard.value) {
+    if (treeContextMenu.value.visible) {
+      closeTreeContextMenu()
+    }
+    if (fileClipboard.value && !hasBlockingModalOpen()) {
       fileClipboard.value = null
     }
     return
   }
 
+  if (hasBlockingModalOpen()) return
+
+  // Scope Ctrl+C / Ctrl+X / Ctrl+V strictly to when the sidebar file tree has focus
+  const treeEl = fileTreeContainerRef.value
+  const activeEl = document.activeElement as HTMLElement | null
+  if (!treeEl || !activeEl || !treeEl.contains(activeEl)) return
+
+  const tag = activeEl.tagName?.toLowerCase()
+  if (
+    tag === 'input' ||
+    tag === 'textarea' ||
+    activeEl.isContentEditable ||
+    activeEl.closest('.monaco-editor') ||
+    activeEl.closest('.xterm')
+  ) {
+    return
+  }
+
   const isCtrl = e.ctrlKey || e.metaKey
   if (!isCtrl) return
+
+  const selectionText = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() || '') : ''
+  if (selectionText.length > 0 && (e.key === 'c' || e.key === 'C' || e.key === 'x' || e.key === 'X')) {
+    return
+  }
 
   if (e.key === 'c' || e.key === 'C') {
     if (selectedTreeEntry.value) {
@@ -417,22 +445,51 @@ const onFileSaved = () => {
   refreshGitStatus()
 }
 
+const handleContextMenuDismiss = () => {
+  if (treeContextMenu.value.visible) {
+    closeTreeContextMenu()
+  }
+}
+
+let activeResizeMove: ((e: MouseEvent) => void) | null = null
+let activeResizeUp: (() => void) | null = null
+
+const cleanupSidebarResizeListeners = () => {
+  if (activeResizeMove) {
+    window.removeEventListener('mousemove', activeResizeMove)
+    activeResizeMove = null
+  }
+  if (activeResizeUp) {
+    window.removeEventListener('mouseup', activeResizeUp)
+    activeResizeUp = null
+  }
+  isResizingSidebar.value = false
+}
+
 onMounted(() => {
   loadRecentProjects()
   window.addEventListener('click', closeTreeContextMenu)
+  window.addEventListener('blur', handleContextMenuDismiss)
+  window.addEventListener('resize', handleContextMenuDismiss)
   window.addEventListener('keydown', handleTreeKeydown)
   window.addEventListener('mytermin-file-saved', onFileSaved)
 })
 
 onBeforeUnmount(() => {
   if (commitResultTimer) clearTimeout(commitResultTimer)
+  cleanupSidebarResizeListeners()
   window.removeEventListener('click', closeTreeContextMenu)
+  window.removeEventListener('blur', handleContextMenuDismiss)
+  window.removeEventListener('resize', handleContextMenuDismiss)
   window.removeEventListener('keydown', handleTreeKeydown)
   window.removeEventListener('mytermin-file-saved', onFileSaved)
 })
 
 let lastLoadedFolder = ''
+let loadFilesSeq = 0
 let commitResultTimer: ReturnType<typeof setTimeout> | null = null
+
+const normRepoKey = (p?: string | null) => (p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
 const showCommitResult = (msg: string) => {
   commitResultMsg.value = msg
@@ -444,17 +501,29 @@ const showCommitResult = (msg: string) => {
 
 const loadProjectFiles = async () => {
   const currentPath = activeWorkstation.value?.folderPath
+  const seq = ++loadFilesSeq
   if (!currentPath) {
     rootEntries.value = []
     lastLoadedFolder = ''
+    isLoadingRoot.value = false
     return
   }
+  const targetKey = normRepoKey(currentPath)
   isLoadingRoot.value = true
   try {
-    rootEntries.value = await readDirectory(currentPath)
+    const entries = await readDirectory(currentPath)
+    if (seq !== loadFilesSeq || normRepoKey(activeWorkstation.value?.folderPath) !== targetKey) {
+      return
+    }
+    rootEntries.value = entries
     refreshExplorerTree()
   } finally {
-    isLoadingRoot.value = false
+    if (seq === loadFilesSeq) {
+      isLoadingRoot.value = false
+    }
+  }
+  if (seq !== loadFilesSeq || normRepoKey(activeWorkstation.value?.folderPath) !== targetKey) {
+    return
   }
   // Refresh git status di background tanpa memblokir render pohon berkas
   refreshGitStatus().catch(() => {})
@@ -590,9 +659,10 @@ const handleAmend = async () => {
   isAmending.value = true
   try {
     // Pesan yang diketik ikut dipakai agar amend tidak perlu dialog tambahan.
-    await amendCommit(commitMessage.value.trim() || undefined)
-    commitMessage.value = ''
-    await refreshGitStatus()
+    const res = await amendCommit(commitMessage.value.trim() || undefined)
+    if (res !== null) {
+      commitMessage.value = ''
+    }
   } finally {
     isAmending.value = false
   }
@@ -603,6 +673,7 @@ const handleUndoCommit = async () => {
   const confirmed = await showAppConfirm(
     'Batalkan commit terakhir? Perubahan berkas tetap tersimpan di staging (git reset --soft HEAD~1).',
     'Undo Commit',
+    'warning',
     'Undo'
   )
   if (!confirmed) return
@@ -615,18 +686,44 @@ const handleUndoCommit = async () => {
 }
 
 const handleStageFolder = async (files: string[]) => {
+  const root = activeWorkstation.value?.folderPath
+  if (!root || files.length === 0) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  const errors: string[] = []
   for (const filePath of files) {
-    await stageFile(filePath)
+    try {
+      await invoke('git_stage', { repoPath: root, relPath: filePath })
+    } catch (err: any) {
+      errors.push(`${filePath}: ${err?.message || err}`)
+    }
+  }
+  await refreshGitStatus()
+  if (errors.length > 0) {
+    await showAppAlert(`Beberapa file gagal di-stage:\n${errors.slice(0, 5).join('\n')}`, 'Git Stage Error')
   }
 }
 
 const handleUnstageFolder = async (files: string[]) => {
+  const root = activeWorkstation.value?.folderPath
+  if (!root || files.length === 0) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  const errors: string[] = []
   for (const filePath of files) {
-    await unstageFile(filePath)
+    try {
+      await invoke('git_unstage', { repoPath: root, relPath: filePath })
+    } catch (err: any) {
+      errors.push(`${filePath}: ${err?.message || err}`)
+    }
+  }
+  await refreshGitStatus()
+  if (errors.length > 0) {
+    await showAppAlert(`Beberapa file gagal di-unstage:\n${errors.slice(0, 5).join('\n')}`, 'Git Unstage Error')
   }
 }
 
 const handleDiscardFolder = async (payload: { folderName: string; files: { path: string; isUntracked: boolean }[] }) => {
+  const root = activeWorkstation.value?.folderPath
+  if (!root || payload.files.length === 0) return
   const confirmed = await showAppConfirm(
     `Apakah Anda yakin ingin membuang semua perubahan (${payload.files.length} file) di folder "${payload.folderName}"? Tindakan ini tidak dapat dibatalkan.`,
     'Discard Folder',
@@ -635,8 +732,19 @@ const handleDiscardFolder = async (payload: { folderName: string; files: { path:
   )
   if (!confirmed) return
 
+  const { invoke } = await import('@tauri-apps/api/core')
+  const errors: string[] = []
   for (const file of payload.files) {
-    await discardFile(file.path, file.isUntracked)
+    try {
+      await invoke('git_discard', { repoPath: root, relPath: file.path, isUntracked: file.isUntracked })
+    } catch (err: any) {
+      errors.push(`${file.path}: ${err?.message || err}`)
+    }
+  }
+  await refreshGitStatus()
+  await scanProjectFiles(true)
+  if (errors.length > 0) {
+    await showAppAlert(`Beberapa file gagal di-discard:\n${errors.slice(0, 5).join('\n')}`, 'Git Discard Error')
   }
 }
 
@@ -653,9 +761,10 @@ const handleNewFile = async (parentPath?: string) => {
   if (!root) return
   const name = await showAppPrompt(
     'Masukkan nama file baru beserta ekstensi:',
-    'Buat File Baru',
     '',
-    'contoh: index.ts, style.css'
+    'contoh: index.ts, style.css',
+    'Buat File Baru',
+    'Buat'
   )
   if (!name || !name.trim()) return
 
@@ -672,9 +781,10 @@ const handleNewFolder = async (parentPath?: string) => {
   if (!root) return
   const name = await showAppPrompt(
     'Masukkan nama folder baru:',
-    'Buat Folder Baru',
     '',
-    'contoh: components, utils'
+    'contoh: components, utils',
+    'Buat Folder Baru',
+    'Buat'
   )
   if (!name || !name.trim()) return
 
@@ -692,8 +802,10 @@ const collapseAllFolders = () => {
 const handleRenameEntry = async (entry: FileEntry) => {
   const newName = await showAppPrompt(
     `Ubah nama "${entry.name}" menjadi:`,
+    entry.name,
+    '',
     'Ubah Nama',
-    entry.name
+    'Ubah'
   )
   if (!newName || !newName.trim() || newName.trim() === entry.name) return
 
@@ -722,7 +834,16 @@ const handleDeleteEntry = async (entry: FileEntry) => {
 }
 
 const handleCopyPath = async (path: string) => {
-  await navigator.clipboard.writeText(path)
+  if (!path) return
+  try {
+    await copyToClipboard(path)
+  } catch {
+    try {
+      await navigator.clipboard.writeText(path)
+    } catch {
+      // Clipboard API unavailable
+    }
+  }
 }
 
 const getRelativeFromActiveRoot = (entry: FileEntry): string => {
@@ -736,7 +857,7 @@ const getRelativeFromActiveRoot = (entry: FileEntry): string => {
 
 const handleCopyRelativePath = async (entry?: FileEntry | null) => {
   if (!entry) return
-  await navigator.clipboard.writeText(getRelativeFromActiveRoot(entry))
+  await handleCopyPath(getRelativeFromActiveRoot(entry))
 }
 
 const handleAddToGitignore = async (entry?: FileEntry | null) => {
@@ -768,6 +889,7 @@ const handleAddToGitignore = async (entry?: FileEntry | null) => {
     }
   } catch (err: any) {
     console.error('Failed to update .gitignore:', err)
+    await showAppAlert(`Gagal memperbarui .gitignore: ${err?.message || err}`, 'Gitignore Error')
   }
 }
 
@@ -855,28 +977,27 @@ const isResizingSidebar = ref(false)
 
 const startSidebarResize = (e: MouseEvent) => {
   e.preventDefault()
+  cleanupSidebarResizeListeners()
   isResizingSidebar.value = true
   const startX = e.clientX
   const startWidth = sidebarWidth.value
 
-  const onMouseMove = (moveEvent: MouseEvent) => {
+  activeResizeMove = (moveEvent: MouseEvent) => {
     if (!isResizingSidebar.value) return
     const deltaX = moveEvent.clientX - startX
     const targetWidth = Math.min(Math.max(startWidth + deltaX, MIN_SIDEBAR_WIDTH), MAX_SIDEBAR_WIDTH)
     sidebarWidth.value = Math.round(targetWidth)
   }
 
-  const onMouseUp = () => {
-    isResizingSidebar.value = false
+  activeResizeUp = () => {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth.value))
     }
-    window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
+    cleanupSidebarResizeListeners()
   }
 
-  window.addEventListener('mousemove', onMouseMove)
-  window.addEventListener('mouseup', onMouseUp)
+  window.addEventListener('mousemove', activeResizeMove)
+  window.addEventListener('mouseup', activeResizeUp)
 }
 
 const resetSidebarWidth = () => {
@@ -1162,12 +1283,15 @@ const resetSidebarWidth = () => {
 
       <!-- File Tree Container -->
       <div
-        class="flex-1 overflow-y-auto p-1 font-mono transition-colors relative"
+        ref="fileTreeContainerRef"
+        tabindex="-1"
+        class="flex-1 overflow-y-auto p-1 font-mono transition-colors relative outline-none"
         :class="{ 'ring-1 ring-primary/40 bg-primary/5': isContainerDragOver }"
         @dragover="handleContainerDragOver"
         @dragleave="handleContainerDragLeave"
         @drop="handleContainerDrop"
         @contextmenu.self="handleContainerContextMenu"
+        @mousedown="fileTreeContainerRef?.focus({ preventScroll: true })"
       >
         <div v-if="isLoadingRoot" class="p-4 text-center text-xs text-muted-foreground">
           Memuat file project...
@@ -1898,7 +2022,7 @@ const resetSidebarWidth = () => {
           <div class="my-1 border-t border-border/50" />
           <button
             class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded hover:bg-accent text-left transition-colors"
-            @click="handleOpenTerminalAtFolder(activeWorkstation.folderPath); closeTreeContextMenu()"
+            @click="activeWorkstation.folderPath && handleOpenTerminalAtFolder(activeWorkstation.folderPath); closeTreeContextMenu()"
           >
             <Terminal class="w-3.5 h-3.5 text-primary" />
             <span>Buka Terminal di Sini</span>

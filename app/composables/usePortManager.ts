@@ -1,4 +1,4 @@
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import type { ListeningPortInfo } from '~/types/terminal'
 import { useTauriPty } from '~/composables/useTauriPty'
@@ -8,39 +8,53 @@ const portsList = ref<ListeningPortInfo[]>([])
 const isLoading = ref(false)
 const isKilling = ref(false)
 const errorMsg = ref<string | null>(null)
-let pollInterval: any = null
+const activeConsumers = new Map<string, number>()
+let pollInterval: ReturnType<typeof setInterval> | null = null
+let activeIntervalMs: number | null = null
+let fetchSeq = 0
 
 export const usePortManager = () => {
   const { isTauri } = useTauriPty()
 
-  const fetchPorts = async () => {
-    if (isLoading.value) return
+  const fetchPorts = async (force = false) => {
+    if (!force && isLoading.value) return
+    const seq = ++fetchSeq
     isLoading.value = true
 
     if (!isTauri.value) {
       // Web fallback mock ports
-      portsList.value = [
-        { protocol: 'TCP', local_address: '127.0.0.1:3000', port: 3000, pid: 14200, process_name: 'node.exe' },
-        { protocol: 'TCP', local_address: '127.0.0.1:5173', port: 5173, pid: 9840, process_name: 'vite.exe' },
-        { protocol: 'TCP', local_address: '127.0.0.1:8080', port: 8080, pid: 1120, process_name: 'python.exe' }
-      ]
-      isLoading.value = false
+      if (seq === fetchSeq) {
+        portsList.value = [
+          { protocol: 'TCP', local_address: '127.0.0.1:3000', port: 3000, pid: 14200, process_name: 'node.exe' },
+          { protocol: 'TCP', local_address: '127.0.0.1:5173', port: 5173, pid: 9840, process_name: 'vite.exe' },
+          { protocol: 'TCP', local_address: '127.0.0.1:8080', port: 8080, pid: 1120, process_name: 'python.exe' }
+        ]
+        isLoading.value = false
+      }
       return
     }
 
-    if (typeof document !== 'undefined' && document.hidden) {
-      isLoading.value = false
+    if (!force && typeof document !== 'undefined' && document.hidden) {
+      if (seq === fetchSeq) {
+        isLoading.value = false
+      }
       return
     }
 
     try {
       const data = await invoke<ListeningPortInfo[]>('get_listening_ports')
-      portsList.value = data || []
-      errorMsg.value = null
+      if (seq === fetchSeq) {
+        portsList.value = data || []
+        errorMsg.value = null
+      }
     } catch (e: any) {
-      errorMsg.value = e?.message || String(e)
+      if (seq === fetchSeq) {
+        errorMsg.value = e?.message || String(e)
+      }
     } finally {
-      isLoading.value = false
+      if (seq === fetchSeq) {
+        isLoading.value = false
+      }
     }
   }
 
@@ -53,9 +67,10 @@ export const usePortManager = () => {
     }
 
     isKilling.value = true
+    errorMsg.value = null
     try {
       await invoke('kill_process_by_pid', { pid, tree })
-      await fetchPorts()
+      await fetchPorts(true)
       return true
     } catch (e: any) {
       console.error('Failed to kill process by PID:', e)
@@ -77,25 +92,51 @@ export const usePortManager = () => {
           const { open } = await import('@tauri-apps/plugin-shell')
           await open(url)
         } catch {
-          window.open(url, '_blank')
+          window.open(url, '_blank', 'noopener,noreferrer')
         }
       }
     } else {
-      window.open(url, '_blank')
+      window.open(url, '_blank', 'noopener,noreferrer')
     }
   }
 
-  const startPolling = (intervalMs = 10000) => {
-    stopPolling()
-    fetchPorts()
-    pollInterval = setInterval(fetchPorts, intervalMs)
-  }
+  const syncPollTimer = () => {
+    if (activeConsumers.size === 0) {
+      if (pollInterval) {
+        clearInterval(pollInterval)
+        pollInterval = null
+      }
+      activeIntervalMs = null
+      return
+    }
 
-  const stopPolling = () => {
+    const minInterval = Math.min(...activeConsumers.values())
+    if (pollInterval && activeIntervalMs === minInterval) {
+      return
+    }
+
     if (pollInterval) {
       clearInterval(pollInterval)
-      pollInterval = null
     }
+    activeIntervalMs = minInterval
+    pollInterval = setInterval(() => {
+      fetchPorts(false)
+    }, minInterval)
+  }
+
+  const startPolling = (intervalMs = 10000, consumerId = 'default') => {
+    const isNewConsumer = !activeConsumers.has(consumerId)
+    const wasIdle = activeConsumers.size === 0
+    activeConsumers.set(consumerId, Math.max(500, intervalMs))
+    syncPollTimer()
+    if (wasIdle || isNewConsumer) {
+      fetchPorts(false)
+    }
+  }
+
+  const stopPolling = (consumerId = 'default') => {
+    activeConsumers.delete(consumerId)
+    syncPollTimer()
   }
 
   return {

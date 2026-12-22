@@ -119,8 +119,14 @@ export const useTauriPty = () => {
     })
   }
 
+  const MAX_TEMP_FILE_BYTES = 50 * 1024 * 1024 // 50 MB cap to prevent OOM freeze
+
   const saveTempImage = async (bytes: number[] | Uint8Array, ext = 'png'): Promise<string> => {
     if (!isTauri.value) return ''
+    if (bytes.length > MAX_TEMP_FILE_BYTES) {
+      console.error(`Temp image exceeds ${MAX_TEMP_FILE_BYTES} bytes limit (${bytes.length})`)
+      return ''
+    }
     try {
       const byteArray = Array.isArray(bytes) ? bytes : Array.from(bytes)
       return await invoke<string>('save_temp_image', { bytes: byteArray, ext })
@@ -132,6 +138,10 @@ export const useTauriPty = () => {
 
   const saveTempFile = async (bytes: number[] | Uint8Array, filename: string): Promise<string> => {
     if (!isTauri.value) return ''
+    if (bytes.length > MAX_TEMP_FILE_BYTES) {
+      console.error(`Temp file exceeds ${MAX_TEMP_FILE_BYTES} bytes limit (${bytes.length})`)
+      return ''
+    }
     try {
       const byteArray = Array.isArray(bytes) ? bytes : Array.from(bytes)
       return await invoke<string>('save_temp_file', { bytes: byteArray, filename })
@@ -180,7 +190,7 @@ export const useTauriPty = () => {
 
   const openUrl = async (url: string) => {
     if (!isTauri.value) {
-      window.open(url, '_blank')
+      window.open(url, '_blank', 'noopener,noreferrer')
       return
     }
     try {

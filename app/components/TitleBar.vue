@@ -6,18 +6,17 @@ import {
   Settings,
   Minus,
   Maximize2,
+  Copy,
   Pencil,
   Check,
   Search,
   FolderKanban,
   PanelLeft,
-  GitBranch,
   Radio,
   Keyboard,
   AppWindow
 } from 'lucide-vue-next'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { useProjectExplorer } from '~/composables/useProjectExplorer'
 
 const {
   workstations,
@@ -33,7 +32,18 @@ const {
 } = useWorkspaceStore()
 const { isTauri } = useTauriPty()
 const { settings } = useSettingsStore()
-const { gitBranch } = useProjectExplorer()
+
+const isMaximized = ref(false)
+let unlistenMaximizeResize: (() => void) | null = null
+
+const syncMaximizedState = async () => {
+  if (!isTauri.value) return
+  try {
+    isMaximized.value = await getCurrentWindow().isMaximized()
+  } catch {
+    // Silent
+  }
+}
 
 const wsTabsRef = ref<HTMLElement | null>(null)
 const handleWsTabsWheel = (e: WheelEvent) => {
@@ -66,6 +76,21 @@ const dragStartIndex = ref<number | null>(null)
 const currentDragIndex = ref<number | null>(null)
 const startX = ref(0)
 const hasMoved = ref(false)
+let dragResetTimer: ReturnType<typeof setTimeout> | null = null
+let activeDragMove: ((e: PointerEvent) => void) | null = null
+let activeDragUp: (() => void) | null = null
+
+const cleanupTabDragListeners = () => {
+  if (activeDragMove) {
+    window.removeEventListener('pointermove', activeDragMove)
+    activeDragMove = null
+  }
+  if (activeDragUp) {
+    window.removeEventListener('pointerup', activeDragUp)
+    window.removeEventListener('pointercancel', activeDragUp)
+    activeDragUp = null
+  }
+}
 
 const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
   if (e.button !== 0 || editingWsId.value === wsId) return
@@ -74,10 +99,27 @@ const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
     return
   }
 
+  cleanupTabDragListeners()
+  if (dragResetTimer) {
+    clearTimeout(dragResetTimer)
+    dragResetTimer = null
+  }
+
   dragStartIndex.value = index
   currentDragIndex.value = index
   startX.value = e.clientX
   hasMoved.value = false
+
+  // Cache tab rects at drag start to avoid layout thrashing during pointermove
+  const cachedRects: { left: number; right: number; idx: number }[] = []
+  document.querySelectorAll<HTMLElement>('[data-ws-tab-index]').forEach((el) => {
+    const rect = el.getBoundingClientRect()
+    cachedRects.push({
+      left: rect.left,
+      right: rect.right,
+      idx: Number(el.getAttribute('data-ws-tab-index'))
+    })
+  })
 
   const handlePointerMove = (moveEvt: PointerEvent) => {
     const deltaX = Math.abs(moveEvt.clientX - startX.value)
@@ -88,25 +130,22 @@ const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
 
     if (!isDraggingTab.value) return
 
-    const tabElements = document.querySelectorAll<HTMLElement>('[data-ws-tab-index]')
-    tabElements.forEach((el) => {
-      const rect = el.getBoundingClientRect()
-      const idx = Number(el.getAttribute('data-ws-tab-index'))
-      if (moveEvt.clientX >= rect.left && moveEvt.clientX <= rect.right) {
-        if (currentDragIndex.value !== null && currentDragIndex.value !== idx) {
-          moveWorkstationTab(currentDragIndex.value, idx)
-          currentDragIndex.value = idx
+    for (const slot of cachedRects) {
+      if (moveEvt.clientX >= slot.left && moveEvt.clientX <= slot.right) {
+        if (currentDragIndex.value !== null && currentDragIndex.value !== slot.idx) {
+          moveWorkstationTab(currentDragIndex.value, slot.idx)
+          currentDragIndex.value = slot.idx
         }
+        break
       }
-    })
+    }
   }
 
   const handlePointerUp = () => {
-    window.removeEventListener('pointermove', handlePointerMove)
-    window.removeEventListener('pointerup', handlePointerUp)
-    window.removeEventListener('pointercancel', handlePointerUp)
-
-    setTimeout(() => {
+    cleanupTabDragListeners()
+    if (dragResetTimer) clearTimeout(dragResetTimer)
+    dragResetTimer = setTimeout(() => {
+      dragResetTimer = null
       isDraggingTab.value = false
       dragStartIndex.value = null
       currentDragIndex.value = null
@@ -114,10 +153,35 @@ const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
     }, 50)
   }
 
+  activeDragMove = handlePointerMove
+  activeDragUp = handlePointerUp
   window.addEventListener('pointermove', handlePointerMove)
   window.addEventListener('pointerup', handlePointerUp)
   window.addEventListener('pointercancel', handlePointerUp)
 }
+
+onMounted(async () => {
+  if (isTauri.value) {
+    await syncMaximizedState()
+    try {
+      unlistenMaximizeResize = await getCurrentWindow().onResized(() => {
+        syncMaximizedState()
+      })
+    } catch {
+      // Silent
+    }
+  }
+})
+
+onBeforeUnmount(() => {
+  cleanupTabDragListeners()
+  if (dragResetTimer) {
+    clearTimeout(dragResetTimer)
+    dragResetTimer = null
+  }
+  unlistenMaximizeResize?.()
+  unlistenMaximizeResize = null
+})
 
 const handleTabClick = (wsId: string) => {
   if (!hasMoved.value && wsId !== activeWorkstationId.value) {
@@ -211,13 +275,7 @@ const handleTitleBarMouseDown = async (e: MouseEvent) => {
     return
   }
 
-  // Double click pada area kosong titlebar = toggle maximize
-  if (e.detail === 2) {
-    await toggleMaximizeWindow()
-    return
-  }
-
-  // Single click starts native OS window dragging
+  // Single click starts native OS window dragging (double-click is handled by @dblclick)
   if (e.detail === 1) {
     await startWindowDrag()
   }
@@ -248,7 +306,6 @@ const closeWindow = async () => {
   if (isTauri.value) {
     if (settings.value.closeToTray) {
       try {
-        const { getCurrentWindow } = await import('@tauri-apps/api/window')
         await getCurrentWindow().hide()
         return
       } catch (e) {
@@ -256,7 +313,6 @@ const closeWindow = async () => {
       }
     }
     try {
-      const { getCurrentWindow } = await import('@tauri-apps/api/window')
       await getCurrentWindow().close()
     } catch (e) {
       console.warn('Fallback window close:', e)
@@ -277,7 +333,7 @@ const closeWindow = async () => {
     @dblclick="handleTitleBarDblClick"
   >
     <!-- Left: App Brand & Workstation Tabs -->
-    <div class="flex items-center gap-1.5 min-w-0 max-w-[calc(100vw-450px)]" data-tauri-drag-region>
+    <div class="flex items-center gap-1.5 min-w-0 flex-initial overflow-hidden" data-tauri-drag-region>
       <div
         class="flex items-center gap-2 px-2 text-white font-bold text-sm tracking-wide flex-shrink-0 cursor-default"
         data-tauri-drag-region
@@ -358,20 +414,24 @@ const closeWindow = async () => {
           <!-- Workstation Actions: Rename, Close -->
           <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
             <UiTooltip v-if="editingWsId !== ws.id" text="Rename Workstation" side="bottom">
-              <span
+              <button
+                type="button"
                 class="hover:bg-accent rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                @pointerdown.stop
                 @click.stop="startRename(ws.id, ws.name)"
               >
                 <Pencil class="w-2.5 h-2.5" />
-              </span>
+              </button>
             </UiTooltip>
             <UiTooltip v-if="workstations.length > 1" text="Tutup Workstation" side="bottom">
-              <span
+              <button
+                type="button"
                 class="hover:bg-accent rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                @pointerdown.stop
                 @click.stop="removeWorkstation(ws.id)"
               >
                 <X class="w-3 h-3" />
-              </span>
+              </button>
             </UiTooltip>
           </div>
         </div>
@@ -485,9 +545,11 @@ const closeWindow = async () => {
         </button>
         <button
           class="h-7 w-7 inline-flex items-center justify-center hover:bg-white/10 text-muted-foreground hover:text-foreground rounded transition-colors cursor-pointer"
+          :title="isMaximized ? 'Restore' : 'Maximize'"
           @click="toggleMaximizeWindow"
         >
-          <Maximize2 class="w-3 h-3" />
+          <Copy v-if="isMaximized" class="w-3 h-3 -scale-x-100" />
+          <Maximize2 v-else class="w-3 h-3" />
         </button>
         <button
           class="h-7 w-7 inline-flex items-center justify-center hover:bg-red-500 text-muted-foreground hover:text-white rounded transition-colors cursor-pointer"

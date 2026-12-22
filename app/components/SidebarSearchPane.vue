@@ -24,10 +24,9 @@ import { useProjectExplorer, type SearchResultItem } from '~/composables/useProj
 import { useEditorStore } from '~/composables/useEditorStore'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
-import { updateMonacoModelContent } from '~/utils/monacoModelManager'
 
-const { searchInFiles, replaceInFiles, pickFolder, projectFileList, scanProjectFiles } = useProjectExplorer()
-const { openFiles, openFileAtPosition } = useEditorStore()
+const { searchInFiles, replaceInFiles, refreshGitStatus, pickFolder, projectFileList, scanProjectFiles } = useProjectExplorer()
+const { openFiles, openFileAtPosition, reloadFileIfClean } = useEditorStore()
 const { activeWorkstation } = useWorkspaceStore()
 const { showAppConfirm, showAppAlert } = useAppDialog()
 
@@ -48,6 +47,60 @@ const rawResults = ref<SearchResultItem[]>([])
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const collapsedFiles = ref<Record<string, boolean>>({})
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
+let searchSeq = 0
+
+const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+const buildSearchRegex = (q: string, flags: string): RegExp | null => {
+  if (!q) return null
+  try {
+    const core = useRegex.value ? q : escapeRegex(q)
+    const pattern = matchWholeWord.value ? `\\b(?:${core})\\b` : core
+    return new RegExp(pattern, flags)
+  } catch {
+    return null
+  }
+}
+
+const applyPreserveCase = (matched: string, replacement: string): string => {
+  if (!matched || !replacement) return replacement
+  const hasLetters = matched.toLowerCase() !== matched.toUpperCase()
+  if (!hasLetters) return replacement
+  if (matched === matched.toUpperCase()) {
+    return replacement.toUpperCase()
+  }
+  if (matched === matched.toLowerCase()) {
+    return replacement.toLowerCase()
+  }
+  const first = matched.charAt(0)
+  const rest = matched.slice(1)
+  if (first === first.toUpperCase() && rest === rest.toLowerCase()) {
+    return replacement.charAt(0).toUpperCase() + replacement.slice(1)
+  }
+  return replacement
+}
+
+const matchesGlobFilter = (relPath: string, rawPattern: string): boolean => {
+  const p = relPath.toLowerCase().replace(/\\/g, '/')
+  const pat = rawPattern.trim().toLowerCase().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!pat) return true
+  if (pat.includes('*') || pat.includes('?')) {
+    const regexStr = pat
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*/g, '::DOUBLE_STAR::')
+      .replace(/\*/g, '[^/]*')
+      .replace(/::DOUBLE_STAR::/g, '.*')
+      .replace(/\?/g, '.')
+    try {
+      const re = new RegExp(`(?:^|/)${regexStr}(?:$|/)`)
+      return re.test(p)
+    } catch {
+      return false
+    }
+  }
+  const cleanPat = pat.replace(/\/+$/, '')
+  return p.startsWith(cleanPat) || p.includes(`/${cleanPat}`) || p.includes(cleanPat)
+}
 
 const getFileIcon = (filename: string) => {
   const ext = filename.split('.').pop()?.toLowerCase() || ''
@@ -64,8 +117,9 @@ const getFileIcon = (filename: string) => {
 }
 
 const performSearch = async () => {
+  const seq = ++searchSeq
   const q = searchQuery.value
-  if (!q.trim()) {
+  if (!q) {
     rawResults.value = []
     isSearching.value = false
     return
@@ -77,77 +131,75 @@ const performSearch = async () => {
     if (!root) {
       // Cari di file yang sedang dibuka jika folder belum dipilih
       const matches: SearchResultItem[] = []
-      let regexObj: RegExp | null = null
-      if (useRegex.value) {
-        try {
-          regexObj = new RegExp(q, matchCase.value ? '' : 'i')
-        } catch {
-          rawResults.value = []
-          return
-        }
+      const regexObj = buildSearchRegex(q, matchCase.value ? '' : 'i')
+      if (!regexObj) {
+        if (seq === searchSeq) rawResults.value = []
+        return
       }
       for (const f of openFiles.value) {
+        if (seq !== searchSeq) return
         if (f.isDiff || !f.content) continue
-        const lines = f.content.split('\n')
+        const lines = f.content.split(/\r?\n/)
         for (let idx = 0; idx < lines.length; idx++) {
           const line = lines[idx]!
-          let col = -1
-          let matchLen = q.length
-          if (regexObj) {
-            const m = regexObj.exec(line)
-            if (m) {
-              col = m.index
-              matchLen = m[0].length
-            }
-          } else {
-            const lineToCheck = matchCase.value ? line : line.toLowerCase()
-            const qToCheck = matchCase.value ? q : q.toLowerCase()
-            col = lineToCheck.indexOf(qToCheck)
-          }
-          if (col >= 0) {
+          const m = regexObj.exec(line)
+          if (m) {
             matches.push({
               file_path: f.path || f.name,
               rel_path: f.name,
               line_number: idx + 1,
               line_content: line.trim(),
-              col_start: col,
-              col_end: col + matchLen
+              col_start: m.index,
+              col_end: m.index + m[0].length
             })
           }
         }
       }
-      rawResults.value = matches
+      if (seq === searchSeq) {
+        rawResults.value = matches
+      }
       return
     }
 
     // Jika mode Regex aktif, Rust search_in_files hanya mendukung literal — scan via daftar file project
     if (useRegex.value) {
-      let regexObj: RegExp
-      try {
-        regexObj = new RegExp(q, matchCase.value ? '' : 'i')
-      } catch {
-        rawResults.value = []
+      const regexObj = buildSearchRegex(q, matchCase.value ? '' : 'i')
+      if (!regexObj) {
+        if (seq === searchSeq) rawResults.value = []
         return
       }
       if (projectFileList.value.length === 0) {
         await scanProjectFiles()
+        if (seq !== searchSeq) return
       }
       const { invoke } = await import('@tauri-apps/api/core')
+      if (seq !== searchSeq) return
       const sep = root.includes('\\') ? '\\' : '/'
       const normRoot = root.replace(/[\\/]+$/, '')
       const matches: SearchResultItem[] = []
-      const candidates = projectFileList.value.filter(
-        rel => !/\.(png|jpe?g|gif|ico|webp|bmp|mp4|mp3|zip|tar|gz|7z|exe|dll|pdf|woff2?|ttf|map|lock)$/i.test(rel)
-      )
+      const incs = filesToInclude.value.split(',').map(s => s.trim()).filter(Boolean)
+      const excs = filesToExclude.value.split(',').map(s => s.trim()).filter(Boolean)
+
+      const candidates = projectFileList.value.filter((rel) => {
+        if (/\.(png|jpe?g|gif|ico|webp|bmp|mp4|mp3|zip|tar|gz|7z|exe|dll|pdf|woff2?|ttf|map|lock)$/i.test(rel)) {
+          return false
+        }
+        if (incs.length > 0 && !incs.some(inc => matchesGlobFilter(rel, inc))) return false
+        if (excs.length > 0 && excs.some(exc => matchesGlobFilter(rel, exc))) return false
+        return true
+      })
+
       for (let i = 0; i < candidates.length && matches.length < 500; i += 15) {
+        if (seq !== searchSeq) return
         const batch = candidates.slice(i, i + 15)
         await Promise.all(
           batch.map(async (rel) => {
-            if (matches.length >= 500) return
+            if (seq !== searchSeq || matches.length >= 500) return
             const fullPath = `${normRoot}${sep}${rel.replace(/\//g, sep)}`
             try {
               const content = await invoke<string>('read_file_content', { path: fullPath })
-              const lines = content.split('\n')
+              if (seq !== searchSeq || matches.length >= 500) return
+              const lines = content.split(/\r?\n/)
               for (let idx = 0; idx < lines.length && matches.length < 500; idx++) {
                 const line = lines[idx]!
                 const m = regexObj.exec(line)
@@ -168,14 +220,20 @@ const performSearch = async () => {
           })
         )
       }
-      rawResults.value = matches
+      if (seq === searchSeq) {
+        rawResults.value = matches
+      }
       return
     }
 
     const res = await searchInFiles(q, matchCase.value, 500)
-    rawResults.value = res || []
+    if (seq === searchSeq) {
+      rawResults.value = res || []
+    }
   } finally {
-    isSearching.value = false
+    if (seq === searchSeq) {
+      isSearching.value = false
+    }
   }
 }
 
@@ -196,46 +254,23 @@ const filteredResults = computed(() => {
   const q = searchQuery.value
   if (!q) return []
 
-  if (matchWholeWord.value) {
-    const boundaryRegex = new RegExp(`\\b${escapeRegex(q)}\\b`, matchCase.value ? '' : 'i')
-    list = list.filter(item => boundaryRegex.test(item.line_content))
-  }
-
-  if (useRegex.value) {
-    try {
-      const reg = new RegExp(q, matchCase.value ? '' : 'i')
-      list = list.filter(item => reg.test(item.line_content))
-    } catch {
-      // Jika regex invalid, kembalikan kosong
-      return []
-    }
+  if (matchWholeWord.value || useRegex.value) {
+    const reg = buildSearchRegex(q, matchCase.value ? '' : 'i')
+    if (!reg) return []
+    list = list.filter(item => reg.test(item.line_content))
   }
 
   if (filesToInclude.value.trim()) {
-    const incs = filesToInclude.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+    const incs = filesToInclude.value.split(',').map(s => s.trim()).filter(Boolean)
     if (incs.length > 0) {
-      list = list.filter(item => {
-        const p = item.rel_path.toLowerCase().replace(/\\/g, '/')
-        return incs.some(inc => {
-          const cleanInc = inc.replace(/^\.\//, '').replace(/^\*+/, '').replace(/\/+$/, '')
-          if (!cleanInc) return true
-          return p.startsWith(cleanInc) || p.includes(`/${cleanInc}`) || p.includes(cleanInc)
-        })
-      })
+      list = list.filter(item => incs.some(inc => matchesGlobFilter(item.rel_path, inc)))
     }
   }
 
   if (filesToExclude.value.trim()) {
-    const excs = filesToExclude.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+    const excs = filesToExclude.value.split(',').map(s => s.trim()).filter(Boolean)
     if (excs.length > 0) {
-      list = list.filter(item => {
-        const p = item.rel_path.toLowerCase().replace(/\\/g, '/')
-        return !excs.some(exc => {
-          const cleanExc = exc.replace(/^\.\//, '').replace(/^\*+/, '').replace(/\/+$/, '')
-          if (!cleanExc) return false
-          return p.startsWith(cleanExc) || p.includes(`/${cleanExc}`) || p.includes(cleanExc)
-        })
-      })
+      list = list.filter(item => !excs.some(exc => matchesGlobFilter(item.rel_path, exc)))
     }
   }
 
@@ -278,42 +313,36 @@ const fileGroups = computed<FileGroup[]>(() => {
 const totalMatches = computed(() => filteredResults.value.length)
 const totalFiles = computed(() => fileGroups.value.length)
 
-const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
 const highlightRegex = computed<RegExp | null>(() => {
-  const q = searchQuery.value
-  if (!q) return null
-  try {
-    const pattern = useRegex.value ? q : escapeRegex(q)
-    const flags = matchCase.value ? 'g' : 'gi'
-    return new RegExp(`(${pattern})`, flags)
-  } catch {
-    return null
-  }
-})
-
-const exactHighlightRegex = computed<RegExp | null>(() => {
-  const q = searchQuery.value
-  if (!q) return null
-  try {
-    const flags = matchCase.value ? '' : 'i'
-    const exactPattern = useRegex.value ? `^(?:${q})$` : `^${escapeRegex(q)}$`
-    return new RegExp(exactPattern, flags)
-  } catch {
-    return null
-  }
+  return buildSearchRegex(searchQuery.value, matchCase.value ? 'g' : 'gi')
 })
 
 const getHighlightedSegments = (line: string) => {
   const reg = highlightRegex.value
-  const exactReg = exactHighlightRegex.value
-  if (!reg || !exactReg) return [{ text: line, isMatch: false }]
+  if (!reg) return [{ text: line, isMatch: false }]
+
+  const segments: Array<{ text: string; isMatch: boolean }> = []
   try {
-    const parts = line.split(reg)
-    return parts.filter(Boolean).map(part => ({
-      text: part,
-      isMatch: exactReg.test(part)
-    }))
+    const re = new RegExp(reg.source, reg.flags)
+    let lastIdx = 0
+    let m: RegExpExecArray | null
+    let guard = 0
+    while ((m = re.exec(line)) !== null && guard < 200) {
+      guard++
+      if (m[0].length === 0) {
+        re.lastIndex++
+        continue
+      }
+      if (m.index > lastIdx) {
+        segments.push({ text: line.slice(lastIdx, m.index), isMatch: false })
+      }
+      segments.push({ text: m[0], isMatch: true })
+      lastIdx = m.index + m[0].length
+    }
+    if (lastIdx < line.length) {
+      segments.push({ text: line.slice(lastIdx), isMatch: false })
+    }
+    return segments.length > 0 ? segments : [{ text: line, isMatch: false }]
   } catch {
     return [{ text: line, isMatch: false }]
   }
@@ -345,9 +374,53 @@ const handleOpenMatch = (item: SearchResultItem) => {
   openFileAtPosition(item.file_path, item.line_number, item.col_start + 1)
 }
 
+const replaceInTargetPathsClientSide = async (
+  q: string,
+  targetPaths: string[]
+): Promise<{ success: boolean; count: number; error?: string }> => {
+  const re = buildSearchRegex(q, matchCase.value ? 'g' : 'gi')
+  if (!re) {
+    return { success: false, count: 0, error: 'Pola pencarian / Regex tidak valid' }
+  }
+
+  let totalReplaced = 0
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    for (const filePath of targetPaths) {
+      const content = await invoke<string>('read_file_content', { path: filePath })
+      let fileCount = 0
+      const updated = content.replace(re, (matched) => {
+        fileCount++
+        return preserveCase.value ? applyPreserveCase(matched, replaceQuery.value) : replaceQuery.value
+      })
+      if (fileCount > 0 && updated !== content) {
+        await invoke('save_file_content', { path: filePath, content: updated })
+        await reloadFileIfClean(filePath)
+        totalReplaced += fileCount
+      }
+    }
+    await refreshGitStatus()
+    return { success: true, count: totalReplaced }
+  } catch (err: any) {
+    return { success: false, count: totalReplaced, error: err?.message || String(err) }
+  }
+}
+
+const executeReplaceForPaths = async (q: string, targetPaths: string[]) => {
+  const needsClientReplace = useRegex.value || matchWholeWord.value || preserveCase.value
+  if (needsClientReplace) {
+    return await replaceInTargetPathsClientSide(q, targetPaths)
+  }
+  const res = await replaceInFiles(q, replaceQuery.value, matchCase.value, targetPaths)
+  if (res.success) {
+    await Promise.all(targetPaths.map((p) => reloadFileIfClean(p)))
+  }
+  return res
+}
+
 // Replace All (Global)
 const handleReplaceAll = async () => {
-  const q = searchQuery.value.trim()
+  const q = searchQuery.value
   if (!q || isReplacing.value || filteredResults.value.length === 0) return
 
   const ok = await showAppConfirm(
@@ -361,7 +434,7 @@ const handleReplaceAll = async () => {
   isReplacing.value = true
   try {
     const targetPaths = fileGroups.value.map(g => g.filePath)
-    const res = await replaceInFiles(q, replaceQuery.value, matchCase.value, targetPaths)
+    const res = await executeReplaceForPaths(q, targetPaths)
     if (res.success) {
       await performSearch()
     } else {
@@ -374,14 +447,16 @@ const handleReplaceAll = async () => {
 
 // Replace all matches in single file
 const handleReplaceInFile = async (group: FileGroup) => {
-  const q = searchQuery.value.trim()
+  const q = searchQuery.value
   if (!q || isReplacing.value) return
 
   isReplacing.value = true
   try {
-    const res = await replaceInFiles(q, replaceQuery.value, matchCase.value, [group.filePath])
+    const res = await executeReplaceForPaths(q, [group.filePath])
     if (res.success) {
       await performSearch()
+    } else {
+      await showAppAlert(`Gagal replace di file: ${res.error}`, 'Error Replace')
     }
   } finally {
     isReplacing.value = false
@@ -393,23 +468,39 @@ const handleReplaceSingle = async (item: SearchResultItem) => {
   const q = searchQuery.value
   if (!q || isReplacing.value) return
 
+  const re = buildSearchRegex(q, matchCase.value ? '' : 'i')
+  if (!re) {
+    await showAppAlert('Pola pencarian / Regex tidak valid.', 'Error Replace')
+    return
+  }
+
+  isReplacing.value = true
   try {
     const { invoke } = await import('@tauri-apps/api/core')
     const content = await invoke<string>('read_file_content', { path: item.file_path })
-    const lines = content.split('\n')
+    const eol = content.includes('\r\n') ? '\r\n' : '\n'
+    const lines = content.split(/\r?\n/)
     const lineIdx = item.line_number - 1
     if (lineIdx >= 0 && lineIdx < lines.length) {
       const line = lines[lineIdx]!
-      const pattern = useRegex.value ? q : escapeRegex(q)
-      const flags = matchCase.value ? '' : 'i'
-      lines[lineIdx] = line.replace(new RegExp(pattern, flags), replaceQuery.value)
-      const newContent = lines.join('\n')
-      await invoke('save_file_content', { path: item.file_path, content: newContent })
-      updateMonacoModelContent(item.file_path, newContent)
-      await performSearch()
+      let replaced = false
+      const updatedLine = line.replace(re, (matched) => {
+        replaced = true
+        return preserveCase.value ? applyPreserveCase(matched, replaceQuery.value) : replaceQuery.value
+      })
+      if (replaced && updatedLine !== line) {
+        lines[lineIdx] = updatedLine
+        const newContent = lines.join(eol)
+        await invoke('save_file_content', { path: item.file_path, content: newContent })
+        await reloadFileIfClean(item.file_path)
+        await refreshGitStatus()
+        await performSearch()
+      }
     }
   } catch (err: any) {
-    console.error('Failed to replace single occurrence:', err)
+    await showAppAlert(`Gagal mengganti kemunculan: ${err?.message || err}`, 'Error Replace')
+  } finally {
+    isReplacing.value = false
   }
 }
 

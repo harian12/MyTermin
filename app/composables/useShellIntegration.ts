@@ -12,6 +12,24 @@ interface ShellIntegrationPayload {
 // Gunakan plain object non-reaktif untuk buffer output mentah agar tidak memicu
 // render ulang Vue pada tiap chunk PTY data yang masuk.
 const internalOutputBuffers: Record<string, string> = {}
+const compiledRegexCache = new Map<string, RegExp | null>()
+
+const getCompiledRegex = (pattern: string): RegExp | null => {
+  if (compiledRegexCache.has(pattern)) {
+    return compiledRegexCache.get(pattern) ?? null
+  }
+  if (compiledRegexCache.size > 200) {
+    compiledRegexCache.clear()
+  }
+  try {
+    const re = new RegExp(pattern, 'i')
+    compiledRegexCache.set(pattern, re)
+    return re
+  } catch {
+    compiledRegexCache.set(pattern, null)
+    return null
+  }
+}
 
 export const useShellIntegration = () => {
   const statuses = useState<Record<string, ShellStatus>>('shell-integration-status', () => ({}))
@@ -36,7 +54,8 @@ export const useShellIntegration = () => {
 
   // Kumpulkan output terakhir per terminal supaya rule keyword/regex punya bahan (non-reaktif).
   const trackOutput = (termId: string, chunk: string) => {
-    const clean = chunk.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
+    const tail = chunk.length > 16000 ? chunk.slice(-16000) : chunk
+    const clean = tail.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
     const prev = internalOutputBuffers[termId] || ''
     internalOutputBuffers[termId] = (prev + clean).slice(-4000)
   }
@@ -74,15 +93,16 @@ export const useShellIntegration = () => {
         reason = `terminal "${termTitle}"`
       } else if (rule.kind === 'duration') {
         const threshold = Number(rule.pattern) || 0
+        if (threshold <= 0) continue
         matched = status.durationMs >= threshold * 1000
         reason = `durasi ${(status.durationMs / 1000).toFixed(1)}s`
       } else if (rule.pattern) {
         if (rule.kind === 'regex') {
-          try {
-            const re = new RegExp(rule.pattern, 'i')
+          const re = getCompiledRegex(rule.pattern)
+          if (re) {
             matched = re.test(output)
             reason = `pola /${rule.pattern}/`
-          } catch {
+          } else {
             matched = false
           }
         } else {
@@ -96,7 +116,7 @@ export const useShellIntegration = () => {
       // Exit code & durasi hanya relevan kalau memang itu yang terjadi;
       // rule keyword boleh tetap berbunyi meski command sukses.
       if (rule.kind === 'keyword' || rule.kind === 'regex') {
-        if (!rule.notifyOnSuccess && status.exitCode === 0 && status.durationMs < 500) continue
+        if (!rule.notifyOnSuccess && status.exitCode === 0) continue
       }
 
       lastNotificationAt.value = { ...lastNotificationAt.value, [`${rule.id}:${termId}`]: now }
@@ -123,10 +143,24 @@ export const useShellIntegration = () => {
   }
 
   const clearStatus = (termId: string) => {
-    if (!statuses.value[termId]) return
-    const copy = { ...statuses.value }
-    delete copy[termId]
-    statuses.value = copy
+    delete internalOutputBuffers[termId]
+    const suffix = `:${termId}`
+    let notifyChanged = false
+    const notifyCopy = { ...lastNotificationAt.value }
+    for (const key of Object.keys(notifyCopy)) {
+      if (key.endsWith(suffix)) {
+        delete notifyCopy[key]
+        notifyChanged = true
+      }
+    }
+    if (notifyChanged) {
+      lastNotificationAt.value = notifyCopy
+    }
+    if (statuses.value[termId]) {
+      const copy = { ...statuses.value }
+      delete copy[termId]
+      statuses.value = copy
+    }
   }
 
   const formatDuration = (ms: number): string => {

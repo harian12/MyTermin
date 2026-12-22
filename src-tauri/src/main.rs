@@ -143,14 +143,160 @@ async fn get_available_shells() -> Result<Vec<ShellInfo>, String> {
     }).await
 }
 
+const MAX_TEMP_BYTES: usize = 50 * 1024 * 1024;
+
+const IGNORED_NAMES: &[&str] = &[
+    ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode",
+    "package-lock.json", "Cargo.lock", "build", ".next", ".svelte-kit", "vendor", "__pycache__",
+    ".venv", "venv", "env", ".turbo", ".cache", "coverage",
+];
+
+const IGNORED_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "ico", "webp", "bmp", "tiff", "mp4", "mp3", "wav", "ogg",
+    "zip", "tar", "gz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "iso", "pdf",
+    "woff", "woff2", "ttf", "eot", "pyc", "class", "o", "obj", "map",
+];
+
+fn is_ignored_name(name: &str) -> bool {
+    IGNORED_NAMES.contains(&name)
+}
+
+fn is_ignored_ext(ext: &str) -> bool {
+    IGNORED_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn is_symlink_or_junction(ft: &std::fs::FileType, path: &Path) -> bool {
+    if ft.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    false
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".{}.mytermin_tmp_{}", base, uuid::Uuid::new_v4().simple()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn sanitize_temp_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(120)
+        .collect();
+    cleaned.trim_matches(|c| c == '.' || c == ' ').to_string()
+}
+
+fn prune_stale_mytermin_temp_files() {
+    let max_age = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with("mytermin_") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if !meta.is_file() {
+                    continue;
+                }
+                if let Ok(modified) = meta.modified() {
+                    if now.duration_since(modified).map(|d| d > max_age).unwrap_or(false) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_windows_abs_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if s.starts_with("\\\\") && s.len() > 2 {
+        return true;
+    }
+    false
+}
+
+fn sanitize_bracketed_paste(content: &str) -> String {
+    if content.contains("\x1b[200~") || content.contains("\x1b[201~") {
+        content
+            .replace("\x1b[200~", "")
+            .replace("\x1b[201~", "")
+    } else {
+        content.to_string()
+    }
+}
+
 #[tauri::command]
 async fn save_temp_image(bytes: Vec<u8>, ext: Option<String>) -> Result<String, String> {
     run_blocking(move || {
+        if bytes.len() > MAX_TEMP_BYTES {
+            return Err("Ukuran gambar melebihi batas maksimum (50MB)".into());
+        }
+        prune_stale_mytermin_temp_files();
         let extension = ext
             .as_deref()
             .unwrap_or("png")
             .chars()
             .filter(|c| c.is_alphanumeric())
+            .take(10)
             .collect::<String>();
         let clean_ext = if extension.is_empty() { "png".to_string() } else { extension };
         let filename = format!("mytermin_img_{}.{}", uuid::Uuid::new_v4(), clean_ext);
@@ -165,10 +311,11 @@ async fn save_temp_image(bytes: Vec<u8>, ext: Option<String>) -> Result<String, 
 #[tauri::command]
 async fn save_temp_file(bytes: Vec<u8>, filename: String) -> Result<String, String> {
     run_blocking(move || {
-        let file_stem = Path::new(&filename)
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or("");
+        if bytes.len() > MAX_TEMP_BYTES {
+            return Err("Ukuran file melebihi batas maksimum (50MB)".into());
+        }
+        prune_stale_mytermin_temp_files();
+        let file_stem = sanitize_temp_filename(&filename);
         let safe_filename = if file_stem.is_empty() {
             format!("mytermin_file_{}.bin", uuid::Uuid::new_v4())
         } else {
@@ -187,7 +334,7 @@ async fn get_clipboard_files() -> Result<Vec<String>, String> {
     run_blocking(|| {
         #[cfg(target_os = "windows")]
         {
-            if let Ok(_clip) = clipboard_win::Clipboard::new() {
+            if let Ok(_clip) = clipboard_win::Clipboard::new_attempts(10) {
                 if let Ok(files) = clipboard_win::get_clipboard(clipboard_win::formats::FileList) {
                     return Ok(files);
                 }
@@ -202,16 +349,22 @@ async fn paste_from_clipboard(state: State<'_, PtyManager>, id: String) -> Resul
     let manager = state.inner().clone();
     run_blocking(move || {
         // OpenCode membaca attachment dari bracketed paste, bukan input PTY biasa.
-        let bracketed_paste = |content: &str| format!("\x1b[200~{}\x1b[201~", content);
+        // Bersihkan marker ESC[200~ / ESC[201~ di dalam konten untuk mencegah breakout injection.
+        let bracketed_paste = |content: &str| {
+            format!("\x1b[200~{}\x1b[201~", sanitize_bracketed_paste(content))
+        };
 
         // 1. File/folder dari File Explorer: kirim path dalam bracketed paste.
         #[cfg(target_os = "windows")]
         {
-            if let Ok(_clip) = clipboard_win::Clipboard::new() {
+            if let Ok(_clip) = clipboard_win::Clipboard::new_attempts(10) {
                 let files: Vec<String> = clipboard_win::get_clipboard(clipboard_win::formats::FileList)
                     .unwrap_or_default();
                 if !files.is_empty() {
-                    let quoted: Vec<String> = files.iter().map(|f| format!("\"{}\"", f)).collect();
+                    let quoted: Vec<String> = files
+                        .iter()
+                        .map(|f| format!("\"{}\"", sanitize_bracketed_paste(f)))
+                        .collect();
                     let joined = format!("{} ", quoted.join(" "));
                     let payload = bracketed_paste(&joined);
                     return manager.write_pty(&id, &payload);
@@ -230,12 +383,13 @@ async fn paste_from_clipboard(state: State<'_, PtyManager>, id: String) -> Resul
         let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         if let Ok(text) = clipboard.get_text() {
             if !text.is_empty() {
-                let trimmed = text.trim();
-                if (trimmed.starts_with("C:\\") || trimmed.starts_with("D:\\") || trimmed.starts_with("E:\\")) && trimmed.contains(' ') && !trimmed.starts_with('"') {
+                let clean_text = sanitize_bracketed_paste(&text);
+                let trimmed = clean_text.trim();
+                if is_windows_abs_path(trimmed) && trimmed.contains(' ') && !trimmed.starts_with('"') {
                     let quoted = format!("\"{}\" ", trimmed);
                     return manager.write_pty(&id, &quoted);
                 }
-                let payload = bracketed_paste(&text);
+                let payload = bracketed_paste(&clean_text);
                 return manager.write_pty(&id, &payload);
             }
         }
@@ -245,9 +399,20 @@ async fn paste_from_clipboard(state: State<'_, PtyManager>, id: String) -> Resul
 }
 
 fn clipboard_has_image() -> bool {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.get_image())
-        .is_ok()
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(_clip) = clipboard_win::Clipboard::new_attempts(10) {
+            return clipboard_win::is_format_avail(clipboard_win::formats::CF_DIB)
+                || clipboard_win::is_format_avail(clipboard_win::formats::CF_BITMAP);
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_image())
+            .is_ok()
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -280,33 +445,38 @@ async fn read_directory(path: String) -> Result<Vec<FileEntry>, String> {
         let mut entries = Vec::new();
 
         for entry in read_res.flatten() {
+            let entry_path = entry.path();
             let file_type = entry.file_type().ok();
-            let is_dir = file_type.map(|ft| ft.is_dir()).unwrap_or(false);
-            let name = entry.file_name().to_string_lossy().to_string();
-
-            let size = if !is_dir {
-                entry.metadata().ok().map(|m| m.len())
+            let (is_dir, size) = if let Some(ft) = file_type {
+                if ft.is_symlink() {
+                    // Ikuti symlink satu level hanya untuk tampilan direktori (bukan rekursi)
+                    let meta = std::fs::metadata(&entry_path).ok();
+                    let d = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let s = if !d { meta.map(|m| m.len()) } else { None };
+                    (d, s)
+                } else {
+                    let d = ft.is_dir();
+                    let s = if !d {
+                        entry.metadata().ok().map(|m| m.len())
+                    } else {
+                        None
+                    };
+                    (d, s)
+                }
             } else {
-                None
+                (false, None)
             };
+            let name = entry.file_name().to_string_lossy().to_string();
 
             entries.push(FileEntry {
                 name,
-                path: entry.path().to_string_lossy().to_string(),
+                path: entry_path.to_string_lossy().to_string(),
                 is_dir,
                 size,
             });
         }
 
-        entries.sort_by(|a, b| {
-            if a.is_dir && !b.is_dir {
-                std::cmp::Ordering::Less
-            } else if !a.is_dir && b.is_dir {
-                std::cmp::Ordering::Greater
-            } else {
-                a.name.to_lowercase().cmp(&b.name.to_lowercase())
-            }
-        });
+        entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
         Ok(entries)
     }).await
@@ -337,22 +507,84 @@ async fn save_file_content(path: String, content: String) -> Result<(), String> 
             return Err("Path target berupa folder".into());
         }
 
-        std::fs::write(p, content).map_err(|e| format!("Gagal menyimpan file: {}", e))
+        write_file_atomic(p, content.as_bytes()).map_err(|e| format!("Gagal menyimpan file: {}", e))
     }).await
 }
 
-fn is_same_or_subpath(parent: &Path, child: &Path) -> bool {
-    let norm = |p: &Path| -> String {
-        let s = p.to_string_lossy().replace('\\', "/");
-        let trimmed = s.trim_end_matches('/');
-        if cfg!(windows) {
-            trimmed.to_lowercase()
-        } else {
-            trimmed.to_string()
+fn normalize_path_lexical(p: &Path) -> String {
+    let raw = p.to_string_lossy().replace('\\', "/");
+    let mut prefix = String::new();
+    let mut rest = raw.as_str();
+
+    // Pertahankan drive prefix (mis. "C:") atau UNC prefix ("//server/share")
+    if rest.starts_with("//") {
+        let after = &rest[2..];
+        let mut parts = after.splitn(3, '/');
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            if !server.is_empty() && !share.is_empty() {
+                prefix = format!("//{}/{}", server, share);
+                rest = parts.next().unwrap_or("");
+            }
         }
+    } else if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' {
+        prefix = rest[..2].to_string();
+        rest = &rest[2..];
+    } else if rest.starts_with('/') {
+        prefix = String::new();
+    }
+
+    let is_abs = rest.starts_with('/') || !prefix.is_empty();
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !segs.is_empty() && *segs.last().unwrap() != ".." {
+                segs.pop();
+            } else if !is_abs {
+                segs.push(seg);
+            }
+        } else {
+            segs.push(seg);
+        }
+    }
+
+    let joined = if !prefix.is_empty() {
+        if segs.is_empty() {
+            prefix
+        } else {
+            format!("{}/{}", prefix, segs.join("/"))
+        }
+    } else if raw.starts_with('/') {
+        format!("/{}", segs.join("/"))
+    } else {
+        segs.join("/")
     };
-    let p_str = norm(parent);
-    let c_str = norm(child);
+
+    let trimmed = joined.trim_end_matches('/');
+    let result = if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    if cfg!(windows) {
+        result.to_lowercase()
+    } else {
+        result
+    }
+}
+
+fn is_same_or_subpath(parent: &Path, child: &Path) -> bool {
+    let p_str = normalize_path_lexical(parent);
+    let c_str = normalize_path_lexical(child);
+    if p_str.is_empty() {
+        return false;
+    }
+    if p_str == "/" {
+        return c_str.starts_with('/');
+    }
     c_str == p_str || c_str.starts_with(&format!("{}/", p_str))
 }
 
@@ -386,8 +618,10 @@ async fn create_dir(path: String) -> Result<(), String> {
 #[tauri::command]
 async fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
     run_blocking(move || {
-        let old_p = Path::new(&old_path);
-        let new_p = Path::new(&new_path);
+        let old_trimmed = old_path.trim_end_matches(|c| c == '/' || c == '\\');
+        let new_trimmed = new_path.trim_end_matches(|c| c == '/' || c == '\\');
+        let old_p = Path::new(if old_trimmed.is_empty() { old_path.as_str() } else { old_trimmed });
+        let new_p = Path::new(if new_trimmed.is_empty() { new_path.as_str() } else { new_trimmed });
         if !old_p.exists() {
             return Err("Path asal tidak ditemukan".into());
         }
@@ -402,15 +636,26 @@ async fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
             return Err("Tidak dapat memindahkan folder ke dalam dirinya sendiri".into());
         }
         if let Some(parent) = new_p.parent() {
-            if !parent.exists() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
         if is_case_only_rename {
-            let temp_name = format!("{}_{}.tmp", old_path, uuid::Uuid::new_v4().simple());
-            let temp_p = Path::new(&temp_name);
-            std::fs::rename(old_p, temp_p).map_err(|e| format!("Gagal mengubah nama: {}", e))?;
-            std::fs::rename(temp_p, new_p).map_err(|e| format!("Gagal mengubah nama: {}", e))?;
+            let parent = old_p
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let old_name = old_p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("rename");
+            let temp_p = parent.join(format!("{}_{}.tmp", old_name, uuid::Uuid::new_v4().simple()));
+            std::fs::rename(old_p, &temp_p).map_err(|e| format!("Gagal mengubah nama: {}", e))?;
+            if let Err(e) = std::fs::rename(&temp_p, new_p) {
+                // Rollback ke nama asli agar file/folder tidak hilang dengan nama temp
+                let _ = std::fs::rename(&temp_p, old_p);
+                return Err(format!("Gagal mengubah nama: {}", e));
+            }
             return Ok(());
         }
         std::fs::rename(old_p, new_p).map_err(|e| format!("Gagal memindahkan / mengubah nama: {}", e))
@@ -422,13 +667,14 @@ fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
-        if ty.is_symlink() {
+        let path = entry.path();
+        if is_symlink_or_junction(&ty, &path) {
             continue;
         }
         if ty.is_dir() {
-            copy_dir_all(entry.path(), dst.as_ref().join(entry.file_name()))?;
+            copy_dir_all(path, dst.as_ref().join(entry.file_name()))?;
         } else {
-            std::fs::copy(entry.path(), dst.as_ref().join(entry.file_name()))?;
+            std::fs::copy(path, dst.as_ref().join(entry.file_name()))?;
         }
     }
     Ok(())
@@ -467,23 +713,60 @@ async fn path_exists(path: String) -> Result<bool, String> {
     run_blocking(move || Ok(Path::new(&path).exists())).await
 }
 
+fn clear_readonly_recursive(path: &Path) {
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(curr) = stack.pop() {
+        let meta = match std::fs::symlink_metadata(&curr) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let ft = meta.file_type();
+        if is_symlink_or_junction(&ft, &curr) {
+            continue;
+        }
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&curr, perms);
+        }
+        if ft.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&curr) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn delete_path(path: String) -> Result<(), String> {
     run_blocking(move || {
         let p = Path::new(&path);
-        if !p.exists() {
-            return Err("Path tidak ditemukan".into());
+        let sym_meta = std::fs::symlink_metadata(p).map_err(|_| "Path tidak ditemukan".to_string())?;
+        let ft = sym_meta.file_type();
+
+        // Jika symlink atau junction Windows, hapus link-nya saja tanpa menyentuh target
+        if is_symlink_or_junction(&ft, p) {
+            let is_dir_link = ft.is_dir() || std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+            if cfg!(windows) && is_dir_link {
+                return std::fs::remove_dir(p)
+                    .or_else(|_| std::fs::remove_file(p))
+                    .map_err(|e| format!("Gagal menghapus link folder: {}", e));
+            }
+            return std::fs::remove_file(p)
+                .map_err(|e| format!("Gagal menghapus link: {}", e));
         }
-        if let Ok(metadata) = std::fs::metadata(p) {
-            let mut perms = metadata.permissions();
+
+        if ft.is_dir() {
+            clear_readonly_recursive(p);
+            std::fs::remove_dir_all(p).map_err(|e| format!("Gagal menghapus folder: {}", e))
+        } else {
+            let mut perms = sym_meta.permissions();
             if perms.readonly() {
                 perms.set_readonly(false);
                 let _ = std::fs::set_permissions(p, perms);
             }
-        }
-        if p.is_dir() {
-            std::fs::remove_dir_all(p).map_err(|e| format!("Gagal menghapus folder: {}", e))
-        } else {
             std::fs::remove_file(p).map_err(|e| format!("Gagal menghapus file: {}", e))
         }
     }).await
@@ -501,10 +784,6 @@ async fn list_all_files(root_path: String, max_files: Option<usize>) -> Result<V
         let mut results = Vec::new();
         let mut stack = vec![root.to_path_buf()];
 
-        let ignored_names: std::collections::HashSet<&str> = [
-            ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode",
-        ].into_iter().collect();
-
         while let Some(dir) = stack.pop() {
             if results.len() >= max_limit {
                 break;
@@ -512,23 +791,25 @@ async fn list_all_files(root_path: String, max_files: Option<usize>) -> Result<V
 
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
-                    if let Ok(ft) = entry.file_type() {
-                        if ft.is_symlink() {
-                            continue;
-                        }
-                    }
-
+                    let ft = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(_) => continue,
+                    };
                     let path = entry.path();
-                    let file_name = entry.file_name();
-                    let name_str = file_name.to_string_lossy();
-
-                    if ignored_names.contains(name_str.as_ref()) {
+                    if is_symlink_or_junction(&ft, &path) {
                         continue;
                     }
 
-                    if path.is_dir() {
+                    let file_name = entry.file_name();
+                    let name_str = file_name.to_string_lossy();
+
+                    if is_ignored_name(name_str.as_ref()) {
+                        continue;
+                    }
+
+                    if ft.is_dir() {
                         stack.push(path);
-                    } else if path.is_file() {
+                    } else if ft.is_file() {
                         if let Ok(rel) = path.strip_prefix(root) {
                             results.push(rel.to_string_lossy().replace('\\', "/"));
                         }
@@ -639,6 +920,10 @@ struct GitStatusOverview {
     untracked: Vec<GitFileEntry>,
 }
 
+const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BLOB_VIEW_BYTES: usize = 5 * 1024 * 1024;
+const MAX_COMPARE_COMMITS: usize = 200;
+
 fn new_git_cmd(root: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -652,6 +937,312 @@ fn new_git_cmd(root: &Path) -> std::process::Command {
     cmd
 }
 
+fn new_git_readonly_cmd(root: &Path) -> std::process::Command {
+    let mut cmd = new_git_cmd(root);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
+fn run_cmd_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    run_cmd_with_timeout_inner(cmd, None, timeout)
+}
+
+fn run_cmd_with_timeout_stdin(
+    cmd: &mut std::process::Command,
+    input: &[u8],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    run_cmd_with_timeout_inner(cmd, Some(input), timeout)
+}
+
+fn run_cmd_with_timeout_inner(
+    cmd: &mut std::process::Command,
+    input: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
+    if input.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+
+    if let Some(bytes) = input {
+        if let Some(mut stdin) = child.stdin.take() {
+            let owned = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            });
+        }
+    }
+
+    let stdout_handle = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = std::time::Instant::now();
+    let mut sleep_ms = 5u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!("Perintah melebihi batas waktu ({}s)", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms * 2).min(25);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn validate_git_ref(r: &str) -> Result<String, String> {
+    let trimmed = r.trim();
+    if trimmed.is_empty() {
+        return Err("Ref/hash git tidak boleh kosong".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Ref/hash git tidak valid (tidak boleh diawali '-')".into());
+    }
+    if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+        return Err("Ref/hash git mengandung karakter tidak valid".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn unquote_git_path(s: &str) -> String {
+    let trimmed = s.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
+    match trimmed {
+        Some(inner) => inner
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace('\\', "/"),
+        None => s.replace('\\', "/"),
+    }
+}
+
+fn parse_porcelain_entry(line: &str) -> Option<(char, char, String)> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let x = bytes[0] as char;
+    let y = bytes[1] as char;
+    let raw_path = &line[3..];
+    // Pada rename/copy ("R  old -> new" atau "C  old -> new"), ambil path tujuan
+    let dest = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+        if let Some((_, new_part)) = raw_path.rsplit_once(" -> ") {
+            new_part
+        } else {
+            raw_path
+        }
+    } else {
+        raw_path
+    };
+    Some((x, y, unquote_git_path(dest)))
+}
+
+fn parse_status_branch_header(header: &str) -> String {
+    let body = header.strip_prefix("## ").unwrap_or(header).trim();
+    if let Some(rest) = body.strip_prefix("No commits yet on ") {
+        return rest.trim().to_string();
+    }
+    if let Some(rest) = body.strip_prefix("Initial commit on ") {
+        return rest.trim().to_string();
+    }
+    if body.starts_with("HEAD (no branch)") {
+        return String::new();
+    }
+    body.split("...")
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn parse_git_diff_files(name_status_z: &[u8], numstat_z: &[u8]) -> Vec<GitCommitDiffFile> {
+    let mut numstat_map: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut n_tokens = numstat_z.split(|&b| b == 0);
+    while let Some(tok) = n_tokens.next() {
+        if tok.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(tok);
+        let mut parts = s.splitn(3, '\t');
+        let ins = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let del = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let rest = parts.next().unwrap_or("");
+        let path_key = if rest.is_empty() {
+            // Rename format dengan -z: "<ins>\t<del>\t\0<old>\0<new>\0"
+            let _old = n_tokens.next();
+            match n_tokens.next() {
+                Some(new_b) => String::from_utf8_lossy(new_b).replace('\\', "/"),
+                None => continue,
+            }
+        } else {
+            rest.replace('\\', "/")
+        };
+        numstat_map.insert(path_key, (ins, del));
+    }
+
+    let mut files = Vec::new();
+    let mut tokens = name_status_z.split(|&b| b == 0);
+    while let Some(status_tok) = tokens.next() {
+        if status_tok.is_empty() {
+            continue;
+        }
+        let code = String::from_utf8_lossy(status_tok);
+        let first = code.chars().next().unwrap_or('M');
+        let (status, old_path, path) = match first {
+            'R' | 'C' => {
+                let old_p = match tokens.next() {
+                    Some(b) => Some(String::from_utf8_lossy(b).replace('\\', "/")),
+                    None => break,
+                };
+                let new_p = match tokens.next() {
+                    Some(b) => String::from_utf8_lossy(b).replace('\\', "/"),
+                    None => break,
+                };
+                let st = if first == 'R' { "renamed" } else { "added" };
+                (st.to_string(), old_p, new_p)
+            }
+            'A' => {
+                let p = match tokens.next() {
+                    Some(b) => String::from_utf8_lossy(b).replace('\\', "/"),
+                    None => break,
+                };
+                ("added".to_string(), None, p)
+            }
+            'D' => {
+                let p = match tokens.next() {
+                    Some(b) => String::from_utf8_lossy(b).replace('\\', "/"),
+                    None => break,
+                };
+                ("deleted".to_string(), None, p)
+            }
+            _ => {
+                let p = match tokens.next() {
+                    Some(b) => String::from_utf8_lossy(b).replace('\\', "/"),
+                    None => break,
+                };
+                ("modified".to_string(), None, p)
+            }
+        };
+
+        let (insertions, deletions) = numstat_map.get(&path).copied().unwrap_or((0, 0));
+        files.push(GitCommitDiffFile {
+            path,
+            status,
+            old_path,
+            insertions,
+            deletions,
+        });
+    }
+    files
+}
+
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|&b| b == 0)
+}
+
+fn git_read_blob_checked(root: &Path, spec: &str, max_bytes: usize) -> Option<(Vec<u8>, bool /*truncated*/, bool /*binary*/)> {
+    // Cek ukuran blob terlebih dahulu agar tidak memuat file raksasa ke memori
+    let mut size_cmd = new_git_readonly_cmd(root);
+    size_cmd.args(["cat-file", "-s", spec]);
+    let size_out = run_cmd_with_timeout(&mut size_cmd, std::time::Duration::from_secs(10)).ok()?;
+    if !size_out.status.success() {
+        return None;
+    }
+    let blob_size: usize = String::from_utf8_lossy(&size_out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+
+    if blob_size > max_bytes * 2 {
+        // Sangat besar: tandai terpotong tanpa membaca penuh ke RAM
+        return Some((Vec::new(), true, false));
+    }
+
+    let mut show_cmd = new_git_readonly_cmd(root);
+    show_cmd.args(["cat-file", "blob", spec]);
+    let out = run_cmd_with_timeout(&mut show_cmd, std::time::Duration::from_secs(15)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    if is_binary_bytes(&out.stdout) {
+        return Some((Vec::new(), false, true));
+    }
+    let truncated = out.stdout.len() > max_bytes;
+    let bytes = if truncated {
+        out.stdout[..max_bytes].to_vec()
+    } else {
+        out.stdout
+    };
+    Some((bytes, truncated, false))
+}
+
+fn list_git_remotes(root: &Path) -> Vec<String> {
+    let mut cmd = new_git_readonly_cmd(root);
+    cmd.arg("remote");
+    if let Ok(out) = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(10)) {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 #[tauri::command]
 async fn get_git_status_overview(repo_path: String) -> Result<GitStatusOverview, String> {
     run_blocking(move || {
@@ -660,33 +1251,31 @@ async fn get_git_status_overview(repo_path: String) -> Result<GitStatusOverview,
             return Err("Path tidak ditemukan".into());
         }
 
-        let mut branch_cmd = new_git_cmd(root);
-        branch_cmd.args(["branch", "--show-current"]);
-        let branch_out = branch_cmd.output().map_err(|e| e.to_string())?;
-        let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
-
-        let mut status_cmd = new_git_cmd(root);
-        status_cmd.args(["-c", "core.quotepath=false", "status", "--porcelain=v1"]);
-        let status_out = status_cmd.output().map_err(|e| e.to_string())?;
+        let mut status_cmd = new_git_readonly_cmd(root);
+        status_cmd.args(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-b"]);
+        let status_out = run_cmd_with_timeout(&mut status_cmd, std::time::Duration::from_secs(15))?;
         let text = String::from_utf8_lossy(&status_out.stdout);
 
+        let mut branch = String::new();
         let mut staged = Vec::new();
         let mut unstaged = Vec::new();
         let mut untracked = Vec::new();
 
         for line in text.lines() {
-            if line.len() < 3 {
+            if line.starts_with("## ") {
+                branch = parse_status_branch_header(line);
                 continue;
             }
-            let x = line.chars().next().unwrap_or(' ');
-            let y = line.chars().nth(1).unwrap_or(' ');
-            let file_path = line[3..].trim().trim_matches('"').replace('\\', "/");
-            let name = file_path.split('/').last().unwrap_or(&file_path).to_string();
+            let (x, y, file_path) = match parse_porcelain_entry(line) {
+                Some(parsed) => parsed,
+                None => continue,
+            };
+            let name = file_path.rsplit('/').next().unwrap_or(&file_path).to_string();
 
             if x == '?' && y == '?' {
                 untracked.push(GitFileEntry {
-                    path: file_path.clone(),
-                    name: name.clone(),
+                    path: file_path,
+                    name,
                     status: "?".into(),
                     is_staged: false,
                     is_untracked: true,
@@ -703,8 +1292,8 @@ async fn get_git_status_overview(repo_path: String) -> Result<GitStatusOverview,
                 }
                 if y != ' ' {
                     unstaged.push(GitFileEntry {
-                        path: file_path.clone(),
-                        name: name.clone(),
+                        path: file_path,
+                        name,
                         status: y.to_string(),
                         is_staged: false,
                         is_untracked: false,
@@ -728,13 +1317,12 @@ fn git_get_file_head_sync(repo_path: &str, rel_path: &str) -> Result<String, Str
         return Err("Path tidak ditemukan".into());
     }
     let norm_path = rel_path.replace('\\', "/");
-    let mut cmd = new_git_cmd(root);
-    cmd.arg("show").arg(format!("HEAD:{}", norm_path));
-    let output = cmd.output().map_err(|e| format!("Git show error: {}", e))?;
-    if !output.status.success() {
-        return Ok("".into());
+    let spec = format!("HEAD:{}", norm_path);
+    match git_read_blob_checked(root, &spec, MAX_BLOB_VIEW_BYTES) {
+        Some((_, _, true)) => Ok(String::new()),
+        Some((bytes, _, false)) => Ok(String::from_utf8_lossy(&bytes).to_string()),
+        None => Ok(String::new()),
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 #[tauri::command]
@@ -750,45 +1338,51 @@ async fn git_get_file_index(repo_path: String, rel_path: String) -> Result<Strin
             return Err("Path tidak ditemukan".into());
         }
         let norm_path = rel_path.replace('\\', "/");
-        let mut cmd = new_git_cmd(root);
-        cmd.arg("show").arg(format!(":{}", norm_path));
-        let output = cmd.output().map_err(|e| format!("Git show index error: {}", e))?;
-        if !output.status.success() {
-            return git_get_file_head_sync(&repo_path, &rel_path);
+        let spec = format!(":{}", norm_path);
+        match git_read_blob_checked(root, &spec, MAX_BLOB_VIEW_BYTES) {
+            Some((_, _, true)) => Ok(String::new()),
+            Some((bytes, _, false)) => Ok(String::from_utf8_lossy(&bytes).to_string()),
+            None => git_get_file_head_sync(&repo_path, &rel_path),
         }
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }).await
 }
 
 #[tauri::command]
 async fn git_stage_content(repo_path: String, rel_path: String, content: String) -> Result<(), String> {
     run_blocking(move || {
-        use std::io::Write;
         let root = Path::new(&repo_path);
         if !root.exists() {
             return Err("Path repo tidak ditemukan".into());
         }
 
+        let norm_path = rel_path.replace('\\', "/");
+
+        // Pertahankan mode file yang sudah ada di index (mis. 100755)
+        let mode = {
+            let mut ls_cmd = new_git_readonly_cmd(root);
+            ls_cmd.args(["ls-files", "-s", "--", &norm_path]);
+            match run_cmd_with_timeout(&mut ls_cmd, std::time::Duration::from_secs(10)) {
+                Ok(out) if out.status.success() => {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let m = s.split_whitespace().next().unwrap_or("");
+                    if matches!(m, "100644" | "100755" | "120000") {
+                        m.to_string()
+                    } else {
+                        "100644".to_string()
+                    }
+                }
+                _ => "100644".to_string(),
+            }
+        };
+
         let mut hash_cmd = new_git_cmd(root);
-        hash_cmd
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-
-        let mut child = hash_cmd
-            .spawn()
-            .map_err(|e| format!("Gagal menjalankan git hash-object: {}", e))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(content.as_bytes())
-                .map_err(|e| format!("Gagal menulis konten ke stdin git: {}", e))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Git hash-object selesai dengan error: {}", e))?;
+        hash_cmd.args(["hash-object", "-w", "--stdin"]);
+        let output = run_cmd_with_timeout_stdin(
+            &mut hash_cmd,
+            content.as_bytes(),
+            std::time::Duration::from_secs(15),
+        )
+        .map_err(|e| format!("Gagal menjalankan git hash-object: {}", e))?;
 
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).to_string());
@@ -799,14 +1393,12 @@ async fn git_stage_content(repo_path: String, rel_path: String, content: String)
             return Err("Blob SHA kosong dari git hash-object".into());
         }
 
-        let norm_path = rel_path.replace('\\', "/");
         let mut update_cmd = new_git_cmd(root);
         update_cmd
             .args(["update-index", "--add", "--cacheinfo"])
-            .arg(format!("100644,{},{}", blob_sha, norm_path));
+            .arg(format!("{},{},{}", mode, blob_sha, norm_path));
 
-        let update_out = update_cmd
-            .output()
+        let update_out = run_cmd_with_timeout(&mut update_cmd, std::time::Duration::from_secs(15))
             .map_err(|e| format!("Git update-index error: {}", e))?;
 
         if !update_out.status.success() {
@@ -870,11 +1462,19 @@ async fn git_unstage_all(repo_path: String) -> Result<(), String> {
         let root = Path::new(&repo_path);
         let mut cmd = new_git_cmd(root);
         cmd.args(["restore", "--staged", "."]);
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
         if !output.status.success() {
             let mut reset_cmd = new_git_cmd(root);
             reset_cmd.args(["reset", "HEAD"]);
-            let _ = reset_cmd.output();
+            let reset_out = run_cmd_with_timeout(&mut reset_cmd, std::time::Duration::from_secs(30))?;
+            if !reset_out.status.success() {
+                let err = String::from_utf8_lossy(&reset_out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    String::from_utf8_lossy(&output.stderr).trim().to_string()
+                } else {
+                    err
+                });
+            }
         }
         Ok(())
     }).await
@@ -893,26 +1493,47 @@ async fn git_discard(repo_path: String, rel_path: String, is_untracked: bool) ->
                 return Err("Path tidak valid".into());
             }
             let target = root.join(&rel_path);
-            if let Ok(metadata) = std::fs::metadata(&target) {
-                let mut perms = metadata.permissions();
+            let sym_meta = match std::fs::symlink_metadata(&target) {
+                Ok(m) => m,
+                Err(_) => return Ok(()),
+            };
+            let ft = sym_meta.file_type();
+            if is_symlink_or_junction(&ft, &target) {
+                let is_dir_link = ft.is_dir() || std::fs::metadata(&target).map(|m| m.is_dir()).unwrap_or(false);
+                if cfg!(windows) && is_dir_link {
+                    std::fs::remove_dir(&target)
+                        .or_else(|_| std::fs::remove_file(&target))
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+                }
+            } else if ft.is_dir() {
+                clear_readonly_recursive(&target);
+                std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+            } else {
+                let mut perms = sym_meta.permissions();
                 if perms.readonly() {
                     perms.set_readonly(false);
                     let _ = std::fs::set_permissions(&target, perms);
                 }
-            }
-            if target.is_dir() {
-                std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
-            } else if target.is_file() {
                 std::fs::remove_file(&target).map_err(|e| e.to_string())?;
             }
         } else {
             let mut cmd = new_git_cmd(root);
             cmd.args(["restore", "--"]).arg(&rel_path);
-            let output = cmd.output().map_err(|e| e.to_string())?;
+            let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
             if !output.status.success() {
                 let mut co_cmd = new_git_cmd(root);
                 co_cmd.args(["checkout", "HEAD", "--"]).arg(&rel_path);
-                let _ = co_cmd.output();
+                let co_out = run_cmd_with_timeout(&mut co_cmd, std::time::Duration::from_secs(30))?;
+                if !co_out.status.success() {
+                    let err = String::from_utf8_lossy(&co_out.stderr).trim().to_string();
+                    return Err(if err.is_empty() {
+                        String::from_utf8_lossy(&output.stderr).trim().to_string()
+                    } else {
+                        err
+                    });
+                }
             }
         }
         Ok(())
@@ -925,7 +1546,8 @@ async fn git_push(repo_path: String) -> Result<String, String> {
         let root = Path::new(&repo_path);
         let mut cmd = new_git_cmd(root);
         cmd.arg("push");
-        let output = cmd.output().map_err(|e| format!("Push error: {}", e))?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(60))
+            .map_err(|e| format!("Push error: {}", e))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -940,7 +1562,8 @@ async fn git_pull(repo_path: String) -> Result<String, String> {
         let root = Path::new(&repo_path);
         let mut cmd = new_git_cmd(root);
         cmd.args(["pull", "--no-edit"]);
-        let output = cmd.output().map_err(|e| format!("Pull error: {}", e))?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(60))
+            .map_err(|e| format!("Pull error: {}", e))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -953,9 +1576,10 @@ async fn git_pull(repo_path: String) -> Result<String, String> {
 async fn git_get_branches(repo_path: String) -> Result<Vec<String>, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
-        let mut cmd = new_git_cmd(root);
+        let remotes = list_git_remotes(root);
+        let mut cmd = new_git_readonly_cmd(root);
         cmd.args(["branch", "-a", "--format=%(refname:short)"]);
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(15))?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
@@ -965,15 +1589,26 @@ async fn git_get_branches(repo_path: String) -> Result<Vec<String>, String> {
 
         for l in text.lines() {
             let trimmed = l.trim();
-            if trimmed.is_empty() || trimmed.ends_with("/HEAD") || trimmed == "origin" {
+            if trimmed.is_empty() || trimmed.ends_with("/HEAD") {
                 continue;
             }
-            let clean = if let Some(stripped) = trimmed.strip_prefix("origin/") {
-                stripped
-            } else {
-                trimmed
-            };
-            if seen.insert(clean.to_string()) {
+            if remotes.iter().any(|r| r == trimmed) || trimmed == "origin" {
+                continue;
+            }
+            let mut clean = trimmed;
+            for r in &remotes {
+                let prefix = format!("{}/", r);
+                if let Some(stripped) = trimmed.strip_prefix(&prefix) {
+                    clean = stripped;
+                    break;
+                }
+            }
+            if clean == trimmed {
+                if let Some(stripped) = trimmed.strip_prefix("origin/") {
+                    clean = stripped;
+                }
+            }
+            if !clean.is_empty() && seen.insert(clean.to_string()) {
                 unique_branches.push(clean.to_string());
             }
         }
@@ -985,13 +1620,22 @@ async fn git_get_branches(repo_path: String) -> Result<Vec<String>, String> {
 async fn git_switch_branch(repo_path: String, branch_name: String) -> Result<String, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
-        let mut clean_name = branch_name.trim();
+        let validated = validate_git_ref(&branch_name)?;
+        let remotes = list_git_remotes(root);
+        let mut clean_name = validated.as_str();
+        for r in &remotes {
+            let prefix = format!("{}/", r);
+            if let Some(stripped) = clean_name.strip_prefix(&prefix) {
+                clean_name = stripped;
+                break;
+            }
+        }
         if let Some(stripped) = clean_name.strip_prefix("origin/") {
             clean_name = stripped;
         }
         let mut cmd = new_git_cmd(root);
         cmd.arg("checkout").arg(clean_name);
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -1004,9 +1648,10 @@ async fn git_switch_branch(repo_path: String, branch_name: String) -> Result<Str
 async fn git_create_branch(repo_path: String, branch_name: String) -> Result<String, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
+        let clean_name = validate_git_ref(&branch_name)?;
         let mut cmd = new_git_cmd(root);
-        cmd.args(["checkout", "-b"]).arg(&branch_name);
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        cmd.args(["checkout", "-b"]).arg(&clean_name);
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -1019,17 +1664,19 @@ async fn git_create_branch(repo_path: String, branch_name: String) -> Result<Str
 async fn git_get_log(repo_path: String, limit: Option<usize>) -> Result<Vec<GitCommitItem>, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
-        let max = limit.unwrap_or(15);
-        let mut cmd = new_git_cmd(root);
-        cmd.arg("log").arg(format!("-n{}", max)).arg("--pretty=format:%H|%s|%an|%cr");
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        let max = limit.unwrap_or(15).clamp(1, 500);
+        let mut cmd = new_git_readonly_cmd(root);
+        cmd.args(["-c", "core.quotepath=false", "log"])
+            .arg(format!("-n{}", max))
+            .arg("--pretty=format:%H%x1f%s%x1f%an%x1f%cr");
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(15))?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let mut items = Vec::new();
         for line in text.lines() {
-            let parts: Vec<&str> = line.splitn(4, '|').collect();
+            let parts: Vec<&str> = line.splitn(4, '\x1f').collect();
             if parts.len() == 4 {
                 let full_hash = parts[0].to_string();
                 let short_hash = if full_hash.len() >= 7 { full_hash[..7].to_string() } else { full_hash.clone() };
@@ -1053,15 +1700,15 @@ async fn git_get_graph(repo_path: String, limit: Option<usize>) -> Result<Vec<Gi
         if !root.exists() {
             return Err("Path repo tidak ditemukan".into());
         }
-        let max = limit.unwrap_or(100);
-        let mut cmd = new_git_cmd(root);
-        cmd.arg("log")
+        let max = limit.unwrap_or(100).clamp(1, 1000);
+        let mut cmd = new_git_readonly_cmd(root);
+        cmd.args(["-c", "core.quotepath=false", "log"])
             .arg("--all")
             .arg("--topo-order")
             .arg(format!("-n{}", max))
             .arg("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%ci%x1f%cr%x1f%s%x1f%b%x1f%D%x1e");
 
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(20))?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
@@ -1129,14 +1776,14 @@ async fn git_get_commit_detail(repo_path: String, commit_hash: String) -> Result
         if !root.exists() {
             return Err("Path repo tidak ditemukan".into());
         }
+        let valid_hash = validate_git_ref(&commit_hash)?;
 
-        let mut info_cmd = new_git_cmd(root);
-        info_cmd.arg("show")
-            .arg("-s")
+        let mut info_cmd = new_git_readonly_cmd(root);
+        info_cmd.args(["-c", "core.quotepath=false", "show", "-s"])
             .arg("--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%ci%x1f%cr%x1f%s%x1f%b%x1f%D")
-            .arg(&commit_hash);
+            .arg(&valid_hash);
 
-        let info_output = info_cmd.output().map_err(|e| e.to_string())?;
+        let info_output = run_cmd_with_timeout(&mut info_cmd, std::time::Duration::from_secs(15))?;
         if !info_output.status.success() {
             return Err("Gagal membaca detail commit".into());
         }
@@ -1162,43 +1809,25 @@ async fn git_get_commit_detail(repo_path: String, commit_hash: String) -> Result
             Vec::new()
         };
 
-        let mut stat_cmd = new_git_cmd(root);
-        stat_cmd.arg("show")
-            .arg("--numstat")
-            .arg("--format=")
-            .arg(&commit_hash);
+        let mut ns_cmd = new_git_readonly_cmd(root);
+        ns_cmd.args(["-c", "core.quotepath=false", "show", "--name-status", "-M", "-z", "--format=", "--first-parent"])
+            .arg(&valid_hash);
+        let ns_bytes = run_cmd_with_timeout(&mut ns_cmd, std::time::Duration::from_secs(15))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .unwrap_or_default();
 
-        let mut files = Vec::new();
-        if let Ok(stat_output) = stat_cmd.output() {
-            if stat_output.status.success() {
-                let stat_str = String::from_utf8_lossy(&stat_output.stdout);
-                for line in stat_str.lines() {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if parts.len() >= 3 {
-                        let insertions = parts[0].parse::<usize>().unwrap_or(0);
-                        let deletions = parts[1].parse::<usize>().unwrap_or(0);
-                        let raw_path = parts[2].trim();
-                        let (status, path, old_path) = if raw_path.contains(" => ") {
-                            ("renamed".to_string(), raw_path.to_string(), None)
-                        } else if insertions > 0 && deletions == 0 {
-                            ("added".to_string(), raw_path.to_string(), None)
-                        } else if insertions == 0 && deletions > 0 {
-                            ("deleted".to_string(), raw_path.to_string(), None)
-                        } else {
-                            ("modified".to_string(), raw_path.to_string(), None)
-                        };
+        let mut stat_cmd = new_git_readonly_cmd(root);
+        stat_cmd.args(["-c", "core.quotepath=false", "show", "--numstat", "-M", "-z", "--format=", "--first-parent"])
+            .arg(&valid_hash);
+        let stat_bytes = run_cmd_with_timeout(&mut stat_cmd, std::time::Duration::from_secs(15))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .unwrap_or_default();
 
-                        files.push(GitCommitDiffFile {
-                            path,
-                            status,
-                            old_path,
-                            insertions,
-                            deletions,
-                        });
-                    }
-                }
-            }
-        }
+        let files = parse_git_diff_files(&ns_bytes, &stat_bytes);
 
         Ok(GitCommitDetail {
             hash,
@@ -1220,9 +1849,10 @@ async fn git_get_commit_detail(repo_path: String, commit_hash: String) -> Result
 async fn git_checkout_commit(repo_path: String, target: String) -> Result<String, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
+        let valid_target = validate_git_ref(&target)?;
         let mut cmd = new_git_cmd(root);
-        cmd.arg("checkout").arg(&target);
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        cmd.arg("checkout").arg(&valid_target);
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -1235,9 +1865,10 @@ async fn git_checkout_commit(repo_path: String, target: String) -> Result<String
 async fn git_revert_commit(repo_path: String, commit_hash: String) -> Result<String, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
+        let valid_hash = validate_git_ref(&commit_hash)?;
         let mut cmd = new_git_cmd(root);
-        cmd.args(["revert", "--no-edit"]).arg(&commit_hash);
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        cmd.args(["revert", "--no-edit"]).arg(&valid_hash);
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -1258,14 +1889,13 @@ async fn git_get_commit_file_diff(
         if !root.exists() {
             return Err("Path repo tidak ditemukan".into());
         }
-
-        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        let valid_hash = validate_git_ref(&commit_hash)?;
 
         let parent = {
-            let mut cmd = new_git_cmd(root);
+            let mut cmd = new_git_readonly_cmd(root);
             cmd.args(["rev-parse", "--verify", "--quiet"])
-                .arg(format!("{}^", commit_hash));
-            match cmd.output() {
+                .arg(format!("{}^", valid_hash));
+            match run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(10)) {
                 Ok(out) if out.status.success() => {
                     let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if hash.is_empty() { None } else { Some(hash) }
@@ -1276,30 +1906,17 @@ async fn git_get_commit_file_diff(
 
         let normalize = |p: &str| p.replace('\\', "/");
 
-        let blob_at = |rev: &str, path: &str| -> Option<Vec<u8>> {
-            let mut cmd = new_git_cmd(root);
-            cmd.arg("show").arg(format!("{}:{}", rev, normalize(path)));
-            match cmd.output() {
-                Ok(out) if out.status.success() => Some(out.stdout),
-                _ => None,
-            }
-        };
-
         let parent_path = old_path.clone().unwrap_or_else(|| file_path.clone());
-        let original_bytes = match &parent {
-            Some(rev) => blob_at(rev, &parent_path),
+        let orig_res = match &parent {
+            Some(rev) => git_read_blob_checked(root, &format!("{}:{}", rev, normalize(&parent_path)), MAX_DIFF_BYTES),
             None => None,
         };
-        let modified_bytes = blob_at(&commit_hash, &file_path);
+        let mod_res = git_read_blob_checked(root, &format!("{}:{}", valid_hash, normalize(&file_path)), MAX_DIFF_BYTES);
 
-        let is_binary = |bytes: &Option<Vec<u8>>| {
-            bytes
-                .as_ref()
-                .map(|b| b.iter().take(8000).any(|&byte| byte == 0))
-                .unwrap_or(false)
-        };
+        let orig_binary = orig_res.as_ref().map(|(_, _, b)| *b).unwrap_or(false);
+        let mod_binary = mod_res.as_ref().map(|(_, _, b)| *b).unwrap_or(false);
 
-        if is_binary(&original_bytes) || is_binary(&modified_bytes) {
+        if orig_binary || mod_binary {
             return Ok(GitFileDiffContent {
                 path: file_path,
                 old_path,
@@ -1310,19 +1927,14 @@ async fn git_get_commit_file_diff(
             });
         }
 
-        let decode = |bytes: Option<Vec<u8>>| -> (String, bool) {
-            match bytes {
-                Some(raw) => {
-                    let truncated = raw.len() > MAX_BYTES;
-                    let slice = if truncated { &raw[..MAX_BYTES] } else { &raw[..] };
-                    (String::from_utf8_lossy(slice).to_string(), truncated)
-                }
-                None => (String::new(), false),
-            }
+        let (original, original_truncated) = match orig_res {
+            Some((bytes, trunc, _)) => (String::from_utf8_lossy(&bytes).to_string(), trunc),
+            None => (String::new(), false),
         };
-
-        let (original, original_truncated) = decode(original_bytes);
-        let (modified, modified_truncated) = decode(modified_bytes);
+        let (modified, modified_truncated) = match mod_res {
+            Some((bytes, trunc, _)) => (String::from_utf8_lossy(&bytes).to_string(), trunc),
+            None => (String::new(), false),
+        };
 
         Ok(GitFileDiffContent {
             path: file_path,
@@ -1339,14 +1951,15 @@ async fn git_get_commit_file_diff(
 async fn git_reset_to_commit(repo_path: String, commit_hash: String, mode: String) -> Result<String, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
+        let valid_hash = validate_git_ref(&commit_hash)?;
         let mut cmd = new_git_cmd(root);
         let flag = match mode.as_str() {
             "hard" => "--hard",
             "soft" => "--soft",
             _ => "--mixed",
         };
-        cmd.arg("reset").arg(flag).arg(&commit_hash);
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        cmd.arg("reset").arg(flag).arg(&valid_hash);
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -1366,98 +1979,76 @@ async fn git_compare_branches(
         if !root.exists() {
             return Err("Path repo tidak ditemukan".into());
         }
+        let base_valid = validate_git_ref(&base_branch)?;
+        let compare_valid = validate_git_ref(&compare_branch)?;
 
-        let mut ahead_cmd = new_git_cmd(root);
-        ahead_cmd.arg("log")
-            .arg(format!("{}..{}", base_branch, compare_branch))
-            .arg("--pretty=format:%H|%s|%an|%cr");
+        // Hitung jumlah ahead/behind akurat tanpa memuat semua commit
+        let (behind_count, ahead_count) = {
+            let mut count_cmd = new_git_readonly_cmd(root);
+            count_cmd.args(["rev-list", "--left-right", "--count"])
+                .arg(format!("{}...{}", base_valid, compare_valid));
+            match run_cmd_with_timeout(&mut count_cmd, std::time::Duration::from_secs(15)) {
+                Ok(out) if out.status.success() => {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let mut parts = s.split_whitespace();
+                    let left = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    let right = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    (left, right)
+                }
+                _ => (0, 0),
+            }
+        };
 
-        let mut ahead_commits = Vec::new();
-        if let Ok(output) = ahead_cmd.output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines() {
-                    let parts: Vec<&str> = line.splitn(4, '|').collect();
-                    if parts.len() == 4 {
-                        let hash = parts[0].to_string();
-                        let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
-                        ahead_commits.push(GitCommitItem {
-                            hash,
-                            short_hash,
-                            message: parts[1].to_string(),
-                            author: parts[2].to_string(),
-                            relative_time: parts[3].to_string(),
-                        });
+        let parse_commits = |range: String| -> Vec<GitCommitItem> {
+            let mut cmd = new_git_readonly_cmd(root);
+            cmd.args(["-c", "core.quotepath=false", "log"])
+                .arg(format!("-n{}", MAX_COMPARE_COMMITS))
+                .arg(&range)
+                .arg("--pretty=format:%H%x1f%s%x1f%an%x1f%cr");
+            let mut list = Vec::new();
+            if let Ok(output) = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(15)) {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for line in text.lines() {
+                        let parts: Vec<&str> = line.splitn(4, '\x1f').collect();
+                        if parts.len() == 4 {
+                            let hash = parts[0].to_string();
+                            let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
+                            list.push(GitCommitItem {
+                                hash,
+                                short_hash,
+                                message: parts[1].to_string(),
+                                author: parts[2].to_string(),
+                                relative_time: parts[3].to_string(),
+                            });
+                        }
                     }
                 }
             }
-        }
+            list
+        };
 
-        let mut behind_cmd = new_git_cmd(root);
-        behind_cmd.arg("log")
-            .arg(format!("{}..{}", compare_branch, base_branch))
-            .arg("--pretty=format:%H|%s|%an|%cr");
+        let ahead_commits = parse_commits(format!("{}..{}", base_valid, compare_valid));
+        let behind_commits = parse_commits(format!("{}..{}", compare_valid, base_valid));
 
-        let mut behind_commits = Vec::new();
-        if let Ok(output) = behind_cmd.output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines() {
-                    let parts: Vec<&str> = line.splitn(4, '|').collect();
-                    if parts.len() == 4 {
-                        let hash = parts[0].to_string();
-                        let short_hash = if hash.len() >= 7 { hash[..7].to_string() } else { hash.clone() };
-                        behind_commits.push(GitCommitItem {
-                            hash,
-                            short_hash,
-                            message: parts[1].to_string(),
-                            author: parts[2].to_string(),
-                            relative_time: parts[3].to_string(),
-                        });
-                    }
-                }
-            }
-        }
+        let triple_dot = format!("{}...{}", base_valid, compare_valid);
+        let mut ns_cmd = new_git_readonly_cmd(root);
+        ns_cmd.args(["-c", "core.quotepath=false", "diff", "--name-status", "-M", "-z", &triple_dot]);
+        let ns_bytes = run_cmd_with_timeout(&mut ns_cmd, std::time::Duration::from_secs(15))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .unwrap_or_default();
 
-        let mut diff_cmd = new_git_cmd(root);
-        diff_cmd.arg("diff")
-            .arg("--numstat")
-            .arg(format!("{}...{}", base_branch, compare_branch));
+        let mut diff_cmd = new_git_readonly_cmd(root);
+        diff_cmd.args(["-c", "core.quotepath=false", "diff", "--numstat", "-M", "-z", &triple_dot]);
+        let stat_bytes = run_cmd_with_timeout(&mut diff_cmd, std::time::Duration::from_secs(15))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .unwrap_or_default();
 
-        let mut changed_files = Vec::new();
-        if let Ok(output) = diff_cmd.output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines() {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if parts.len() >= 3 {
-                        let insertions = parts[0].parse::<usize>().unwrap_or(0);
-                        let deletions = parts[1].parse::<usize>().unwrap_or(0);
-                        let raw_path = parts[2].trim();
-                        let (status, path, old_path) = if raw_path.contains(" => ") {
-                            ("renamed".to_string(), raw_path.to_string(), None)
-                        } else if insertions > 0 && deletions == 0 {
-                            ("added".to_string(), raw_path.to_string(), None)
-                        } else if insertions == 0 && deletions > 0 {
-                            ("deleted".to_string(), raw_path.to_string(), None)
-                        } else {
-                            ("modified".to_string(), raw_path.to_string(), None)
-                        };
-
-                        changed_files.push(GitCommitDiffFile {
-                            path,
-                            status,
-                            old_path,
-                            insertions,
-                            deletions,
-                        });
-                    }
-                }
-            }
-        }
-
-        let ahead_count = ahead_commits.len();
-        let behind_count = behind_commits.len();
+        let changed_files = parse_git_diff_files(&ns_bytes, &stat_bytes);
 
         Ok(GitBranchCompareResult {
             base_branch,
@@ -1475,16 +2066,13 @@ async fn git_compare_branches(
 async fn git_get_file_at_ref(repo_path: String, git_ref: String, rel_path: String) -> Result<String, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
-        let mut cmd = new_git_cmd(root);
-        let target = format!("{}:{}", git_ref, rel_path.replace('\\', "/"));
-        cmd.arg("show").arg(&target);
-
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Ok(String::new());
+        let valid_ref = validate_git_ref(&git_ref)?;
+        let spec = format!("{}:{}", valid_ref, rel_path.replace('\\', "/"));
+        match git_read_blob_checked(root, &spec, MAX_BLOB_VIEW_BYTES) {
+            Some((_, _, true)) => Ok(String::new()),
+            Some((bytes, _, false)) => Ok(String::from_utf8_lossy(&bytes).to_string()),
+            None => Ok(String::new()),
         }
-
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }).await
 }
 
@@ -1492,10 +2080,11 @@ async fn git_get_file_at_ref(repo_path: String, git_ref: String, rel_path: Strin
 async fn git_merge_branch(repo_path: String, source_branch: String) -> Result<String, String> {
     run_blocking(move || {
         let root = Path::new(&repo_path);
+        let valid_branch = validate_git_ref(&source_branch)?;
         let mut cmd = new_git_cmd(root);
-        cmd.args(["merge", "--no-edit"]).arg(&source_branch);
+        cmd.args(["merge", "--no-edit"]).arg(&valid_branch);
 
-        let output = cmd.output().map_err(|e| e.to_string())?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(if err.is_empty() { String::from_utf8_lossy(&output.stdout).to_string() } else { err });
@@ -1513,10 +2102,11 @@ async fn get_git_status(repo_path: String) -> Result<HashMap<String, String>, St
             return Err("Path tidak ditemukan".into());
         }
 
-        let mut cmd = new_git_cmd(root);
+        let mut cmd = new_git_readonly_cmd(root);
         cmd.args(["-c", "core.quotepath=false", "status", "--porcelain"]);
 
-        let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
+            .map_err(|e| format!("Git error: {}", e))?;
         if !output.status.success() {
             return Ok(HashMap::new());
         }
@@ -1525,11 +2115,11 @@ async fn get_git_status(repo_path: String) -> Result<HashMap<String, String>, St
         let mut status_map = HashMap::new();
 
         for line in text.lines() {
-            if line.len() < 3 {
-                continue;
-            }
-            let status_code = line[..2].trim().to_string();
-            let file_rel = line[3..].trim().trim_matches('"').replace('\\', "/");
+            let (x, y, file_rel) = match parse_porcelain_entry(line) {
+                Some(parsed) => parsed,
+                None => continue,
+            };
+            let status_code = format!("{}{}", x, y).trim().to_string();
             status_map.insert(file_rel, status_code);
         }
 
@@ -1555,10 +2145,11 @@ async fn get_git_branch(repo_path: String) -> Result<String, String> {
             return Err("Path tidak ditemukan".into());
         }
 
-        let mut cmd = new_git_cmd(root);
+        let mut cmd = new_git_readonly_cmd(root);
         cmd.args(["branch", "--show-current"]);
 
-        let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(10))
+            .map_err(|e| format!("Git error: {}", e))?;
         if !output.status.success() {
             return Ok("".into());
         }
@@ -1580,18 +2171,19 @@ struct GitBlameLine {
 async fn git_blame_line(repo_path: String, file_path: String, line: usize) -> Result<Option<GitBlameLine>, String> {
     run_blocking(move || {
         let repo = Path::new(&repo_path);
-        if !repo.exists() {
+        if !repo.exists() || line == 0 {
             return Ok(None);
         }
-        let mut cmd = new_git_cmd(repo);
+        let mut cmd = new_git_readonly_cmd(repo);
         let line_arg = format!("{},{}", line, line);
         cmd.arg("blame")
             .arg("-L")
             .arg(&line_arg)
             .arg("--porcelain")
+            .arg("--")
             .arg(&file_path);
 
-        let output = match cmd.output() {
+        let output = match run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(15)) {
             Ok(o) => o,
             Err(_) => return Ok(None),
         };
@@ -1777,6 +2369,100 @@ fn replace_case_insensitive_safe(content: &str, query: &str, replacement: &str) 
     (result, count)
 }
 
+fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if needle_lower.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn find_case_insensitive_char_range(line: &str, query: &str, match_case: bool) -> Option<(usize, usize)> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    if match_case {
+        let byte_idx = line.find(query)?;
+        let char_start = line[..byte_idx].chars().count();
+        let char_len = query.chars().count();
+        return Some((char_start, char_start + char_len));
+    }
+    if line.is_ascii() && query.is_ascii() {
+        let q_lower = query.to_ascii_lowercase();
+        let byte_idx = find_ascii_case_insensitive(line.as_bytes(), q_lower.as_bytes())?;
+        return Some((byte_idx, byte_idx + query.len()));
+    }
+    let lower_query: Vec<char> = query.to_lowercase().chars().collect();
+    if lower_query.is_empty() {
+        return Some((0, 0));
+    }
+    // Pemetaan (char_idx_asli, char_lowercase) agar tidak pernah memotong UTF-8 dengan byte index lowercase
+    let mut mapped: Vec<(usize, char)> = Vec::new();
+    for (c_idx, ch) in line.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            mapped.push((c_idx, lc));
+        }
+    }
+    let q_len = lower_query.len();
+    if mapped.len() < q_len {
+        return None;
+    }
+    for i in 0..=mapped.len() - q_len {
+        let at_char_start = i == 0 || mapped[i].0 != mapped[i - 1].0;
+        if at_char_start
+            && mapped[i..i + q_len]
+                .iter()
+                .zip(lower_query.iter())
+                .all(|(m, q)| m.1 == *q)
+        {
+            let start_char = mapped[i].0;
+            let end_char = mapped[i + q_len - 1].0 + 1;
+            return Some((start_char, end_char));
+        }
+    }
+    None
+}
+
+fn truncate_line_centered(line: &str, match_char_start: usize, match_char_end: usize, max_chars: usize) -> String {
+    let trimmed_start_chars = line.len() - line.trim_start().len();
+    let lead_chars = line[..trimmed_start_chars].chars().count();
+    let trimmed = line.trim();
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_chars {
+        return trimmed.to_string();
+    }
+
+    let rel_start = match_char_start.saturating_sub(lead_chars).min(total_chars);
+    let rel_end = match_char_end.saturating_sub(lead_chars).min(total_chars);
+    let match_len = rel_end.saturating_sub(rel_start);
+
+    let (win_start, win_end) = if rel_end <= max_chars {
+        (0, max_chars)
+    } else {
+        let context = max_chars.saturating_sub(match_len) / 2;
+        let s = rel_start.saturating_sub(context);
+        let e = (s + max_chars).min(total_chars);
+        let s = e.saturating_sub(max_chars);
+        (s, e)
+    };
+
+    let mut out = String::with_capacity(max_chars + 16);
+    if win_start > 0 {
+        out.push('…');
+    }
+    for ch in trimmed.chars().skip(win_start).take(win_end - win_start) {
+        out.push(ch);
+    }
+    if win_end < total_chars {
+        out.push('…');
+    }
+    out
+}
+
 #[tauri::command]
 async fn search_in_files(
     root_path: String,
@@ -1798,28 +2484,15 @@ async fn search_in_files(
         let mut results = Vec::new();
         let mut stack = vec![root.to_path_buf()];
 
-        let ignored_names: std::collections::HashSet<&str> = [
-            ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode",
-            "package-lock.json", "Cargo.lock", "build", ".next", ".svelte-kit", "vendor", "__pycache__",
-            ".venv", "venv", "env", ".turbo", ".cache", "coverage"
-        ].into_iter().collect();
-
-        let ignored_extensions: std::collections::HashSet<&str> = [
-            "png", "jpg", "jpeg", "gif", "ico", "webp", "bmp", "tiff", "mp4", "mp3", "wav", "ogg",
-            "zip", "tar", "gz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "iso", "pdf",
-            "woff", "woff2", "ttf", "eot", "pyc", "class", "o", "obj", "map"
-        ].into_iter().collect();
-
         let query_ascii = query.is_ascii();
-        let query_lower = if match_case {
-            query.clone()
-        } else if query_ascii {
+        let query_lower_ascii = if !match_case && query_ascii {
             query.to_ascii_lowercase()
         } else {
-            query.to_lowercase()
+            String::new()
         };
         let mut scanned_files = 0usize;
         const MAX_SCANNED_FILES: usize = 25_000;
+        const MAX_LINE_CHARS: usize = 400;
 
         while let Some(dir) = stack.pop() {
             if results.len() >= limit || scanned_files >= MAX_SCANNED_FILES {
@@ -1832,30 +2505,32 @@ async fn search_in_files(
                         break;
                     }
 
-                    if let Ok(ft) = entry.file_type() {
-                        if ft.is_symlink() {
-                            continue;
-                        }
-                    }
-
+                    let ft = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(_) => continue,
+                    };
                     let path = entry.path();
-                    let file_name = entry.file_name();
-                    let name_str = file_name.to_string_lossy();
-
-                    if ignored_names.contains(name_str.as_ref()) {
+                    if is_symlink_or_junction(&ft, &path) {
                         continue;
                     }
 
-                    if path.is_dir() {
+                    let file_name = entry.file_name();
+                    let name_str = file_name.to_string_lossy();
+
+                    if is_ignored_name(name_str.as_ref()) {
+                        continue;
+                    }
+
+                    if ft.is_dir() {
                         stack.push(path);
-                    } else if path.is_file() {
+                    } else if ft.is_file() {
                         if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                            if ignored_extensions.contains(ext.to_ascii_lowercase().as_str()) {
+                            if is_ignored_ext(ext) {
                                 continue;
                             }
                         }
 
-                        if let Ok(metadata) = path.metadata() {
+                        if let Ok(metadata) = entry.metadata() {
                             if metadata.len() > 1024 * 1024 {
                                 continue;
                             }
@@ -1871,22 +2546,21 @@ async fn search_in_files(
                             let file_path_str = path.to_string_lossy().to_string();
 
                             for (line_idx, line) in content.lines().enumerate() {
-                                let found = if match_case {
-                                    line.find(&query_lower)
-                                } else if query_ascii && line.is_ascii() {
-                                    line.to_ascii_lowercase().find(&query_lower)
+                                let matched = if !match_case && query_ascii && line.is_ascii() {
+                                    find_ascii_case_insensitive(line.as_bytes(), query_lower_ascii.as_bytes())
+                                        .map(|pos| (pos, pos + query.len()))
                                 } else {
-                                    line.to_lowercase().find(&query_lower)
+                                    find_case_insensitive_char_range(line, &query, match_case)
                                 };
 
-                                if let Some(col_idx) = found {
+                                if let Some((col_start, col_end)) = matched {
                                     results.push(SearchResultItem {
                                         file_path: file_path_str.clone(),
                                         rel_path: rel_str.clone(),
                                         line_number: line_idx + 1,
-                                        line_content: line.trim().to_string(),
-                                        col_start: col_idx,
-                                        col_end: col_idx + query.len(),
+                                        line_content: truncate_line_centered(line, col_start, col_end, MAX_LINE_CHARS),
+                                        col_start,
+                                        col_end,
                                     });
 
                                     if results.len() >= limit {
@@ -1922,27 +2596,39 @@ async fn replace_in_files(
             return Ok(0);
         }
 
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
         let files_to_process: Vec<std::path::PathBuf> = if let Some(files) = target_files {
-            files
-                .into_iter()
-                .map(std::path::PathBuf::from)
-                .filter(|p| {
-                    p.is_file()
-                        && p.symlink_metadata().map(|m| !m.file_type().is_symlink() && m.len() <= 2 * 1024 * 1024).unwrap_or(false)
-                })
-                .collect()
+            let mut validated = Vec::new();
+            for raw in files {
+                let p = std::path::PathBuf::from(&raw);
+                // Tolak traversal ".."
+                if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    continue;
+                }
+                let sym_meta = match std::fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if is_symlink_or_junction(&sym_meta.file_type(), &p) {
+                    continue;
+                }
+                if !sym_meta.is_file() || sym_meta.len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+                let canon_target = match std::fs::canonicalize(&p) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                if !is_same_or_subpath(&canon_root, &canon_target) {
+                    continue;
+                }
+                validated.push(canon_target);
+            }
+            validated
         } else {
             let mut list = Vec::new();
             let mut stack = vec![root.to_path_buf()];
-            let ignored_names: std::collections::HashSet<&str> = [
-                ".git", "node_modules", "target", ".nuxt", ".output", "dist", ".cargo", ".idea", ".vscode", "package-lock.json", "Cargo.lock"
-            ].into_iter().collect();
-
-            let ignored_extensions: std::collections::HashSet<&str> = [
-                "png", "jpg", "jpeg", "gif", "ico", "webp", "bmp", "tiff", "mp4", "mp3", "wav", "ogg",
-                "zip", "tar", "gz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "iso", "pdf",
-                "woff", "woff2", "ttf", "eot", "pyc", "class", "o", "obj", "map"
-            ].into_iter().collect();
 
             while let Some(dir) = stack.pop() {
                 if list.len() >= 5000 {
@@ -1950,26 +2636,28 @@ async fn replace_in_files(
                 }
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for entry in entries.flatten() {
-                        if let Ok(ft) = entry.file_type() {
-                            if ft.is_symlink() {
-                                continue;
-                            }
-                        }
-
+                        let ft = match entry.file_type() {
+                            Ok(ft) => ft,
+                            Err(_) => continue,
+                        };
                         let path = entry.path();
-                        let name_str = entry.file_name().to_string_lossy().to_string();
-                        if ignored_names.contains(name_str.as_str()) {
+                        if is_symlink_or_junction(&ft, &path) {
                             continue;
                         }
-                        if path.is_dir() {
+
+                        let name_str = entry.file_name().to_string_lossy().to_string();
+                        if is_ignored_name(name_str.as_str()) {
+                            continue;
+                        }
+                        if ft.is_dir() {
                             stack.push(path);
-                        } else if path.is_file() {
+                        } else if ft.is_file() {
                             if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                                if ignored_extensions.contains(ext.to_ascii_lowercase().as_str()) {
+                                if is_ignored_ext(ext) {
                                     continue;
                                 }
                             }
-                            if let Ok(meta) = path.metadata() {
+                            if let Ok(meta) = entry.metadata() {
                                 if meta.len() <= 2 * 1024 * 1024 {
                                     list.push(path);
                                 }
@@ -1982,28 +2670,77 @@ async fn replace_in_files(
         };
 
         let mut total_replacements = 0usize;
+        let mut errors: Vec<String> = Vec::new();
 
         for path in files_to_process {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                let (new_content, count) = if match_case {
-                    let count = content.matches(&query).count();
-                    if count > 0 {
-                        (content.replace(&query, &replacement), count)
-                    } else {
-                        (content, 0)
-                    }
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let (new_content, count) = if match_case {
+                let count = content.matches(&query).count();
+                if count > 0 {
+                    (content.replace(&query, &replacement), count)
                 } else {
-                    replace_case_insensitive_safe(&content, &query, &replacement)
-                };
+                    (content, 0)
+                }
+            } else {
+                replace_case_insensitive_safe(&content, &query, &replacement)
+            };
 
-                if count > 0 && std::fs::write(&path, new_content).is_ok() {
-                    total_replacements += count;
+            if count > 0 {
+                match write_file_atomic(&path, new_content.as_bytes()) {
+                    Ok(()) => total_replacements += count,
+                    Err(e) => errors.push(format!("{}: {}", path.to_string_lossy(), e)),
                 }
             }
         }
 
+        if !errors.is_empty() {
+            let sample = errors.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+            return Err(format!(
+                "Berhasil mengganti {} kemunculan, namun gagal menulis {} file: {}",
+                total_replacements,
+                errors.len(),
+                sample
+            ));
+        }
+
         Ok(total_replacements)
     }).await
+}
+
+#[cfg(windows)]
+fn shell_execute_open(target: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let op: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target_w: Vec<u16> = OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(format!("ShellExecuteW gagal (kode {})", res.0 as isize));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2016,10 +2753,12 @@ async fn reveal_in_explorer(path: String) -> Result<(), String> {
 
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let win_path = path.replace('/', "\\");
             let mut cmd = std::process::Command::new("explorer");
+            cmd.creation_flags(0x08000000);
             if p.is_file() {
-                cmd.arg(format!("/select,{}", win_path));
+                cmd.raw_arg(format!("/select,\"{}\"", win_path.replace('"', "")));
             } else {
                 cmd.arg(win_path);
             }
@@ -2055,6 +2794,9 @@ async fn reveal_in_explorer(path: String) -> Result<(), String> {
 #[tauri::command]
 async fn open_path_default(path: String) -> Result<(), String> {
     run_blocking(move || {
+        if path.contains('\0') {
+            return Err("Path tidak valid".into());
+        }
         let p = Path::new(&path);
         if !p.exists() {
             return Err("Path tidak ditemukan".into());
@@ -2062,13 +2804,8 @@ async fn open_path_default(path: String) -> Result<(), String> {
 
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             let win_path = path.replace('/', "\\");
-            let mut cmd = std::process::Command::new("cmd");
-            cmd.args(["/C", "start", "", &win_path]);
-            cmd.creation_flags(0x08000000);
-            cmd.spawn()
-                .map_err(|e| format!("Gagal membuka file: {}", e))?;
+            shell_execute_open(&win_path).map_err(|e| format!("Gagal membuka file: {}", e))?;
         }
 
         #[cfg(target_os = "macos")]
@@ -2091,6 +2828,78 @@ async fn open_path_default(path: String) -> Result<(), String> {
     }).await
 }
 
+#[cfg(windows)]
+fn collect_listening_tcp_rows() -> Vec<(u16, u32, String)> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut raw_items: Vec<(u16, u32, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // IPv4 listeners
+    let mut size: u32 = 0;
+    unsafe {
+        let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if size > 0 {
+            let mut buf = vec![0u8; size as usize];
+            if GetExtendedTcpTable(
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            ) == 0
+            {
+                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                for row in rows {
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    let pid = row.dwOwningPid;
+                    let ip = std::net::Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                    if seen.insert((port, pid)) {
+                        raw_items.push((port, pid, format!("{}:{}", ip, port)));
+                    }
+                }
+            }
+        }
+    }
+
+    // IPv6 listeners
+    let mut size6: u32 = 0;
+    unsafe {
+        let _ = GetExtendedTcpTable(None, &mut size6, false, AF_INET6.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if size6 > 0 {
+            let mut buf6 = vec![0u8; size6 as usize];
+            if GetExtendedTcpTable(
+                Some(buf6.as_mut_ptr() as *mut _),
+                &mut size6,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            ) == 0
+            {
+                let table6 = &*(buf6.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let rows6 = std::slice::from_raw_parts(table6.table.as_ptr(), table6.dwNumEntries as usize);
+                for row in rows6 {
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    let pid = row.dwOwningPid;
+                    let ip = std::net::Ipv6Addr::from(row.ucLocalAddr);
+                    if seen.insert((port, pid)) {
+                        raw_items.push((port, pid, format!("[{}]:{}", ip, port)));
+                    }
+                }
+            }
+        }
+    }
+
+    raw_items
+}
+
 #[tauri::command]
 async fn get_listening_ports() -> Result<Vec<ListeningPortInfo>, String> {
     run_blocking(|| {
@@ -2098,62 +2907,34 @@ async fn get_listening_ports() -> Result<Vec<ListeningPortInfo>, String> {
 
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            let mut cmd = std::process::Command::new("netstat");
-            cmd.arg("-ano");
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            let raw_items = collect_listening_tcp_rows();
+            let pids: Vec<sysinfo::Pid> = raw_items
+                .iter()
+                .map(|(_, pid, _)| sysinfo::Pid::from_u32(*pid))
+                .collect();
 
-            if let Ok(output) = cmd.output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    let mut raw_items = Vec::new();
-                    let mut pids = Vec::new();
+            let mut sys = sysinfo::System::new();
+            if !pids.is_empty() {
+                sys.refresh_processes_specifics(
+                    sysinfo::ProcessesToUpdate::Some(&pids),
+                    true,
+                    sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+                );
+            }
 
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        if !trimmed.starts_with("TCP") {
-                            continue;
-                        }
-                        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                        if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {
-                            let local_addr = parts[1];
-                            if let Some(port_str) = local_addr.split(':').last() {
-                                if let Ok(port) = port_str.parse::<u16>() {
-                                    if let Ok(pid) = parts[4].parse::<u32>() {
-                                        if !raw_items.iter().any(|(p, pid_val, _)| *p == port && *pid_val == pid) {
-                                            raw_items.push((port, pid, local_addr.to_string()));
-                                            pids.push(sysinfo::Pid::from_u32(pid));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            for (port, pid, local_addr) in raw_items {
+                let proc_pid = sysinfo::Pid::from_u32(pid);
+                let process_name = sys.process(proc_pid)
+                    .map(|p| p.name().to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Unknown".to_string());
 
-                    let mut sys = sysinfo::System::new();
-                    if !pids.is_empty() {
-                        sys.refresh_processes_specifics(
-                            sysinfo::ProcessesToUpdate::Some(&pids),
-                            true,
-                            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
-                        );
-                    }
-
-                    for (port, pid, local_addr) in raw_items {
-                        let proc_pid = sysinfo::Pid::from_u32(pid);
-                        let process_name = sys.process(proc_pid)
-                            .map(|p| p.name().to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Unknown".to_string());
-
-                        ports.push(ListeningPortInfo {
-                            protocol: "TCP".to_string(),
-                            local_address: local_addr,
-                            port,
-                            pid,
-                            process_name,
-                        });
-                    }
-                }
+                ports.push(ListeningPortInfo {
+                    protocol: "TCP".to_string(),
+                    local_address: local_addr,
+                    port,
+                    pid,
+                    process_name,
+                });
             }
         }
 
@@ -2236,7 +3017,7 @@ fn list_wsl_distros() -> Vec<String> {
         cmd.args(["-l", "-q"]);
         cmd.creation_flags(0x08000000);
 
-        if let Ok(output) = cmd.output() {
+        if let Ok(output) = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(10)) {
             let bytes = output.stdout;
             // wsl.exe menulis UTF-16LE ke pipe; fallback ke UTF-8 bila tidak ada byte null.
             let text = if bytes.contains(&0) {
@@ -2331,15 +3112,23 @@ async fn discover_tasks(root_path: String) -> Result<Vec<TaskDefinition>, String
         if let Some(path) = make_path {
             if let Ok(content) = std::fs::read_to_string(&path) {
                 for line in content.lines() {
-                    if line.starts_with('\t') || line.trim().is_empty() || line.trim_start().starts_with('#') {
+                    if line.starts_with('\t') || line.starts_with(' ') || line.trim().is_empty() || line.trim_start().starts_with('#') {
                         continue;
                     }
-                    if line.starts_with('.') || line.contains('=') && !line.contains(':') {
+                    if line.starts_with('.') {
                         continue;
                     }
                     if let Some(colon) = line.find(':') {
-                        let name = line[..colon].trim();
-                        if name.is_empty() || name.contains(' ') && !name.contains('/') {
+                        // Abaikan assignment variabel (mis. "VAR := val" atau "FOO = a:b")
+                        let before_colon = &line[..colon];
+                        if before_colon.contains('=') || before_colon.contains('$') {
+                            continue;
+                        }
+                        if line[colon..].starts_with(":=") || line[colon..].starts_with("::=") {
+                            continue;
+                        }
+                        let name = before_colon.trim();
+                        if name.is_empty() || name.contains('%') || name.contains(char::is_whitespace) {
                             continue;
                         }
                         if name == "PHONY" || name == "DEFAULT" {
@@ -2366,13 +3155,27 @@ async fn discover_tasks(root_path: String) -> Result<Vec<TaskDefinition>, String
                     }
                     let trimmed = line.trim();
                     if let Some(colon) = trimmed.find(':') {
-                        let name = trimmed[..colon].trim();
-                        if name.is_empty() || name == "set" || name == "export" || name == "alias" {
+                        // Abaikan assignment variabel (":="), tetapi izinkan "=" di dalam parameter recipe (mis. build target="debug":)
+                        if trimmed[colon..].starts_with(":=") {
                             continue;
                         }
-                        // Abaikan blok variabel (baris pertama "nama = value" tanpa recipe command)
-                        if line.contains('=') && !trimmed.starts_with('[') {
+                        let before_colon = trimmed[..colon].trim();
+                        if before_colon.starts_with('[') || before_colon.is_empty() {
                             continue;
+                        }
+                        // Ambil nama recipe sebelum spasi pertama (memisahkan parameter recipe)
+                        let name = before_colon.split_whitespace().next().unwrap_or("");
+                        if name.is_empty()
+                            || name.contains('=')
+                            || matches!(name, "set" | "export" | "alias" | "import" | "mod")
+                        {
+                            continue;
+                        }
+                        // Pastikan bukan baris assignment yang kebetulan punya ":" di kanan
+                        if let Some(eq_pos) = before_colon.find('=') {
+                            if !before_colon[..eq_pos].contains(char::is_whitespace) {
+                                continue;
+                            }
                         }
                         tasks.push(TaskDefinition {
                             label: name.to_string(),
@@ -2391,9 +3194,27 @@ async fn discover_tasks(root_path: String) -> Result<Vec<TaskDefinition>, String
 
 // ===== Utilitas Git =====
 fn run_git_output(root: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = new_git_cmd(root);
+    run_git_output_timeout(root, args, false, std::time::Duration::from_secs(30))
+}
+
+fn run_git_readonly_output(root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_output_timeout(root, args, true, std::time::Duration::from_secs(20))
+}
+
+fn run_git_output_timeout(
+    root: &Path,
+    args: &[&str],
+    readonly: bool,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let mut cmd = if readonly {
+        new_git_readonly_cmd(root)
+    } else {
+        new_git_cmd(root)
+    };
     cmd.args(args);
-    let output = cmd.output().map_err(|e| format!("Git error: {}", e))?;
+    let output = run_cmd_with_timeout(&mut cmd, timeout)
+        .map_err(|e| format!("Git error: {}", e))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -2421,7 +3242,7 @@ async fn git_fetch(repo_path: String) -> Result<String, String> {
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        run_git_output(root, &["fetch", "--all", "--prune"])
+        run_git_output_timeout(root, &["fetch", "--all", "--prune"], false, std::time::Duration::from_secs(60))
     }).await
 }
 
@@ -2432,14 +3253,14 @@ async fn git_ahead_behind(repo_path: String) -> Result<GitAheadBehind, String> {
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        let upstream = run_git_output(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        let upstream = run_git_readonly_output(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
             .unwrap_or_default();
 
         if upstream.is_empty() {
             return Ok(GitAheadBehind { ahead: 0, behind: 0, upstream: String::new(), has_upstream: false });
         }
 
-        let counts = run_git_output(root, &["rev-list", "--left-right", "--count", &format!("HEAD...{}", upstream)])
+        let counts = run_git_readonly_output(root, &["rev-list", "--left-right", "--count", &format!("HEAD...{}", upstream)])
             .unwrap_or_default();
         let mut parts = counts.split_whitespace();
         let ahead = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
@@ -2465,7 +3286,7 @@ async fn git_stash_list(repo_path: String) -> Result<Vec<GitStashEntry>, String>
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        let raw = run_git_output(root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"])?;
+        let raw = run_git_readonly_output(root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"])?;
         if raw.is_empty() {
             return Ok(Vec::new());
         }
@@ -2511,10 +3332,11 @@ async fn git_stash_apply(repo_path: String, selector: String, pop: Option<bool>)
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
+        let valid_sel = validate_git_ref(&selector)?;
         let args = if pop.unwrap_or(false) {
-            vec!["stash", "pop", selector.as_str()]
+            vec!["stash", "pop", valid_sel.as_str()]
         } else {
-            vec!["stash", "apply", selector.as_str()]
+            vec!["stash", "apply", valid_sel.as_str()]
         };
         run_git_output(root, &args)
     }).await
@@ -2527,7 +3349,8 @@ async fn git_stash_drop(repo_path: String, selector: String) -> Result<String, S
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        run_git_output(root, &["stash", "drop", selector.as_str()])
+        let valid_sel = validate_git_ref(&selector)?;
+        run_git_output(root, &["stash", "drop", valid_sel.as_str()])
     }).await
 }
 
@@ -2538,7 +3361,28 @@ async fn git_stash_show(repo_path: String, selector: String) -> Result<String, S
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        run_git_output(root, &["stash", "show", "-p", selector.as_str()])
+        let valid_sel = validate_git_ref(&selector)?;
+        let mut cmd = new_git_readonly_cmd(root);
+        cmd.args(["-c", "core.quotepath=false", "stash", "show", "-p", valid_sel.as_str()]);
+        let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(20))
+            .map_err(|e| format!("Git error: {}", e))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() { "Gagal menampilkan stash".into() } else { err });
+        }
+        if is_binary_bytes(&output.stdout) {
+            return Ok("[Binary stash diff omitted]".into());
+        }
+        let slice = if output.stdout.len() > MAX_DIFF_BYTES {
+            &output.stdout[..MAX_DIFF_BYTES]
+        } else {
+            &output.stdout[..]
+        };
+        let mut text = String::from_utf8_lossy(slice).to_string();
+        if output.stdout.len() > MAX_DIFF_BYTES {
+            text.push_str("\n\n... [Diff dipotong karena melebihi 2MB] ...");
+        }
+        Ok(text)
     }).await
 }
 
@@ -2563,7 +3407,8 @@ async fn git_cherry_pick(repo_path: String, commit_hash: String) -> Result<Strin
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        run_git_output(root, &["cherry-pick", "--no-edit", commit_hash.trim()])
+        let valid_hash = validate_git_ref(&commit_hash)?;
+        run_git_output(root, &["cherry-pick", "--no-edit", valid_hash.as_str()])
     }).await
 }
 
@@ -2574,7 +3419,7 @@ async fn git_get_tags(repo_path: String) -> Result<Vec<String>, String> {
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        let raw = run_git_output(root, &["tag", "--sort=-creatordate"])?;
+        let raw = run_git_readonly_output(root, &["tag", "--sort=-creatordate"])?;
         Ok(raw.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
     }).await
 }
@@ -2597,7 +3442,7 @@ async fn git_worktree_list(repo_path: String) -> Result<Vec<GitWorktreeEntry>, S
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        let raw = run_git_output(root, &["worktree", "list", "--porcelain"])?;
+        let raw = run_git_readonly_output(root, &["worktree", "list", "--porcelain"])?;
         let mut entries = Vec::new();
         let mut current_path = String::new();
         let mut current_head = String::new();
@@ -2679,17 +3524,17 @@ async fn git_worktree_add(
             return Err("Path repo tidak ditemukan".into());
         }
         let target_path = path.trim();
-        let target_branch = branch.trim();
+        let target_branch = validate_git_ref(&branch)?;
         if target_path.is_empty() {
             return Err("Path folder worktree tidak boleh kosong".into());
         }
-        if target_branch.is_empty() {
-            return Err("Branch tidak boleh kosong".into());
+        if target_path.starts_with('-') {
+            return Err("Path folder worktree tidak valid".into());
         }
         if new_branch {
-            run_git_output(root, &["worktree", "add", "-b", target_branch, target_path])
+            run_git_output(root, &["worktree", "add", "-b", target_branch.as_str(), "--", target_path])
         } else {
-            run_git_output(root, &["worktree", "add", target_path, target_branch])
+            run_git_output(root, &["worktree", "add", "--", target_path, target_branch.as_str()])
         }
     }).await
 }
@@ -2701,10 +3546,14 @@ async fn git_worktree_remove(repo_path: String, worktree_path: String, force: bo
         if !root.exists() {
             return Err("Path repo tidak ditemukan".into());
         }
+        let wp = worktree_path.trim();
+        if wp.is_empty() || wp.starts_with('-') {
+            return Err("Path worktree tidak valid".into());
+        }
         if force {
-            run_git_output(root, &["worktree", "remove", "--force", worktree_path.trim()])
+            run_git_output(root, &["worktree", "remove", "--force", "--", wp])
         } else {
-            run_git_output(root, &["worktree", "remove", worktree_path.trim()])
+            run_git_output(root, &["worktree", "remove", "--", wp])
         }
     }).await
 }
@@ -2716,13 +3565,10 @@ async fn git_create_tag(repo_path: String, tag_name: String, message: Option<Str
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        let name = tag_name.trim();
-        if name.is_empty() {
-            return Err("Nama tag tidak boleh kosong".into());
-        }
+        let name = validate_git_ref(&tag_name)?;
         match message {
-            Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["tag", "-a", name, "-m", msg.trim()]),
-            _ => run_git_output(root, &["tag", name]),
+            Some(msg) if !msg.trim().is_empty() => run_git_output(root, &["tag", "-a", name.as_str(), "-m", msg.trim()]),
+            _ => run_git_output(root, &["tag", name.as_str()]),
         }
     }).await
 }
@@ -2739,7 +3585,8 @@ fn run_gh_output(root: &Path, args: &[&str]) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let output = cmd.output().map_err(|e| format!("GH CLI error: {}", e))?;
+    let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
+        .map_err(|e| format!("GH CLI error: {}", e))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -2759,8 +3606,25 @@ async fn git_get_remote_url(repo_path: String) -> Result<String, String> {
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        run_git_output(root, &["config", "--get", "remote.origin.url"])
-            .or_else(|_| run_git_output(root, &["remote", "get-url", "origin"]))
+        if let Ok(url) = run_git_readonly_output(root, &["config", "--get", "remote.origin.url"]) {
+            if !url.is_empty() {
+                return Ok(url);
+            }
+        }
+        if let Ok(url) = run_git_readonly_output(root, &["remote", "get-url", "origin"]) {
+            if !url.is_empty() {
+                return Ok(url);
+            }
+        }
+        // Fallback ke remote pertama jika bukan bernama "origin"
+        for remote in list_git_remotes(root) {
+            if let Ok(url) = run_git_readonly_output(root, &["remote", "get-url", remote.as_str()]) {
+                if !url.is_empty() {
+                    return Ok(url);
+                }
+            }
+        }
+        Err("Remote git tidak ditemukan".into())
     }).await
 }
 
@@ -2774,7 +3638,9 @@ async fn gh_is_available() -> Result<bool, String> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        Ok(cmd.output().map(|o| o.status.success()).unwrap_or(false))
+        Ok(run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(5))
+            .map(|o| o.status.success())
+            .unwrap_or(false))
     }).await
 }
 
@@ -2791,12 +3657,12 @@ async fn gh_run_list(repo_path: String, branch: Option<String>, limit: Option<us
             "--json", "databaseId,name,headBranch,headSha,status,conclusion,event,createdAt,updatedAt,url,number,workflowName,displayTitle",
             "-L", &limit_str,
         ];
-        let branch_str;
+        let branch_str: String;
         if let Some(b) = &branch {
             if !b.trim().is_empty() {
-                branch_str = b.trim();
+                branch_str = validate_git_ref(b)?;
                 args.push("-b");
-                args.push(branch_str);
+                args.push(&branch_str);
             }
         }
         run_gh_output(root, &args)
@@ -2846,13 +3712,14 @@ async fn gh_workflow_run(repo_path: String, workflow: String, branch: Option<Str
         if !root.exists() {
             return Err("Path tidak ditemukan".into());
         }
-        let mut args = vec!["workflow", "run", workflow.trim()];
-        let branch_str;
+        let wf = validate_git_ref(&workflow)?;
+        let mut args = vec!["workflow", "run", wf.as_str()];
+        let branch_str: String;
         if let Some(b) = &branch {
             if !b.trim().is_empty() {
-                branch_str = b.trim();
+                branch_str = validate_git_ref(b)?;
                 args.push("--ref");
-                args.push(branch_str);
+                args.push(&branch_str);
             }
         }
         run_gh_output(root, &args)
@@ -2871,7 +3738,8 @@ fn run_glab_output(root: &Path, args: &[&str]) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let output = cmd.output().map_err(|e| format!("GLab CLI error: {}", e))?;
+    let output = run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
+        .map_err(|e| format!("GLab CLI error: {}", e))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -2894,7 +3762,9 @@ async fn glab_is_available() -> Result<bool, String> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        Ok(cmd.output().map(|o| o.status.success()).unwrap_or(false))
+        Ok(run_cmd_with_timeout(&mut cmd, std::time::Duration::from_secs(5))
+            .map(|o| o.status.success())
+            .unwrap_or(false))
     }).await
 }
 
@@ -2949,20 +3819,23 @@ async fn glab_pipeline_cancel(repo_path: String, pipeline_id: u64) -> Result<Str
 #[tauri::command]
 async fn git_get_credential_token(host: String) -> Result<String, String> {
     run_blocking(move || {
-        use std::io::Write;
-        let mut cmd = new_git_cmd(Path::new("."));
-        cmd.args(&["credential", "fill"]);
-        cmd.stdin(std::process::Stdio::piped());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::null());
-
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let input = format!("protocol=https\nhost={}\n\n", host.trim());
-            let _ = stdin.write_all(input.as_bytes());
+        let clean_host = host.trim();
+        if clean_host.is_empty()
+            || clean_host.starts_with('-')
+            || clean_host.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+        {
+            return Err("Host credential tidak valid".into());
         }
 
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let mut cmd = new_git_cmd(Path::new("."));
+        cmd.args(["credential", "fill"]);
+        let input = format!("protocol=https\nhost={}\n\n", clean_host);
+
+        let output = run_cmd_with_timeout_stdin(
+            &mut cmd,
+            input.as_bytes(),
+            std::time::Duration::from_secs(10),
+        )?;
         if !output.status.success() {
             return Err("Gagal mengambil credential dari git".into());
         }
@@ -2984,19 +3857,27 @@ async fn git_get_credential_token(host: String) -> Result<String, String> {
 async fn open_url(url: String) -> Result<(), String> {
     run_blocking(move || {
         let trimmed = url.trim();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
             return Err("URL tidak valid".into());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")) {
+            return Err("Skema URL tidak didukung".into());
         }
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            let mut cmd = std::process::Command::new("cmd");
-            cmd.args(["/C", "start", "", trimmed]);
-            cmd.creation_flags(0x08000000);
-            cmd.spawn().map_err(|e| e.to_string())?;
+            shell_execute_open(trimmed)?;
             Ok(())
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             std::process::Command::new("xdg-open")
                 .arg(trimmed)
@@ -3064,14 +3945,22 @@ fn window_toggle_maximize(window: tauri::Window) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn window_close(state: State<'_, PtyManager>, window: tauri::Window) -> Result<(), String> {
-    state.kill_all();
+async fn window_close(state: State<'_, PtyManager>, window: tauri::Window) -> Result<(), String> {
+    let manager = state.inner().clone();
+    run_blocking(move || {
+        manager.kill_all();
+        Ok(())
+    }).await?;
     window.close().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn window_destroy(state: State<'_, PtyManager>, window: tauri::Window) -> Result<(), String> {
-    state.kill_all();
+async fn window_destroy(state: State<'_, PtyManager>, window: tauri::Window) -> Result<(), String> {
+    let manager = state.inner().clone();
+    run_blocking(move || {
+        manager.kill_all();
+        Ok(())
+    }).await?;
     window.destroy().map_err(|e| e.to_string())
 }
 
@@ -3340,7 +4229,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_same_or_subpath, replace_case_insensitive_safe};
+    use super::{
+        find_case_insensitive_char_range, is_same_or_subpath, is_windows_abs_path,
+        parse_porcelain_entry, parse_status_branch_header, replace_case_insensitive_safe,
+        sanitize_bracketed_paste, sanitize_temp_filename, truncate_line_centered,
+    };
     use std::path::Path;
 
     #[test]
@@ -3348,6 +4241,8 @@ mod tests {
         assert!(is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App")));
         assert!(is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App\\sub")));
         assert!(!is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App2\\sub")));
+        assert!(!is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App\\..\\Other\\file.rs")));
+        assert!(is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("D:\\MYP\\App\\.\\sub\\..\\ok.rs")));
         #[cfg(windows)]
         assert!(is_same_or_subpath(Path::new("D:\\MYP\\App"), Path::new("d:/myp/app/sub")));
     }
@@ -3358,7 +4253,6 @@ mod tests {
         assert_eq!(out, "Hello Rust Rust");
         assert_eq!(count, 2);
 
-        // Karakter Unicode dengan panjang byte berubah saat lowercase (İ -> i\u{307}, ẞ -> ß)
         let (u_out, u_count) = replace_case_insensitive_safe("İstanbul FOO foo", "foo", "bar");
         assert_eq!(u_out, "İstanbul bar bar");
         assert_eq!(u_count, 2);
@@ -3366,5 +4260,34 @@ mod tests {
         let (u2_out, u2_count) = replace_case_insensitive_safe("Straße STRASSE", "strasse", "weg");
         assert_eq!(u2_out, "Straße weg");
         assert_eq!(u2_count, 1);
+    }
+
+    #[test]
+    fn test_porcelain_and_helpers() {
+        assert_eq!(
+            parse_porcelain_entry("R  old name.txt -> new name.txt"),
+            Some(('R', ' ', "new name.txt".to_string()))
+        );
+        assert_eq!(
+            parse_porcelain_entry(" M  leading space.txt"),
+            Some((' ', 'M', " leading space.txt".to_string()))
+        );
+        assert_eq!(parse_status_branch_header("## main...origin/main [ahead 2]"), "main");
+        assert_eq!(parse_status_branch_header("## No commits yet on feature/x"), "feature/x");
+        assert_eq!(parse_status_branch_header("## HEAD (no branch)"), "");
+
+        assert!(is_windows_abs_path("F:\\My Folder\\file.txt"));
+        assert!(is_windows_abs_path("z:/projects/demo"));
+        assert!(is_windows_abs_path("\\\\server\\share\\file.txt"));
+        assert!(!is_windows_abs_path("relative/path.txt"));
+
+        assert_eq!(sanitize_bracketed_paste("hi\x1b[201~evil\x1b[200~ok"), "hievilok");
+        assert_eq!(sanitize_temp_filename("..\\bad:name?.png"), "bad_name_.png");
+
+        assert_eq!(find_case_insensitive_char_range("İstanbul FOO", "foo", false), Some((9, 12)));
+        let long_line = format!("{}TARGET{}", "a".repeat(250), "b".repeat(250));
+        let trunc = truncate_line_centered(&long_line, 250, 256, 100);
+        assert!(trunc.contains("TARGET"));
+        assert!(trunc.chars().count() <= 102);
     }
 }

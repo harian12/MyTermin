@@ -10,11 +10,6 @@ import {
   Image,
   ChevronRight,
   ChevronDown,
-  FilePlus,
-  FolderPlus,
-  Pencil,
-  Trash2,
-  Copy,
   Terminal
 } from 'lucide-vue-next'
 import type { FileEntry } from '~/types/terminal'
@@ -39,8 +34,9 @@ const emit = defineEmits<{
 
 const {
   gitStatusMap,
+  gitStatusMapLower,
+  changedFoldersSet,
   readDirectory,
-  renamePath,
   moveEntryToFolder,
   fileClipboard,
   isFolderExpanded,
@@ -49,7 +45,6 @@ const {
   filterOnlyGitChanges,
   isEntryOrChildrenChanged
 } = useProjectExplorer()
-const { showAppConfirm } = useAppDialog()
 const { activeWorkstation } = useWorkspaceStore()
 const collapseVersion = useState<number>('explorer-collapse-all-version', () => 0)
 
@@ -60,15 +55,24 @@ const isLoading = ref(false)
 const children = ref<FileEntry[]>([])
 const hasLoaded = ref(false)
 const isDragOver = ref(false)
+let loadSeq = 0
+
+const normalizeLower = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
 const loadFolderChildren = async () => {
   if (!props.entry.is_dir) return
+  const seq = ++loadSeq
   isLoading.value = true
   try {
-    children.value = await readDirectory(props.entry.path)
-    hasLoaded.value = true
+    const entries = await readDirectory(props.entry.path)
+    if (seq === loadSeq) {
+      children.value = entries
+      hasLoaded.value = true
+    }
   } finally {
-    isLoading.value = false
+    if (seq === loadSeq) {
+      isLoading.value = false
+    }
   }
 }
 
@@ -104,12 +108,14 @@ watch(collapseVersion, () => {
 let dragOverTimer: ReturnType<typeof setTimeout> | null = null
 
 const isCut = computed(() => {
-  return fileClipboard.value?.mode === 'cut' && fileClipboard.value?.entry.path === props.entry.path
+  if (fileClipboard.value?.mode !== 'cut' || !fileClipboard.value?.entry.path) return false
+  return normalizeLower(fileClipboard.value.entry.path) === normalizeLower(props.entry.path)
 })
 
 const handleDragStart = (e: DragEvent) => {
   if (e.dataTransfer) {
     e.dataTransfer.setData('text/plain', props.entry.path)
+    e.dataTransfer.setData('application/x-mytermin-isdir', props.entry.is_dir ? '1' : '0')
     e.dataTransfer.effectAllowed = 'move'
   }
 }
@@ -149,14 +155,16 @@ const handleDrop = async (e: DragEvent) => {
   }
 
   const sourcePath = e.dataTransfer?.getData('text/plain')
-  if (!sourcePath || sourcePath === props.entry.path) return
+  if (!sourcePath || normalizeLower(sourcePath) === normalizeLower(props.entry.path)) return
+  const isDirRaw = e.dataTransfer?.getData('application/x-mytermin-isdir')
+  const sourceIsDir = isDirRaw === '1' ? true : isDirRaw === '0' ? false : undefined
 
   // Tentukan target directory: jika folder, target adalah folder ini; jika file, target adalah direktori induknya
   const targetDir = props.entry.is_dir
     ? props.entry.path
     : props.entry.path.substring(0, Math.max(props.entry.path.lastIndexOf('\\'), props.entry.path.lastIndexOf('/')))
 
-  const ok = await moveEntryToFolder(sourcePath, targetDir)
+  const ok = await moveEntryToFolder(sourcePath, targetDir, sourceIsDir)
   if (ok) {
     emit('refresh-tree')
     if (isExpanded.value) {
@@ -182,7 +190,7 @@ const currentGitStatus = computed(() => {
     ? entryNorm.substring(root.length + 1)
     : props.entry.name
 
-  return gitStatusMap.value[rel] || props.entry.gitStatus
+  return gitStatusMap.value[rel] ?? gitStatusMapLower.value[rel.toLowerCase()] ?? props.entry.gitStatus
 })
 
 const folderHasGitChanges = computed(() => {
@@ -190,12 +198,12 @@ const folderHasGitChanges = computed(() => {
   const root = (props.rootPath || activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
   const entryNorm = props.entry.path.replace(/\\/g, '/')
   if (!root) return false
-  const rel = entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)
-    ? entryNorm.substring(root.length + 1)
-    : props.entry.name
+  const relLower = entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+    ? entryNorm.substring(root.length + 1).toLowerCase()
+    : props.entry.name.toLowerCase()
 
-  const prefix = rel + '/'
-  return Object.keys(gitStatusMap.value).some((k) => k.startsWith(prefix))
+  // O(1) lookup via Set yang sudah dihitung saat refreshGitStatus()
+  return changedFoldersSet.value.has(relLower)
 })
 
 const displayedChildren = computed(() => {

@@ -1,4 +1,4 @@
-import { ref, computed } from 'vue'
+import { ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import type { GitGraphNode, GitGraphVisualNode, GitCommitDetail, GitFileDiffContent, GitCommitDiffFile } from '~/types/terminal'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
@@ -15,6 +15,8 @@ const BRANCH_COLORS = [
   '#2dd4bf'  // teal-400
 ]
 
+const normRepo = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
 export const useGitGraph = () => {
   const { activeWorkstation, activeTerminal } = useWorkspaceStore()
 
@@ -26,10 +28,34 @@ export const useGitGraph = () => {
   const errorMsg = ref<string | null>(null)
   const maxLanes = ref(1)
 
+  let graphSeq = 0
+  let detailSeq = 0
+  let diffSeq = 0
+
   // Ambil path repo aktif: workstation folderPath atau fallback ke CWD terminal aktif
   const getRepoRoot = () => {
     return activeWorkstation.value?.folderPath || activeTerminal.value?.cwd || ''
   }
+
+  const clearSelection = () => {
+    detailSeq++
+    selectedCommit.value = null
+    isDetailsLoading.value = false
+    clearFileDiff()
+  }
+
+  watch(
+    () => normRepo(getRepoRoot()),
+    (newRoot, oldRoot) => {
+      if (newRoot === oldRoot) return
+      graphSeq++
+      rawNodes.value = []
+      visualNodes.value = []
+      errorMsg.value = null
+      isLoading.value = false
+      clearSelection()
+    }
+  )
 
   // Compute visual graph layout (Lanes, colors, routes)
   const computeGraphLayout = (nodes: GitGraphNode[]) => {
@@ -126,10 +152,13 @@ export const useGitGraph = () => {
 
   const fetchGraph = async (limit = 120) => {
     const root = getRepoRoot()
+    const seq = ++graphSeq
     if (!root) {
       rawNodes.value = []
       visualNodes.value = []
+      clearSelection()
       errorMsg.value = 'Buka folder project terlebih dahulu.'
+      isLoading.value = false
       return
     }
 
@@ -140,20 +169,28 @@ export const useGitGraph = () => {
         repoPath: root,
         limit
       })
+      if (seq !== graphSeq || normRepo(getRepoRoot()) !== normRepo(root)) return
       rawNodes.value = data || []
       computeGraphLayout(rawNodes.value)
 
-      // Auto select first commit if none selected
-      if (rawNodes.value.length > 0 && !selectedCommit.value) {
+      // Auto select first commit if none selected or previous commit not in current repo
+      const hasSelected = selectedCommit.value && rawNodes.value.some(n => n.hash === selectedCommit.value?.hash)
+      if (rawNodes.value.length > 0 && !hasSelected) {
         const firstNode = rawNodes.value[0]
         if (firstNode) selectCommit(firstNode.hash)
+      } else if (rawNodes.value.length === 0) {
+        clearSelection()
       }
     } catch (e: any) {
+      if (seq !== graphSeq) return
       errorMsg.value = e?.message || String(e)
       rawNodes.value = []
       visualNodes.value = []
+      clearSelection()
     } finally {
-      isLoading.value = false
+      if (seq === graphSeq) {
+        isLoading.value = false
+      }
     }
   }
 
@@ -161,6 +198,7 @@ export const useGitGraph = () => {
     const root = getRepoRoot()
     if (!root || !hash) return
 
+    const seq = ++detailSeq
     clearFileDiff()
     isDetailsLoading.value = true
     try {
@@ -168,11 +206,15 @@ export const useGitGraph = () => {
         repoPath: root,
         commitHash: hash
       })
+      if (seq !== detailSeq || normRepo(getRepoRoot()) !== normRepo(root)) return
       selectedCommit.value = detail
     } catch (e: any) {
+      if (seq !== detailSeq) return
       console.error('Failed to get commit detail:', e)
     } finally {
-      isDetailsLoading.value = false
+      if (seq === detailSeq) {
+        isDetailsLoading.value = false
+      }
     }
   }
 
@@ -182,6 +224,7 @@ export const useGitGraph = () => {
   const fileDiffError = ref<string | null>(null)
 
   const clearFileDiff = () => {
+    diffSeq++
     activeDiffFile.value = null
     fileDiff.value = null
     fileDiffError.value = null
@@ -193,37 +236,44 @@ export const useGitGraph = () => {
     const commitHash = selectedCommit.value?.hash
     if (!root || !commitHash) return
 
+    const seq = ++diffSeq
     activeDiffFile.value = file
     fileDiffError.value = null
     isFileDiffLoading.value = true
     try {
-      fileDiff.value = await invoke<GitFileDiffContent>('git_get_commit_file_diff', {
+      const content = await invoke<GitFileDiffContent>('git_get_commit_file_diff', {
         repoPath: root,
         commitHash,
         filePath: file.path,
         oldPath: file.old_path ?? null
       })
+      if (seq !== diffSeq || normRepo(getRepoRoot()) !== normRepo(root)) return
+      fileDiff.value = content
     } catch (e: any) {
+      if (seq !== diffSeq) return
       fileDiff.value = null
       fileDiffError.value = e?.message || String(e)
     } finally {
-      isFileDiffLoading.value = false
+      if (seq === diffSeq) {
+        isFileDiffLoading.value = false
+      }
     }
   }
 
-  const checkoutCommit = async (target: string): Promise<boolean> => {
+  const checkoutCommit = async (target: string): Promise<{ success: boolean; error?: string }> => {
     const root = getRepoRoot()
-    if (!root || !target) return false
+    if (!root || !target) return { success: false, error: 'Path repo atau target tidak valid' }
     try {
       await invoke('git_checkout_commit', {
         repoPath: root,
         target
       })
       await fetchGraph()
-      return true
+      return { success: true }
     } catch (e: any) {
-      console.error('Failed to checkout commit:', e)
-      return false
+      const err = e?.message || String(e)
+      console.error('Failed to checkout commit:', err)
+      return { success: false, error: err }
     }
   }
 
@@ -274,6 +324,7 @@ export const useGitGraph = () => {
     fileDiff,
     isFileDiffLoading,
     fileDiffError,
+    clearSelection,
     clearFileDiff,
     loadCommitFileDiff,
     fetchGraph,

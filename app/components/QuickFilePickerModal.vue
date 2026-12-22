@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
 import {
   Search,
   FileCode,
@@ -26,7 +26,7 @@ const emit = defineEmits<{
 }>()
 
 const { projectFileList, isScanningFiles, scanProjectFiles } = useProjectExplorer()
-const { openFile, openFiles, activeFile, openFileAtPosition } = useEditorStore()
+const { openFile, activeFile, openFileAtPosition } = useEditorStore()
 const { activeWorkstation } = useWorkspaceStore()
 const { openPalette } = useCommandPalette()
 
@@ -208,6 +208,22 @@ const scrollToSelected = () => {
             <span class="font-medium">Lompat ke baris {{ parsedSearch.line }} di file aktif ({{ activeFile.name }})</span>
           </div>
           <span class="text-[10px] text-muted-foreground/50 font-mono flex-shrink-0 ml-2">Enter</span>
+        </div>
+
+        <div
+          v-else-if="parsedSearch.type === 'line_only' && activeFile && !parsedSearch.line"
+          class="flex items-center justify-between px-3 py-2.5 rounded-md text-xs select-none text-muted-foreground"
+        >
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span>Ketik nomor baris setelah <kbd class="px-1 py-0.5 rounded bg-muted text-foreground font-mono text-[10px]">:</kbd> untuk lompat di <span class="font-mono text-foreground">{{ activeFile.name }}</span></span>
+          </div>
+        </div>
+
+        <div
+          v-else-if="parsedSearch.type === 'line_only' && !activeFile"
+          class="flex items-center px-3 py-2.5 rounded-md text-xs select-none text-muted-foreground"
+        >
+          <span>Buka file terlebih dahulu untuk lompat ke nomor baris.</span>
         </div>
 
         <div

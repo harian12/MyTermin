@@ -11,11 +11,10 @@ const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
 }>()
 
-const { settings, updateSettings } = useSettingsStore()
-const { addTerminal } = useWorkspaceStore()
+const { settings, updateSettings, requestDesktopNotification } = useSettingsStore()
+const { terminals, addTerminal } = useWorkspaceStore()
 const { pickFolder, setWorkstationFolder } = useProjectExplorer()
 const { getAvailableShells } = useTauriPty()
-const { requestDesktopNotification } = useSettingsStore()
 
 const shells = ref<{ name: string; path: string }[]>([])
 const selectedTheme = ref(settings.value.theme)
@@ -23,6 +22,19 @@ const selectedShell = ref(settings.value.defaultShell)
 const enableShellIntegration = ref(settings.value.shellIntegration !== false)
 const enableNotifications = ref(settings.value.enableNotifications !== false)
 const chosenFolder = ref('')
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) return
+    selectedTheme.value = settings.value.theme
+    selectedShell.value = settings.value.defaultShell
+    enableShellIntegration.value = settings.value.shellIntegration !== false
+    enableNotifications.value = settings.value.enableNotifications !== false
+    chosenFolder.value = ''
+  },
+  { immediate: true }
+)
 
 onMounted(async () => {
   shells.value = await getAvailableShells()
@@ -44,8 +56,14 @@ const finish = async () => {
 
   if (chosenFolder.value) {
     await setWorkstationFolder(chosenFolder.value)
-    addTerminal({ cwd: chosenFolder.value })
-  } else {
+    // Perbarui cwd terminal default yang sudah ada daripada menduplikasi tab baru
+    const firstTerm = terminals.value[0]
+    if (terminals.value.length === 1 && firstTerm && !firstTerm.cwd) {
+      firstTerm.cwd = chosenFolder.value
+    } else if (terminals.value.length === 0) {
+      addTerminal({ cwd: chosenFolder.value })
+    }
+  } else if (terminals.value.length === 0) {
     addTerminal()
   }
 

@@ -34,39 +34,58 @@ const ANSI_KEYS: { key: keyof CustomTheme['theme']; label: string }[] = [
   { key: 'brightWhite', label: 'Bright White' }
 ]
 
-const theme = computed<CustomTheme>(() => {
-  if (props.modelValue) return props.modelValue
+const HEX_6_RE = /^#[0-9a-fA-F]{6}$/
+const safeHex = (val: string | undefined, fallback: string) => (val && HEX_6_RE.test(val) ? val : fallback)
+
+const buildTokyoNightColors = (): CustomTheme['theme'] => {
   const base = TERMINAL_THEMES.tokyoNight?.theme || {}
+  return {
+    background: safeHex(base.background, '#1a1b26'),
+    foreground: safeHex(base.foreground, '#c0caf5'),
+    cursor: safeHex(base.cursor, '#c0caf5'),
+    cursorAccent: safeHex(base.cursorAccent, '#1a1b26'),
+    selectionBackground: safeHex(base.selectionBackground, '#33467c'),
+    black: safeHex(base.black, '#15161e'),
+    red: safeHex(base.red, '#f7768e'),
+    green: safeHex(base.green, '#9ece6a'),
+    yellow: safeHex(base.yellow, '#e0af68'),
+    blue: safeHex(base.blue, '#7aa2f7'),
+    magenta: safeHex(base.magenta, '#bb9af7'),
+    cyan: safeHex(base.cyan, '#7dcfff'),
+    white: safeHex(base.white, '#a9b1d6'),
+    brightBlack: safeHex(base.brightBlack, '#414868'),
+    brightRed: safeHex(base.brightRed, '#f7768e'),
+    brightGreen: safeHex(base.brightGreen, '#9ece6a'),
+    brightYellow: safeHex(base.brightYellow, '#e0af68'),
+    brightBlue: safeHex(base.brightBlue, '#7aa2f7'),
+    brightMagenta: safeHex(base.brightMagenta, '#bb9af7'),
+    brightCyan: safeHex(base.brightCyan, '#7dcfff'),
+    brightWhite: safeHex(base.brightWhite, '#c0caf5')
+  }
+}
+
+const theme = computed<CustomTheme>(() => {
+  if (props.modelValue) {
+    const defaults = buildTokyoNightColors()
+    const merged = { ...defaults }
+    for (const k of Object.keys(defaults) as (keyof CustomTheme['theme'])[]) {
+      merged[k] = safeHex(props.modelValue.theme?.[k], defaults[k])
+    }
+    return {
+      key: 'custom',
+      name: props.modelValue.name || 'Custom Theme',
+      theme: merged
+    }
+  }
   return {
     key: 'custom',
     name: 'Custom Theme',
-    theme: {
-      background: base.background || '#1a1b26',
-      foreground: base.foreground || '#c0caf5',
-      cursor: base.cursor || '#c0caf5',
-      cursorAccent: base.cursorAccent || '#1a1b26',
-      selectionBackground: base.selectionBackground || '#33467c',
-      black: base.black || '#15161e',
-      red: base.red || '#f7768e',
-      green: base.green || '#9ece6a',
-      yellow: base.yellow || '#e0af68',
-      blue: base.blue || '#7aa2f7',
-      magenta: base.magenta || '#bb9af7',
-      cyan: base.cyan || '#7dcfff',
-      white: base.white || '#a9b1d6',
-      brightBlack: base.brightBlack || '#414868',
-      brightRed: base.brightRed || '#f7768e',
-      brightGreen: base.brightGreen || '#9ece6a',
-      brightYellow: base.brightYellow || '#e0af68',
-      brightBlue: base.brightBlue || '#7aa2f7',
-      brightMagenta: base.brightMagenta || '#bb9af7',
-      brightCyan: base.brightCyan || '#7dcfff',
-      brightWhite: base.brightWhite || '#c0caf5'
-    }
+    theme: buildTokyoNightColors()
   }
 })
 
 const patch = (key: keyof CustomTheme['theme'], value: string) => {
+  if (!HEX_6_RE.test(value)) return
   emit('update:modelValue', {
     ...theme.value,
     theme: { ...theme.value.theme, [key]: value }
@@ -78,19 +97,31 @@ const patchName = (name: string) => {
 }
 
 const resetToTokyoNight = () => {
-  emit('update:modelValue', { ...theme.value, key: 'custom', name: 'Custom Theme' })
+  emit('update:modelValue', {
+    key: 'custom',
+    name: 'Tokyo Night (Custom)',
+    theme: buildTokyoNightColors()
+  })
 }
 
-// Kontras teks vs background dipakai sebagai peringatan keterbacaan,
-// bukan hard error: tema gelap extreme tetap mungkin disengaja.
+// Hitung rasio kontras WCAG 2.1 antara foreground dan background
+const relativeLuminance = (hex: string): number => {
+  const clean = safeHex(hex, '#000000').slice(1)
+  const channels = [0, 2, 4].map((offset) => {
+    const c = parseInt(clean.slice(offset, offset + 2), 16) / 255
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  })
+  return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!
+}
+
 const contrastInfo = computed(() => {
-  const hex = theme.value.theme.background.replace('#', '')
-  const bg = hex.length === 6 ? parseInt(hex, 16) : 0
-  const r = (bg >> 16) & 255
-  const g = (bg >> 8) & 255
-  const b = bg & 255
-  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
-  return luminance < 0.2 ? 'gelap' : luminance > 0.8 ? 'terang' : 'sedang'
+  const l1 = relativeLuminance(theme.value.theme.foreground)
+  const l2 = relativeLuminance(theme.value.theme.background)
+  const lighter = Math.max(l1, l2)
+  const darker = Math.min(l1, l2)
+  const ratio = (lighter + 0.05) / (darker + 0.05)
+  const level = ratio >= 7 ? 'AAA' : ratio >= 4.5 ? 'AA' : ratio >= 3 ? 'AA Large' : 'Rendah'
+  return { ratio: ratio.toFixed(2), level, isLow: ratio < 4.5 }
 })
 </script>
 
@@ -121,7 +152,12 @@ const contrastInfo = computed(() => {
       class="rounded-md border border-border/50 p-2.5 font-mono text-[11px]"
       :style="{ background: theme.theme.background, color: theme.theme.foreground }"
     >
-      <p class="mb-1 opacity-60">Preview — background {{ contrastInfo }}</p>
+      <p class="mb-1 opacity-75">
+        Preview — kontras WCAG {{ contrastInfo.ratio }}:1
+        <span :class="contrastInfo.isLow ? 'text-amber-400 font-semibold' : 'text-emerald-400'">
+          ({{ contrastInfo.level }})
+        </span>
+      </p>
       <p>
         <span :style="{ color: theme.theme.red }">error</span>
         <span :style="{ color: theme.theme.green }">success</span>

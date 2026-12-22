@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, computed, onMounted } from 'vue'
+import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import {
   GitBranch,
   GitCommit,
@@ -11,10 +11,7 @@ import {
   Copy,
   Check,
   ArrowRight,
-  ExternalLink,
   FileCode,
-  Plus,
-  Minus,
   Undo2,
   AlertTriangle
 } from 'lucide-vue-next'
@@ -44,6 +41,7 @@ const {
   fileDiff,
   isFileDiffLoading,
   fileDiffError,
+  clearSelection,
   clearFileDiff,
   loadCommitFileDiff,
   fetchGraph,
@@ -62,6 +60,7 @@ const currentRepoPath = computed(() => {
 })
 
 const copiedHash = ref<string | null>(null)
+let copyTimer: ReturnType<typeof setTimeout> | null = null
 const searchQuery = ref('')
 const diffSideBySide = ref(true)
 const diffExpanded = ref(false)
@@ -71,20 +70,28 @@ const rollbackTarget = ref<string | null>(null)
 const rowHeight = 36
 const laneWidth = 18
 
+const isSearching = computed(() => searchQuery.value.trim().length > 0)
+
 watch(
   () => props.open,
   (open) => {
     if (open) {
       fetchGraph()
     } else {
-      clearFileDiff()
+      showRollbackModal.value = false
+      rollbackTarget.value = null
+      clearSelection()
     }
   }
 )
 
+onBeforeUnmount(() => {
+  if (copyTimer) clearTimeout(copyTimer)
+})
+
 const filteredNodes = computed(() => {
-  if (!searchQuery.value.trim()) return visualNodes.value
-  const q = searchQuery.value.toLowerCase()
+  if (!isSearching.value) return visualNodes.value
+  const q = searchQuery.value.trim().toLowerCase()
   return visualNodes.value.filter(
     (n) =>
       n.subject.toLowerCase().includes(q) ||
@@ -102,20 +109,27 @@ const totalSvgHeight = computed(() => {
   return Math.max(100, visualNodes.value.length * rowHeight)
 })
 
+const scheduleCopyReset = (hash: string) => {
+  copiedHash.value = hash
+  if (copyTimer) clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => {
+    copiedHash.value = null
+    copyTimer = null
+  }, 2000)
+}
+
 const copyHash = async (hash: string) => {
   try {
     const { invoke } = await import('@tauri-apps/api/core')
     await invoke('copy_to_clipboard', { text: hash })
-    copiedHash.value = hash
-    setTimeout(() => {
-      copiedHash.value = null
-    }, 2000)
+    scheduleCopyReset(hash)
   } catch {
-    navigator.clipboard.writeText(hash)
-    copiedHash.value = hash
-    setTimeout(() => {
-      copiedHash.value = null
-    }, 2000)
+    try {
+      await navigator.clipboard.writeText(hash)
+      scheduleCopyReset(hash)
+    } catch {
+      // Clipboard API unavailable
+    }
   }
 }
 
@@ -129,10 +143,11 @@ const handleCheckout = async (target: string) => {
   if (!ok) return
 
   const res = await checkoutCommit(target)
-  if (res) {
+  if (res.success) {
     await refreshGitStatus()
   } else {
-    await showAppAlert('Gagal melakukan checkout commit/branch.', 'Git Error')
+    const detail = res.error ? `\n\nDetail: ${res.error}` : ''
+    await showAppAlert(`Gagal melakukan checkout commit/branch.${detail}`, 'Git Error')
   }
 }
 
@@ -249,7 +264,7 @@ const executeResetHard = async () => {
           <div class="flex-1 flex flex-col overflow-hidden border-r border-border/60">
             <!-- Table Header -->
             <div class="flex items-center border-b border-border/60 bg-[#14151f] px-3 py-1.5 text-[11px] font-semibold text-muted-foreground uppercase tracking-wider flex-shrink-0">
-              <div :style="{ width: `${graphSvgWidth}px` }" class="flex-shrink-0">Graph</div>
+              <div v-if="!isSearching" :style="{ width: `${graphSvgWidth}px` }" class="flex-shrink-0">Graph</div>
               <div class="flex-1 min-w-[200px] px-2">Deskripsi Commit & Ref</div>
               <div class="w-32 px-2 hidden md:block">Author</div>
               <div class="w-24 px-2 text-right hidden sm:block">Waktu</div>
@@ -268,9 +283,15 @@ const executeResetHard = async () => {
                 <span class="text-xs">{{ errorMsg || 'Tidak ada riwayat commit ditemukan pada repositori ini.' }}</span>
               </div>
 
-              <div v-else class="relative" :style="{ minHeight: `${totalSvgHeight}px` }">
-                <!-- SVG Canvas for Branch Lines -->
+              <div v-else-if="filteredNodes.length === 0" class="flex flex-col items-center justify-center h-48 text-muted-foreground gap-2">
+                <GitCommit class="w-8 h-8 opacity-40" />
+                <span class="text-xs">Tidak ada commit yang cocok dengan "{{ searchQuery }}".</span>
+              </div>
+
+              <div v-else class="relative" :style="!isSearching ? { minHeight: `${totalSvgHeight}px` } : {}">
+                <!-- SVG Canvas for Branch Lines (disembunyikan saat memfilter pencarian agar garis tidak meleset dari baris) -->
                 <svg
+                  v-if="!isSearching"
                   class="absolute top-0 left-0 pointer-events-none z-0"
                   :style="{ width: `${graphSvgWidth}px`, height: `${totalSvgHeight}px` }"
                 >
@@ -318,7 +339,7 @@ const executeResetHard = async () => {
 
                 <!-- Row Items Overlay -->
                 <div
-                  v-for="(node, idx) in filteredNodes"
+                  v-for="node in filteredNodes"
                   :key="node.hash"
                   :class="[
                     'flex items-center px-3 text-xs cursor-pointer border-b border-border/20 transition-colors select-none group',
@@ -330,7 +351,7 @@ const executeResetHard = async () => {
                   @click="selectCommit(node.hash)"
                 >
                   <!-- Graph SVG Spacer -->
-                  <div :style="{ width: `${graphSvgWidth}px` }" class="flex-shrink-0" />
+                  <div v-if="!isSearching" :style="{ width: `${graphSvgWidth}px` }" class="flex-shrink-0" />
 
                   <!-- Subject & Branch Refs -->
                   <div class="flex-1 min-w-[200px] px-2 flex items-center gap-1.5 truncate">

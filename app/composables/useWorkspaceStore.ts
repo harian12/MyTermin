@@ -3,7 +3,8 @@ import { isRecordable } from '~/utils/commandHistory'
 
 const STORAGE_KEY = 'mytermin_session_v5'
 const CUSTOM_PRESETS_KEY = 'mytermin_custom_presets_v1'
-let saveSessionTimer: any = null
+let saveSessionTimer: ReturnType<typeof setTimeout> | null = null
+let saveNotificationTimer: ReturnType<typeof setTimeout> | null = null
 
 const generateUid = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
@@ -31,7 +32,21 @@ export const useWorkspaceStore = () => {
   const customPresets = useState<WorkspacePreset[]>('workspace-custom-presets', () => [])
   const hiddenBuiltinPresets = useState<string[]>('workspace-hidden-builtin-presets', () => [])
   const saveNotification = useState<string | null>('save-notification', () => null)
+  const closedTerminalsHistory = useState<{ terminal: TerminalTab; wsId: string }[]>('workspace-closed-terminals', () => [])
+  const isBroadcastInput = useState<boolean>('workspace-broadcast-input', () => false)
   const { settings, initSettings } = useSettingsStore()
+
+  const showSaveNotification = (message: string, durationMs = 2500) => {
+    if (saveNotificationTimer) {
+      clearTimeout(saveNotificationTimer)
+      saveNotificationTimer = null
+    }
+    saveNotification.value = message
+    saveNotificationTimer = setTimeout(() => {
+      saveNotificationTimer = null
+      saveNotification.value = null
+    }, durationMs)
+  }
 
   // Computed Active Workstation
   const activeWorkstation = computed<Workstation>(() => {
@@ -102,15 +117,12 @@ export const useWorkspaceStore = () => {
       }
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
       if (showNotification) {
-        saveNotification.value = 'Sesi workstation berhasil disimpan!'
-        setTimeout(() => {
-          saveNotification.value = null
-        }, 2500)
+        showSaveNotification('Sesi workstation berhasil disimpan!')
       }
     } catch (e) {
       console.error('Failed to save session:', e)
       if (showNotification) {
-        saveNotification.value = 'Gagal menyimpan sesi.'
+        showSaveNotification('Gagal menyimpan sesi.')
       }
     }
   }
@@ -139,11 +151,17 @@ export const useWorkspaceStore = () => {
     try {
       const raw = localStorage.getItem(CUSTOM_PRESETS_KEY)
       if (raw) {
-        customPresets.value = JSON.parse(raw)
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) {
+          customPresets.value = parsed
+        }
       }
       const hiddenRaw = localStorage.getItem('mytermin_hidden_builtin_presets_v1')
       if (hiddenRaw) {
-        hiddenBuiltinPresets.value = JSON.parse(hiddenRaw)
+        const parsedHidden = JSON.parse(hiddenRaw)
+        if (Array.isArray(parsedHidden)) {
+          hiddenBuiltinPresets.value = parsedHidden
+        }
       }
     } catch (e) {
       console.error('Failed to load custom presets:', e)
@@ -198,8 +216,7 @@ export const useWorkspaceStore = () => {
     // Konfirmasi bila ada proses terminal yang masih berjalan di workstation ini
     const targetWs = workstations.value[idx]
     if (!targetWs) return
-    const wsTerminals = targetWs.terminals
-    const hasRunning = wsTerminals.some(t => backgroundAlerts.value[t.id] === 'running')
+    const hasRunning = targetWs.terminals.some(t => backgroundAlerts.value[t.id] === 'running')
     if (hasRunning) {
       const { showAppConfirm } = useAppDialog()
       const ok = await showAppConfirm(
@@ -211,22 +228,31 @@ export const useWorkspaceStore = () => {
       if (!ok) return
     }
 
+    // Re-lookup index setelah await agar tidak menghapus workstation yang salah
+    const currentIdx = workstations.value.findIndex(w => w.id === wsId)
+    if (currentIdx === -1) return
+    const currentWs = workstations.value[currentIdx]
+    if (!currentWs) return
+
     // Matikan seluruh proses PTY di workstation ini agar port (bun/node/vite) langsung lepas
     const { killPty } = useTauriPty()
-    for (const t of wsTerminals) {
+    const { clearStatus } = useShellIntegration()
+    for (const t of currentWs.terminals) {
       killPty(t.id).catch(() => {})
+      clearStatus(t.id)
+      clearTerminalAlert(t.id)
     }
 
     const { removeWorkstationEditor } = useEditorStore()
     removeWorkstationEditor(wsId)
 
-    workstations.value.splice(idx, 1)
+    workstations.value.splice(currentIdx, 1)
     if (workstations.value.length === 0) {
       const fresh = createDefaultWorkstation()
       workstations.value = [fresh]
       activeWorkstationId.value = fresh.id
     } else if (activeWorkstationId.value === wsId) {
-      activeWorkstationId.value = workstations.value[Math.max(0, idx - 1)]?.id ?? activeWorkstationId.value
+      activeWorkstationId.value = workstations.value[Math.max(0, currentIdx - 1)]?.id ?? activeWorkstationId.value
     }
     saveSession(false)
   }
@@ -320,10 +346,7 @@ export const useWorkspaceStore = () => {
       }
     }
 
-    saveNotification.value = `Preset "${newPreset.name}" berhasil dibuat!`
-    setTimeout(() => {
-      saveNotification.value = null
-    }, 2500)
+    showSaveNotification(`Preset "${newPreset.name}" berhasil dibuat!`)
 
     return newPreset
   }
@@ -363,10 +386,7 @@ export const useWorkspaceStore = () => {
       }
     }
 
-    saveNotification.value = `Preset "${updated.name}" berhasil diperbarui!`
-    setTimeout(() => {
-      saveNotification.value = null
-    }, 2500)
+    showSaveNotification(`Preset "${updated.name}" berhasil diperbarui!`)
   }
 
   const deleteCustomPreset = (presetId: string) => {
@@ -412,7 +432,7 @@ export const useWorkspaceStore = () => {
       const rawV5 = localStorage.getItem(STORAGE_KEY)
       if (rawV5) {
         const parsed = JSON.parse(rawV5)
-        if (Array.isArray(parsed.workstations) && parsed.workstations.length > 0) {
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.workstations) && parsed.workstations.length > 0) {
           // Self-healing: Deduplicate workstation IDs if they were duplicated
           const seenWsIds = new Set<string>()
           parsed.workstations.forEach((ws: Workstation, i: number) => {
@@ -460,15 +480,25 @@ export const useWorkspaceStore = () => {
       const rawV4 = localStorage.getItem('mytermin_session_v4')
       if (rawV4) {
         const parsed = JSON.parse(rawV4)
-        if (Array.isArray(parsed.terminals) && parsed.terminals.length > 0) {
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.terminals) && parsed.terminals.length > 0) {
+          const seenTermIds = new Set<string>()
+          const migratedTerminals: TerminalTab[] = parsed.terminals.map((t: TerminalTab, tIdx: number) => {
+            const id = !t.id || seenTermIds.has(t.id) ? generateUid(`term-${tIdx + 1}`) : t.id
+            seenTermIds.add(id)
+            return { ...t, id }
+          })
+          const activeId = migratedTerminals.some(t => t.id === parsed.activeTerminalId)
+            ? parsed.activeTerminalId
+            : migratedTerminals[0]!.id
           workstations.value = [{
             id: 'ws-1',
             name: 'Workstation 1',
             layout: parsed.currentLayout || 'grid-2x2',
-            activeTerminalId: parsed.activeTerminalId || parsed.terminals[0].id,
-            terminals: parsed.terminals
+            activeTerminalId: activeId,
+            terminals: migratedTerminals
           }]
           activeWorkstationId.value = 'ws-1'
+          saveSession(false, true)
         }
       }
     } catch (e) {
@@ -480,10 +510,7 @@ export const useWorkspaceStore = () => {
     if (typeof window !== 'undefined') {
       localStorage.removeItem(STORAGE_KEY)
       localStorage.removeItem('mytermin_session_v4')
-      saveNotification.value = 'Sesi tersimpan telah dibersihkan.'
-      setTimeout(() => {
-        saveNotification.value = null
-      }, 2500)
+      showSaveNotification('Sesi tersimpan telah dibersihkan.')
     }
   }
 
@@ -521,28 +548,48 @@ export const useWorkspaceStore = () => {
     saveSession(false)
   }
 
-  const duplicateTerminal = async (targetTermId?: string) => {
-    const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-    if (!ws) return
-    const sourceId = targetTermId || ws.activeTerminalId
-    const sourceTerm = ws.terminals.find(t => t.id === sourceId)
-    if (!sourceTerm) return
+  const findWorkstationByTerminalId = (termId: string): { ws: Workstation; term: TerminalTab; idx: number } | null => {
+    for (const ws of workstations.value) {
+      const idx = ws.terminals.findIndex(t => t.id === termId)
+      if (idx !== -1) {
+        const term = ws.terminals[idx]
+        if (term) return { ws, term, idx }
+      }
+    }
+    return null
+  }
 
-    let currentCwd = sourceTerm.cwd
+  const duplicateTerminal = async (targetTermId?: string) => {
+    const activeWs = workstations.value.find(w => w.id === activeWorkstationId.value)
+    const sourceId = targetTermId || activeWs?.activeTerminalId
+    if (!sourceId) return
+    const found = findWorkstationByTerminalId(sourceId)
+    if (!found) return
+    const targetWsId = found.ws.id
+    let currentCwd = found.term.cwd
+
     const { getPtyCwd } = useTauriPty()
     try {
       const liveCwd = await getPtyCwd(sourceId)
       if (liveCwd) {
         currentCwd = liveCwd
-        sourceTerm.cwd = liveCwd
       }
     } catch {
       // Fallback
     }
 
+    // Re-lookup workstation & terminal setelah await agar tetap konsisten bila berubah
+    const ws = workstations.value.find(w => w.id === targetWsId)
+    if (!ws) return
+    const sourceIdx = ws.terminals.findIndex(t => t.id === sourceId)
+    const sourceTerm = sourceIdx !== -1 ? ws.terminals[sourceIdx] : undefined
+    if (!sourceTerm) return
+    if (currentCwd && currentCwd !== sourceTerm.cwd) {
+      sourceTerm.cwd = currentCwd
+    }
+
     const newId = generateUid('term')
     const copyTitle = `${sourceTerm.title} (Copy)`
-    const sourceIdx = ws.terminals.findIndex(t => t.id === sourceId)
     const newTerm: TerminalTab = {
       id: newId,
       title: copyTitle,
@@ -550,18 +597,10 @@ export const useWorkspaceStore = () => {
       cwd: currentCwd || ws.folderPath
     }
 
-    if (sourceIdx !== -1) {
-      ws.terminals.splice(sourceIdx + 1, 0, newTerm)
-    } else {
-      ws.terminals.push(newTerm)
-    }
-
+    ws.terminals.splice(sourceIdx + 1, 0, newTerm)
     ws.activeTerminalId = newId
     saveSession(false)
   }
-
-  const closedTerminalsHistory = ref<{ terminal: TerminalTab; wsId: string }[]>([])
-  const isBroadcastInput = ref(false)
 
   const toggleBroadcastInput = () => {
     isBroadcastInput.value = !isBroadcastInput.value
@@ -587,46 +626,46 @@ export const useWorkspaceStore = () => {
   }
 
   const togglePinTerminal = (termId: string) => {
-    const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-    if (!ws) return
-    const term = ws.terminals.find(t => t.id === termId)
-    if (term) {
-      term.isPinned = !term.isPinned
+    const found = findWorkstationByTerminalId(termId)
+    if (found) {
+      found.term.isPinned = !found.term.isPinned
       saveSession(false)
     }
   }
 
   const removeTerminal = (termId: string, force = false) => {
-    const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-    if (!ws) return
-    const idx = ws.terminals.findIndex(t => t.id === termId)
-    if (idx !== -1) {
-      if (!force && ws.terminals[idx]?.isPinned) return
-      const removedTerm = ws.terminals[idx]
-      if (removedTerm) {
-        closedTerminalsHistory.value.push({
-          terminal: { ...removedTerm },
-          wsId: ws.id
-        })
-        if (closedTerminalsHistory.value.length > 20) {
-          closedTerminalsHistory.value.shift()
-        }
-      }
-      const { killPty } = useTauriPty()
-      killPty(termId).catch(() => {})
-      ws.terminals.splice(idx, 1)
-      if (ws.terminals.length === 0) {
-        ws.activeTerminalId = ''
-      } else if (ws.activeTerminalId === termId) {
-        const fallbackTerm = ws.terminals[Math.max(0, idx - 1)]
-        if (fallbackTerm) ws.activeTerminalId = fallbackTerm.id
-      }
-      saveSession(false)
+    const found = findWorkstationByTerminalId(termId)
+    if (!found) return
+    const { ws, term, idx } = found
+    if (!force && term.isPinned) return
+
+    closedTerminalsHistory.value.push({
+      terminal: { ...term },
+      wsId: ws.id
+    })
+    if (closedTerminalsHistory.value.length > 20) {
+      closedTerminalsHistory.value.shift()
     }
+
+    const { killPty } = useTauriPty()
+    const { clearStatus } = useShellIntegration()
+    killPty(termId).catch(() => {})
+    clearStatus(termId)
+    clearTerminalAlert(termId)
+
+    ws.terminals.splice(idx, 1)
+    if (ws.terminals.length === 0) {
+      ws.activeTerminalId = ''
+    } else if (ws.activeTerminalId === termId) {
+      const fallbackTerm = ws.terminals[Math.max(0, idx - 1)]
+      if (fallbackTerm) ws.activeTerminalId = fallbackTerm.id
+    }
+    saveSession(false)
   }
 
-  const moveTerminalTab = (fromIndex: number, toIndex: number) => {
-    const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
+  const moveTerminalTab = (fromIndex: number, toIndex: number, wsId?: string) => {
+    const targetWsId = wsId || activeWorkstationId.value
+    const ws = workstations.value.find(w => w.id === targetWsId)
     if (!ws) return
     if (
       fromIndex < 0 ||
@@ -644,11 +683,9 @@ export const useWorkspaceStore = () => {
   }
 
   const renameTerminal = (termId: string, newTitle: string) => {
-    const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-    if (!ws) return
-    const term = ws.terminals.find(t => t.id === termId)
-    if (term && newTitle.trim()) {
-      term.title = newTitle.trim()
+    const found = findWorkstationByTerminalId(termId)
+    if (found && newTitle.trim()) {
+      found.term.title = newTitle.trim()
       saveSession(false)
     }
   }
@@ -657,13 +694,9 @@ export const useWorkspaceStore = () => {
     if (!cwd) return
     // Semua terminal semua workstation ikut dirender (dan di-poll), jadi cari lintas
     // workstation — bukan hanya yang aktif, agar cwd terminal background tetap tersimpan.
-    let term: TerminalTab | undefined
-    for (const ws of workstations.value) {
-      term = ws.terminals.find(t => t.id === termId)
-      if (term) break
-    }
-    if (term && cwd !== term.cwd) {
-      term.cwd = cwd
+    const found = findWorkstationByTerminalId(termId)
+    if (found && cwd !== found.term.cwd) {
+      found.term.cwd = cwd
       saveSession(false)
       const { setPtyCwd } = useTauriPty()
       setPtyCwd(termId, cwd)
@@ -671,13 +704,11 @@ export const useWorkspaceStore = () => {
   }
 
   const updateTerminalLastCommand = (termId: string, cmd: string) => {
-    const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-    if (!ws) return
-    const term = ws.terminals.find(t => t.id === termId)
+    const found = findWorkstationByTerminalId(termId)
     const cleanCmd = cmd.trim()
-    if (term && isRecordable(cleanCmd)) {
-      if (term.lastCommand !== cleanCmd) {
-        term.lastCommand = cleanCmd
+    if (found && isRecordable(cleanCmd)) {
+      if (found.term.lastCommand !== cleanCmd) {
+        found.term.lastCommand = cleanCmd
         saveSession(false)
       }
     }
@@ -693,12 +724,15 @@ export const useWorkspaceStore = () => {
 
   const applyPreset = async (preset: WorkspacePreset, asNewWorkstation = false) => {
     const { killPty } = useTauriPty()
+    const { clearStatus } = useShellIntegration()
 
     // Jika 'Terapkan' (menggantikan seluruh workspace saat ini), matikan semua PTY lama terlebih dahulu
     if (!asNewWorkstation) {
       for (const ws of workstations.value) {
         for (const t of ws.terminals) {
           killPty(t.id).catch(() => {})
+          clearStatus(t.id)
+          clearTerminalAlert(t.id)
         }
       }
     }
@@ -768,18 +802,47 @@ export const useWorkspaceStore = () => {
     if (selected.length === 0) return
     const first = selected[0]
     if (!first) return
+
+    const hasMultiWorkstation = selected.some(p => Array.isArray(p.workstations) && p.workstations.length > 0)
+    if (hasMultiWorkstation) {
+      const mergedWorkstations: PresetWorkstationConfig[] = selected.flatMap((p, pIdx) => {
+        if (Array.isArray(p.workstations) && p.workstations.length > 0) {
+          return p.workstations
+        }
+        return [{
+          id: `startup-ws-${pIdx + 1}-${Date.now()}`,
+          name: p.name,
+          folderPath: p.folderPath,
+          layout: p.layout,
+          terminals: p.terminals.map(t => ({
+            title: t.title,
+            command: t.command,
+            shell: t.shell,
+            cwd: t.cwd || p.folderPath
+          }))
+        }]
+      })
+      return applyPreset({
+        ...first,
+        id: `startup-${Date.now()}`,
+        workstations: mergedWorkstations,
+        terminals: mergedWorkstations[0]?.terminals || []
+      })
+    }
+
+    const { workstations: _ignored, ...baseWithoutWorkstations } = first
     const merged: WorkspacePreset = {
-      ...first,
+      ...baseWithoutWorkstations,
       id: `startup-${Date.now()}`,
       layout: first.layout,
       terminals: selected.flatMap(p => p.terminals.map(t => ({
         title: t.title,
         command: t.command,
         shell: t.shell,
-        cwd: t.cwd
+        cwd: t.cwd || p.folderPath
       })))
     }
-    applyPreset(merged)
+    return applyPreset(merged)
   }
 
   const setTerminalAlert = (termId: string, status: 'running' | 'completed' | null) => {
@@ -831,6 +894,7 @@ export const useWorkspaceStore = () => {
     saveNotification,
     sessionReady,
     initFromStorage,
+    loadCustomPresets,
     saveSession,
     clearSavedSession,
     saveCustomPreset,

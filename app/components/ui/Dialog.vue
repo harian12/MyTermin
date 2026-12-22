@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { type HTMLAttributes } from 'vue'
+import { type HTMLAttributes, watch, onBeforeUnmount } from 'vue'
 import { cn } from '~/lib/utils'
+import { useAppDialog } from '~/composables/useAppDialog'
 
 interface Props {
   open: boolean
@@ -17,9 +18,39 @@ const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
 }>()
 
+const { dialog: appDialog } = useAppDialog()
+
 const close = () => {
   emit('update:open', false)
 }
+
+const handleKeydown = (e: KeyboardEvent) => {
+  if (!props.open) return
+  if (e.key === 'Escape') {
+    if (appDialog.value.isOpen) return
+    e.preventDefault()
+    close()
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (typeof window === 'undefined') return
+    if (isOpen) {
+      window.addEventListener('keydown', handleKeydown)
+    } else {
+      window.removeEventListener('keydown', handleKeydown)
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleKeydown)
+  }
+})
 </script>
 
 <template>
@@ -32,6 +63,9 @@ const close = () => {
       />
       <!-- Modal Content -->
       <div
+        role="dialog"
+        aria-modal="true"
+        :aria-label="title"
         :class="cn(
           'relative flex flex-col w-full max-w-lg max-h-[85vh] overflow-hidden gap-4 border border-border bg-background p-6 shadow-lg sm:rounded-lg animate-in fade-in zoom-in-95',
           props.zIndex,

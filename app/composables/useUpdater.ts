@@ -12,9 +12,19 @@ const rawUpdate = shallowRef<Update | null>(null);
 const downloadProgress = ref(0);
 const downloadedBytes = ref(0);
 const totalBytes = ref(0);
-const currentAppVersion = ref('0.2.1');
+const currentAppVersion = ref('0.2.30');
 const newVersion = ref('');
 const releaseNotes = ref('');
+let relaunchTimer: ReturnType<typeof setTimeout> | null = null;
+
+const closeRawUpdate = async (target: Update | null) => {
+  if (!target) return;
+  try {
+    await target.close();
+  } catch {
+    // Ignore close errors
+  }
+};
 
 export function useUpdater() {
   const isChecking = computed(() => status.value === 'checking');
@@ -33,14 +43,28 @@ export function useUpdater() {
   };
 
   const checkForUpdates = async (silent = false) => {
+    if (status.value === 'downloading' || status.value === 'downloaded') {
+      return status.value === 'downloaded';
+    }
     try {
       await fetchCurrentVersion();
-      status.value = 'checking';
-      statusMessage.value = 'Memeriksa pembaruan...';
-      
+      if (!silent) {
+        status.value = 'checking';
+        statusMessage.value = 'Memeriksa pembaruan...';
+      }
+
       const update = await check();
-      
+
+      if ((status.value as UpdateStatus) === 'downloading') {
+        await closeRawUpdate(update);
+        return false;
+      }
+
       if (update?.available) {
+        const prev = rawUpdate.value;
+        if (prev && prev !== update) {
+          await closeRawUpdate(prev);
+        }
         rawUpdate.value = update;
         newVersion.value = update.version;
         releaseNotes.value = update.body || '';
@@ -48,16 +72,23 @@ export function useUpdater() {
         statusMessage.value = `Versi v${update.version} tersedia!`;
         return true;
       } else {
+        await closeRawUpdate(rawUpdate.value);
         rawUpdate.value = null;
-        status.value = 'up-to-date';
-        statusMessage.value = `Aplikasi sudah versi terbaru (v${currentAppVersion.value}).`;
+        if (!silent) {
+          status.value = 'up-to-date';
+          statusMessage.value = `Aplikasi sudah versi terbaru (v${currentAppVersion.value}).`;
+        }
         return false;
       }
     } catch (err: any) {
+      if (silent) {
+        console.warn('Silent update check failed:', err);
+        return false;
+      }
       console.error('Error checking for updates:', err);
       status.value = 'error';
-      const detail = typeof err === 'string' 
-        ? err 
+      const detail = typeof err === 'string'
+        ? err
         : (err?.message || (err ? JSON.stringify(err) : 'Gagal terhubung ke server update'));
       statusMessage.value = `Gagal memeriksa: ${detail}`;
       return false;
@@ -66,7 +97,7 @@ export function useUpdater() {
 
   const downloadAndInstall = async () => {
     const update = rawUpdate.value;
-    if (!update) return;
+    if (!update || status.value === 'downloading') return;
 
     try {
       status.value = 'downloading';
@@ -101,12 +132,28 @@ export function useUpdater() {
 
       status.value = 'downloaded';
       statusMessage.value = 'Pembaruan selesai diunduh. Memulai ulang aplikasi...';
-      
-      setTimeout(async () => {
+
+      try {
+        const { saveSession } = useWorkspaceStore();
+        const { saveEditorSession } = useEditorStore();
+        saveSession(false, true);
+        saveEditorSession();
+      } catch {
+        // Best-effort session flush before relaunch
+      }
+
+      if (relaunchTimer) clearTimeout(relaunchTimer);
+      relaunchTimer = setTimeout(async () => {
+        relaunchTimer = null;
         try {
           await relaunch();
-        } catch (relaunchErr) {
-          console.error('Gagal relaunch via plugin-process, coba restart manual:', relaunchErr);
+        } catch (relaunchErr: any) {
+          console.error('Gagal relaunch via plugin-process:', relaunchErr);
+          const detail = typeof relaunchErr === 'string'
+            ? relaunchErr
+            : (relaunchErr?.message || 'Silakan tutup dan buka ulang aplikasi secara manual.');
+          status.value = 'error';
+          statusMessage.value = `Gagal memulai ulang otomatis: ${detail}`;
         }
       }, 1000);
     } catch (err: any) {

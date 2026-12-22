@@ -1,3 +1,74 @@
+<script lang="ts">
+import type { PtyStats } from '~/types/terminal'
+
+interface SharedStatsConsumer {
+  paneId: string
+  isActive: () => boolean
+  isReady: () => boolean
+  onStats: (stats: PtyStats | undefined, startedAt: number) => void
+}
+
+const statsConsumers = new Map<string, SharedStatsConsumer>()
+let sharedStatsTimer: ReturnType<typeof setInterval> | null = null
+let sharedStatsInFlight = false
+let sharedStatsTick = 0
+let sharedStatsFetcher: (() => Promise<Record<string, PtyStats>>) | null = null
+
+const runSharedStatsPoll = async () => {
+  if (sharedStatsInFlight || !sharedStatsFetcher || statsConsumers.size === 0) return
+  if (typeof document !== 'undefined' && document.hidden) return
+
+  sharedStatsTick++
+  const pollBackground = sharedStatsTick % 3 === 0 // ~9s for background tabs, ~3s for active tabs
+  const readyConsumers: SharedStatsConsumer[] = []
+  let hasActiveReady = false
+
+  for (const c of statsConsumers.values()) {
+    if (!c.isReady()) continue
+    if (c.isActive()) {
+      hasActiveReady = true
+      readyConsumers.push(c)
+    } else if (pollBackground) {
+      readyConsumers.push(c)
+    }
+  }
+
+  if (readyConsumers.length === 0 || (!hasActiveReady && !pollBackground)) return
+
+  sharedStatsInFlight = true
+  const startedAt = Date.now()
+  try {
+    const all = await sharedStatsFetcher()
+    for (const c of readyConsumers) {
+      c.onStats(all?.[c.paneId], startedAt)
+    }
+  } catch {
+    // Silent
+  } finally {
+    sharedStatsInFlight = false
+  }
+}
+
+const registerStatsConsumer = (
+  consumer: SharedStatsConsumer,
+  fetcher: () => Promise<Record<string, PtyStats>>
+) => {
+  sharedStatsFetcher = fetcher
+  statsConsumers.set(consumer.paneId, consumer)
+  if (!sharedStatsTimer) {
+    sharedStatsTimer = setInterval(runSharedStatsPoll, 3000)
+  }
+}
+
+const unregisterStatsConsumer = (paneId: string) => {
+  statsConsumers.delete(paneId)
+  if (statsConsumers.size === 0 && sharedStatsTimer) {
+    clearInterval(sharedStatsTimer)
+    sharedStatsTimer = null
+  }
+}
+</script>
+
 <script setup lang="ts">
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -27,7 +98,6 @@ import {
 } from 'lucide-vue-next'
 import { TERMINAL_THEMES } from '~/composables/useThemes'
 import { winPathToWsl } from '~/utils/msysPath'
-import type { PtyStats } from '~/types/terminal'
 import { sendDesktopNotification, playCompletionChime, getSharedAudioContext } from '~/composables/useSettingsStore'
 import { useEditorStore } from '~/composables/useEditorStore'
 
@@ -96,10 +166,11 @@ const triggerGitRefresh = () => {
 const paneEnv = computed<Record<string, string> | undefined>(() => {
   if (settings.value.useProjectConfig === false) return undefined
   if (!props.projectFolder || !configPath.value) return undefined
-  if (!normalizePath(configPath.value).startsWith(normalizePath(props.projectFolder))) return undefined
+  if (!isPathInsideProject(configPath.value, props.projectFolder)) return undefined
   return Object.keys(envMap.value).length > 0 ? envMap.value : undefined
 })
 
+let isUnmounted = false
 let term: Terminal | null = null
 let fitAddon: FitAddon | null = null
 let searchAddon: SearchAddon | null = null
@@ -108,7 +179,6 @@ let ligaturesAddon: LigaturesAddon | null = null
 let unlistenData: (() => void) | null = null
 let unlistenExit: (() => void) | null = null
 let resizeObserver: ResizeObserver | null = null
-let statsInterval: any = null
 let ptyStreamBuffer = ''
 let wasProcessBusy = false
 let commandStartTime = 0
@@ -116,6 +186,46 @@ let lastPromptCwdAt = 0
 let cwdDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let bellTimer: ReturnType<typeof setTimeout> | null = null
 let initialCmdTimer: ReturnType<typeof setTimeout> | null = null
+let selectionCopyTimer: ReturnType<typeof setTimeout> | null = null
+
+const cleanupPtyListeners = () => {
+  if (unlistenData) {
+    try { unlistenData() } catch {}
+    unlistenData = null
+  }
+  if (unlistenExit) {
+    try { unlistenExit() } catch {}
+    unlistenExit = null
+  }
+}
+
+const attachWebgl = () => {
+  if (webglAddon || !term || !props.isTabActive || settings.value.enableWebgl === false) return
+  try {
+    const addon = new WebglAddon()
+    addon.onContextLoss(() => {
+      try { addon.dispose() } catch {}
+      if (webglAddon === addon) webglAddon = null
+    })
+    term.loadAddon(addon)
+    webglAddon = addon
+  } catch (e) {
+    console.warn('WebGL addon skipped, using DOM renderer:', e)
+    webglAddon = null
+  }
+}
+
+const formatCdCommand = (target: string, shell?: string): string => {
+  const s = (shell || '').toLowerCase()
+  if (s.includes('cmd.exe') || s === 'cmd') {
+    return `cd /d "${target}"\r`
+  }
+  if (/wsl(\.exe)?/i.test(s)) {
+    const wslPath = winPathToWsl(target)
+    return `cd "${wslPath || target}"\r`
+  }
+  return `cd "${target}"\r`
+}
 
 const isPtyReady = ref(false)
 const isPtyExited = ref(false)
@@ -157,11 +267,12 @@ const getSafeSpawnCwd = (candidate?: string) => {
 // Verifikasi cwd aktual setelah createPty: guard string containment bisa lolos
 // padahal Rust menolak path (tidak ada) dan fallback ke cwd proses = home.
 const verifySpawnCwd = async () => {
-  if (!isTauri.value || !props.projectFolder) return
+  if (!isTauri.value || !props.projectFolder || isUnmounted) return
   try {
     const actual = await getPtyCwd(props.paneId)
+    if (isUnmounted) return
     if (actual && !isPathInsideProject(actual, props.projectFolder)) {
-      await writePty(props.paneId, `cd "${props.projectFolder}"\r`)
+      await writePty(props.paneId, formatCdCommand(props.projectFolder, props.shell || settings.value.defaultShell))
     }
   } catch (e) {
     console.warn('Verifikasi cwd pasca-spawn gagal:', e)
@@ -176,7 +287,7 @@ const goToProjectFolder = async () => {
   const target = props.projectFolder
   if (!target || !isTauri.value || !canGoToProject.value) return
   try {
-    await writePty(props.paneId, `cd "${target}"\r`)
+    await writePty(props.paneId, formatCdCommand(target, props.shell || settings.value.defaultShell))
   } catch (e) {
     console.error('cd project gagal:', e)
     return
@@ -299,35 +410,48 @@ const closeSearch = () => {
 
 const searchNext = () => {
   if (!searchAddon || !searchQuery.value) return
-  searchFound.value = searchAddon.findNext(searchQuery.value, {
-    caseSensitive: searchMatchCase.value,
-    regex: searchRegex.value,
-    wholeWord: searchWholeWord.value,
-    incremental: false
-  })
+  try {
+    searchFound.value = searchAddon.findNext(searchQuery.value, {
+      caseSensitive: searchMatchCase.value,
+      regex: searchRegex.value,
+      wholeWord: searchWholeWord.value,
+      incremental: false
+    })
+  } catch {
+    searchFound.value = false
+  }
 }
 
 const searchPrev = () => {
   if (!searchAddon || !searchQuery.value) return
-  searchFound.value = searchAddon.findPrevious(searchQuery.value, {
-    caseSensitive: searchMatchCase.value,
-    regex: searchRegex.value,
-    wholeWord: searchWholeWord.value
-  })
+  try {
+    searchFound.value = searchAddon.findPrevious(searchQuery.value, {
+      caseSensitive: searchMatchCase.value,
+      regex: searchRegex.value,
+      wholeWord: searchWholeWord.value
+    })
+  } catch {
+    searchFound.value = false
+  }
 }
 
 const onSearchInput = () => {
   if (!searchAddon) return
   if (!searchQuery.value) {
     searchFound.value = null
+    searchAddon.clearDecorations()
     return
   }
-  searchFound.value = searchAddon.findNext(searchQuery.value, {
-    caseSensitive: searchMatchCase.value,
-    regex: searchRegex.value,
-    wholeWord: searchWholeWord.value,
-    incremental: true
-  })
+  try {
+    searchFound.value = searchAddon.findNext(searchQuery.value, {
+      caseSensitive: searchMatchCase.value,
+      regex: searchRegex.value,
+      wholeWord: searchWholeWord.value,
+      incremental: true
+    })
+  } catch {
+    searchFound.value = false
+  }
 }
 
 const exportBufferToFile = () => {
@@ -397,6 +521,7 @@ const handleIncomingData = (data: string) => {
     }
     if (payload.cwd) {
       updateTerminalCwd(props.paneId, payload.cwd)
+      lastPromptCwdAt = Date.now()
     }
     triggerGitRefresh()
     const status = statuses.value[props.paneId]
@@ -418,12 +543,13 @@ const handleIncomingData = (data: string) => {
 }
 
 const performPromptCwdParse = () => {
-  const psMatches = [...ptyStreamBuffer.matchAll(/PS\s+([A-Za-z]:[\\/][^>\r\n]+)>/g)]
+  const psMatches = [...ptyStreamBuffer.matchAll(/(?:^|[\r\n])\s*PS\s+([A-Za-z]:[\\/][^>\r\n]+)>/g)]
   const lastPsMatch = psMatches[psMatches.length - 1]?.[1]
   if (lastPsMatch) {
     const matched = lastPsMatch.trim()
     if (matched.length >= 2) {
       updateTerminalCwd(props.paneId, matched)
+      lastPromptCwdAt = Date.now()
       return
     }
   }
@@ -434,6 +560,7 @@ const performPromptCwdParse = () => {
     const matched = lastCmdMatch.trim()
     if (matched.length >= 2) {
       updateTerminalCwd(props.paneId, matched)
+      lastPromptCwdAt = Date.now()
     }
     return
   }
@@ -449,32 +576,42 @@ const parseStreamForCwd = (rawChunk: string) => {
       const p = osc9Match[1].trim()
       if (p.length >= 2) {
         updateTerminalCwd(props.paneId, p)
+        lastPromptCwdAt = Date.now()
         return
       }
     }
   }
 
-  // OSC 7 (file:// hostname / path)
+  // OSC 7 (file://hostname/path)
   if (rawChunk.includes('\x1B]7;')) {
-    const osc7Match = rawChunk.match(/\x1B\]7;file:\/\/[^/]*\/([^\x07\x1B]+)(?:\x07|\x1B\\)/)
+    const osc7Match = rawChunk.match(/\x1B\]7;file:\/\/[^/]*(\/[^\x07\x1B]+)(?:\x07|\x1B\\)/)
     if (osc7Match && osc7Match[1]) {
-      let p = decodeURIComponent(osc7Match[1])
-      if (p.startsWith('/') && p.length >= 3 && p[2] === ':') p = p.slice(1)
-      p = p.replace(/\//g, '\\').trim()
+      let decoded = ''
+      try {
+        decoded = decodeURIComponent(osc7Match[1])
+      } catch {
+        decoded = osc7Match[1]
+      }
+      let p = decoded.trim()
+      if (/^\/[a-zA-Z]:/.test(p)) {
+        p = p.slice(1).replace(/\//g, '\\').trim()
+      }
       if (p.length >= 2) {
         updateTerminalCwd(props.paneId, p)
+        lastPromptCwdAt = Date.now()
         return
       }
     }
   }
 
-  // Lewati parsing prompt jika chunk tidak mengandung tanda prompt (> atau $)
-  if (!rawChunk.includes('>') && !rawChunk.includes('$')) {
+  // Lewati parsing prompt jika chunk tidak mengandung tanda prompt (>, $, atau #)
+  if (!rawChunk.includes('>') && !rawChunk.includes('$') && !rawChunk.includes('#')) {
     return
   }
 
-  // Strip ANSI and match prompts across chunk boundaries
-  const clean = rawChunk.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\].*?(?:\x07|\x1B\\))/g, '')
+  // Potong tail chunk mentah sebelum regex ANSI agar burst output besar tetap ringan
+  const tail = rawChunk.length > 4096 ? rawChunk.slice(-4096) : rawChunk
+  const clean = tail.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\].*?(?:\x07|\x1B\\))/g, '')
   ptyStreamBuffer = (ptyStreamBuffer + clean).slice(-1024)
 
   if (cwdDebounceTimer) clearTimeout(cwdDebounceTimer)
@@ -494,12 +631,12 @@ const waitForSessionReady = async (timeoutMs = 3000): Promise<boolean> => {
 }
 
 const initTerminal = async () => {
-  if (!terminalContainer.value) return
+  if (!terminalContainer.value || isUnmounted) return
   const restored = await waitForSessionReady()
   if (!restored) {
     console.warn('[MyTermin] sessionReady belum siap dalam 3000ms — spawn bisa jatuh ke cwd proses (home). Lihat smoke degraded pada Verification Contract.')
   }
-  if (!terminalContainer.value || term) return
+  if (isUnmounted || !terminalContainer.value || term) return
 
   term = new Terminal({
     fontSize: settings.value.fontSize,
@@ -547,6 +684,9 @@ const initTerminal = async () => {
       while ((match = regex.exec(line)) !== null) {
         const text = match[0]
         if (text.startsWith('http://') || text.startsWith('https://')) continue
+        // Skip path segments belonging to URLs (e.g. https://example.com/foo/bar.js)
+        const prefix = line.slice(Math.max(0, match.index - 8), match.index)
+        if (prefix.includes('://')) continue
 
         const lineNum = match[1] ? parseInt(match[1], 10) : 1
         const colNum = match[2] ? parseInt(match[2], 10) : 1
@@ -579,35 +719,6 @@ const initTerminal = async () => {
       callback(links)
     }
   })
-
-  if (settings.value.fontLigatures !== false) {
-    try {
-      ligaturesAddon = new LigaturesAddon()
-      term.loadAddon(ligaturesAddon)
-    } catch (e) {
-      console.warn('Ligatures addon skipped:', e)
-      ligaturesAddon = null
-    }
-  }
-
-  const attachWebgl = () => {
-    if (webglAddon || !term || !props.isTabActive || settings.value.enableWebgl === false) return
-    try {
-      webglAddon = new WebglAddon()
-      webglAddon.onContextLoss(() => {
-        try {
-          webglAddon?.dispose()
-        } catch {}
-        webglAddon = null
-      })
-      term.loadAddon(webglAddon)
-    } catch (e) {
-      console.warn('WebGL addon skipped, using DOM renderer:', e)
-      webglAddon = null
-    }
-  }
-
-  attachWebgl()
 
   // Forward critical shortcuts (Ctrl+C selection copy, Ctrl+Tab, Custom Keybindings, etc.)
   term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
@@ -724,10 +835,14 @@ const initTerminal = async () => {
 
   term.onSelectionChange(() => {
     if (settings.value.copyOnSelect) {
-      const selection = term?.getSelection()
-      if (selection) {
-        copyToClipboard(selection)
-      }
+      if (selectionCopyTimer) clearTimeout(selectionCopyTimer)
+      selectionCopyTimer = setTimeout(() => {
+        selectionCopyTimer = null
+        const selection = term?.getSelection()
+        if (selection) {
+          copyToClipboard(selection)
+        }
+      }, 150)
     }
   })
 
@@ -743,6 +858,18 @@ const initTerminal = async () => {
   })
 
   term.open(terminalContainer.value)
+
+  // Muat addon renderer (ligatures & WebGL) setelah term.open agar konteks canvas/DOM sudah siap
+  if (settings.value.fontLigatures !== false) {
+    try {
+      ligaturesAddon = new LigaturesAddon()
+      term.loadAddon(ligaturesAddon)
+    } catch (e) {
+      console.warn('Ligatures addon skipped:', e)
+      ligaturesAddon = null
+    }
+  }
+  attachWebgl()
   safeFit()
 
   // Setup PTY in Tauri
@@ -750,6 +877,24 @@ const initTerminal = async () => {
   const rows = term.rows && term.rows > 2 ? term.rows : 24
 
   try {
+    // Daftarkan listener SEBELUM createPty agar output awal tidak terlewat
+    unlistenData = await onPtyData(props.paneId, (data) => {
+      handleIncomingData(data)
+    })
+    if (isUnmounted) {
+      cleanupPtyListeners()
+      return
+    }
+
+    unlistenExit = await onPtyExit(props.paneId, () => {
+      isPtyExited.value = true
+      // Tidak auto-restart secara agresif untuk mencegah memory exhaustion / infinite process spawn loop
+    })
+    if (isUnmounted) {
+      cleanupPtyListeners()
+      return
+    }
+
     const spawnCwd = getSafeSpawnCwd(props.cwd)
     await createPty(
       props.paneId,
@@ -761,54 +906,51 @@ const initTerminal = async () => {
       settings.value.shellIntegration !== false
     )
     // Guard: bila pane sudah unmount selama await (tab ditutup cepat), matikan PTY yatim
-    if (!terminalContainer.value || !term) {
-      await killPty(props.paneId)
+    if (isUnmounted || !terminalContainer.value || !term) {
+      cleanupPtyListeners()
+      killPty(props.paneId).catch(() => {})
       return
     }
     isPtyReady.value = true
 
-    unlistenData = await onPtyData(props.paneId, (data) => {
-      handleIncomingData(data)
-    })
-
-    unlistenExit = await onPtyExit(props.paneId, () => {
-      isPtyExited.value = true
-      // Tidak auto-restart secara agresif untuk mencegah memory exhaustion / infinite process spawn loop
-    })
-
     // Listen to terminal title changes (Windows PowerShell often emits directory in title)
     term.onTitleChange((newTitle) => {
-      const match = newTitle.match(/([A-Za-z]:\\[^\r\n]*)/)
+      // Buang suffix perintah/eksekutabel seperti " - npm run dev" atau " | bash"
+      const cleanedTitle = newTitle.replace(/\s+[—–|-]\s+.*$/, '').trim()
+      const match = cleanedTitle.match(/([A-Za-z]:\\[^\r\n]*)/)
       if (match && match[1]) {
         updateTerminalCwd(props.paneId, match[1].trim())
+        lastPromptCwdAt = Date.now()
         return
       }
 
-      applyMsysCwd(parseMsysTitle(newTitle))
+      applyMsysCwd(parseMsysTitle(cleanedTitle))
     })
 
     let inputLineBuffer = ''
 
-      // Listen to user input keystrokes & track executed commands
-      term.onData((data) => {
-        if (!isPtyExited.value) {
-          writePty(props.paneId, data)
-        }
-        if (isBroadcastInput.value && props.isActive) {
-          for (const other of terminals.value) {
-            if (other.id !== props.paneId) {
-              writePty(other.id, data)
-            }
+    // Listen to user input keystrokes & track executed commands
+    term.onData((data) => {
+      if (!isPtyExited.value) {
+        writePty(props.paneId, data)
+      }
+      if (isBroadcastInput.value && props.isActive) {
+        for (const other of terminals.value) {
+          if (other.id !== props.paneId) {
+            writePty(other.id, data)
           }
         }
-        if (data === '\r' || data === '\n') {
-          if (commandStartTime === 0) commandStartTime = Date.now()
-          const cmd = inputLineBuffer.trim()
-          if (cmd) {
-            updateTerminalLastCommand(props.paneId, cmd)
-            recordCommand(cmd, props.cwd || props.projectFolder, props.shell)
-          }
-          inputLineBuffer = ''
+      }
+      if (data === '\r' || data === '\n') {
+        if (commandStartTime === 0) commandStartTime = Date.now()
+        const cmd = inputLineBuffer.trim()
+        if (cmd) {
+          updateTerminalLastCommand(props.paneId, cmd)
+          recordCommand(cmd, props.cwd || props.projectFolder, props.shell)
+        }
+        inputLineBuffer = ''
+      } else if (data === '\x03' || data === '\x15') {
+        inputLineBuffer = ''
       } else if (data === '\u007F' || data === '\b') {
         inputLineBuffer = inputLineBuffer.slice(0, -1)
       } else if (data.length === 1 && data.charCodeAt(0) >= 32) {
@@ -817,25 +959,32 @@ const initTerminal = async () => {
     })
 
     await verifySpawnCwd()
+    if (isUnmounted) {
+      cleanupPtyListeners()
+      killPty(props.paneId).catch(() => {})
+      return
+    }
 
     // Auto-run hanya initialCommand (preset). Perintah terakhir tidak dijalankan ulang;
     // hanya direktori terakhir yang dipulihkan via props.cwd.
-      if (props.initialCommand) {
-        const initialCommand = props.initialCommand
-        if (initialCmdTimer) clearTimeout(initialCmdTimer)
-        initialCmdTimer = setTimeout(() => {
-          const formattedCmd = initialCommand.endsWith('\r') || initialCommand.endsWith('\n') ? initialCommand : `${initialCommand}\r`
-          if (commandStartTime === 0) commandStartTime = Date.now()
-          writePty(props.paneId, formattedCmd)
-          const cleanCmd = initialCommand.replace(/[\r\n]+$/, '').trim()
-          if (cleanCmd) {
-            recordCommand(cleanCmd, props.cwd || props.projectFolder, props.shell)
-          }
-        }, 700)
-      }
+    if (props.initialCommand) {
+      const initialCommand = props.initialCommand
+      if (initialCmdTimer) clearTimeout(initialCmdTimer)
+      initialCmdTimer = setTimeout(() => {
+        if (isUnmounted) return
+        const formattedCmd = initialCommand.endsWith('\r') || initialCommand.endsWith('\n') ? initialCommand : `${initialCommand}\r`
+        if (commandStartTime === 0) commandStartTime = Date.now()
+        writePty(props.paneId, formattedCmd)
+        const cleanCmd = initialCommand.replace(/[\r\n]+$/, '').trim()
+        if (cleanCmd) {
+          recordCommand(cleanCmd, props.cwd || props.projectFolder, props.shell)
+        }
+      }, 700)
+    }
   } catch (err) {
+    cleanupPtyListeners()
     console.error('Failed to start PTY:', err)
-    if (!isTauri.value) {
+    if (!isTauri.value && term) {
       term.writeln('\x1b[33m[MyTermin Web Mode: Simulasi Terminal Siap]\x1b[0m')
       term.writeln('\x1b[36mKetik atau pilih preset opencode / codex di toolbar atas.\x1b[0m\r\n$ ')
       term.onData((data) => {
@@ -850,6 +999,8 @@ const initTerminal = async () => {
     }
   }
 
+  if (isUnmounted || !terminalContainer.value || !term) return
+
   // Handle Resize
   resizeObserver = new ResizeObserver(() => {
     safeFit()
@@ -862,17 +1013,16 @@ const initTerminal = async () => {
 }
 
 const restartTerminalSession = async (silent = false) => {
-  if (!isTauri.value) return
+  if (!isTauri.value || isUnmounted) return
+  isPtyReady.value = false
   isPtyExited.value = false
   paneStats.value = null
-  if (unlistenData) unlistenData()
-  if (unlistenExit) unlistenExit()
+  cleanupPtyListeners()
   await killPty(props.paneId)
+  if (isUnmounted) return
 
-  if (term) {
-    if (!silent) {
-      term.reset()
-    }
+  if (term && !silent) {
+    term.reset()
   }
 
   const cols = term?.cols && term.cols > 10 ? term.cols : 80
@@ -881,6 +1031,22 @@ const restartTerminalSession = async (silent = false) => {
   const latestCwd = getSafeSpawnCwd(candidateCwd)
 
   try {
+    unlistenData = await onPtyData(props.paneId, (data) => {
+      handleIncomingData(data)
+    })
+    if (isUnmounted) {
+      cleanupPtyListeners()
+      return
+    }
+
+    unlistenExit = await onPtyExit(props.paneId, () => {
+      isPtyExited.value = true
+    })
+    if (isUnmounted) {
+      cleanupPtyListeners()
+      return
+    }
+
     await createPty(
       props.paneId,
       props.shell || settings.value.defaultShell,
@@ -890,20 +1056,27 @@ const restartTerminalSession = async (silent = false) => {
       paneEnv.value,
       settings.value.shellIntegration !== false
     )
+    if (isUnmounted) {
+      cleanupPtyListeners()
+      killPty(props.paneId).catch(() => {})
+      return
+    }
     isPtyReady.value = true
-
-    unlistenData = await onPtyData(props.paneId, (data) => {
-      handleIncomingData(data)
-    })
-
-    unlistenExit = await onPtyExit(props.paneId, () => {
-      isPtyExited.value = true
-    })
+    safeFit(true)
+    if (term?.cols && term?.rows && term.cols > 10 && term.rows > 2) {
+      resizePty(props.paneId, term.cols, term.rows)
+    }
 
     await verifySpawnCwd()
+    if (isUnmounted) {
+      cleanupPtyListeners()
+      killPty(props.paneId).catch(() => {})
+      return
+    }
 
     term?.focus()
   } catch (err) {
+    cleanupPtyListeners()
     console.error('Failed to restart PTY:', err)
   }
 }
@@ -1059,7 +1232,7 @@ const scrollToBufferLine = (line: number) => {
   const target = buffer.getLine(line)
   if (!target) return
   term.scrollToLine(line)
-  term.select(line, 0, target.length)
+  term.select(0, line, target.length)
   term.focus()
 }
 
@@ -1098,18 +1271,7 @@ watch(
   (isActive) => {
     if (isActive) {
       clearTerminalAlert(props.paneId)
-      if (settings.value.enableWebgl !== false && !webglAddon && term) {
-        try {
-          webglAddon = new WebglAddon()
-          webglAddon.onContextLoss(() => {
-            try { webglAddon?.dispose() } catch {}
-            webglAddon = null
-          })
-          term.loadAddon(webglAddon)
-        } catch {
-          webglAddon = null
-        }
-      }
+      attachWebgl()
       nextTick(() => {
         safeFit()
         if (props.isActive) {
@@ -1125,10 +1287,10 @@ watch(
 )
 
 watch(
-  () => settings.value.theme,
-  () => {
+  currentTheme,
+  (nextTheme) => {
     if (term) {
-      term.options.theme = currentTheme.value
+      term.options.theme = nextTheme
     }
   }
 )
@@ -1185,20 +1347,8 @@ watch(
   () => settings.value.enableWebgl,
   (enabled) => {
     if (enabled && props.isTabActive) {
-      if (!webglAddon && term) {
-        try {
-          webglAddon = new WebglAddon()
-          webglAddon.onContextLoss(() => {
-            try {
-              webglAddon?.dispose()
-            } catch {}
-            webglAddon = null
-          })
-          term.loadAddon(webglAddon)
-        } catch {
-          webglAddon = null
-        }
-      }
+      attachWebgl()
+      nextTick(() => safeFit())
     } else if (webglAddon) {
       try {
         webglAddon.dispose()
@@ -1208,56 +1358,45 @@ watch(
   }
 )
 
-const fetchStats = async () => {
-  if (!isTauri.value || !isPtyReady.value || isPtyExited.value) return
-  // Jangan buang resource CPU untuk tab yang sedang tidak aktif di grid atau jendela yang diminimize
-  if (!props.isTabActive || (typeof document !== 'undefined' && document.hidden)) return
-  const startedAt = Date.now()
-  try {
-    const all = await getAllPtyStats()
-    const stats = all?.[props.paneId]
-    if (stats) {
-      // Snapshot yang dimulai sebelum prompt terakhir terdeteksi sudah basi —
-      // jangan timpa cwd yang baru saja dibaca dari prompt.
-      const promptCwdIsNewer = lastPromptCwdAt > startedAt
-      paneStats.value = promptCwdIsNewer
-        ? { ...stats, cwd: paneStats.value?.cwd ?? '' }
-        : stats
-      const isBusy = stats.child_count > 0 || stats.cpu_usage > 5.0
+const handleStatsUpdate = (stats: PtyStats | undefined, startedAt: number) => {
+  if (!stats || isUnmounted) return
+  // Snapshot yang dimulai sebelum prompt terakhir terdeteksi sudah basi —
+  // jangan timpa cwd yang baru saja dibaca dari prompt.
+  const promptCwdIsNewer = lastPromptCwdAt > startedAt
+  paneStats.value = promptCwdIsNewer
+    ? { ...stats, cwd: paneStats.value?.cwd ?? '' }
+    : stats
+  const isBusy = stats.child_count > 0 || stats.cpu_usage > 5.0
 
-      if (isBusy) {
-        wasProcessBusy = true
-        if (!props.isTabActive) {
-          setTerminalAlert(props.paneId, 'running')
-        }
-        } else if (wasProcessBusy) {
-          wasProcessBusy = false
-          triggerGitRefresh()
-          if (!props.isTabActive) {
-            setTerminalAlert(props.paneId, 'completed')
-          }
-          // Panggil handleCommandCompletion untuk cek durasi & notifikasi (fallback shell integration)
-          handleCommandCompletion()
-        }
-
-      // Jika Rust sysinfo mendeteksi CWD proses aktif (misal opencode, node, dsb),
-      // update direktori tab — hanya saat tidak ada child, karena loop Rust
-      // menimpa cwd shell dengan cwd child.
-      if (stats.cwd && stats.child_count === 0) {
-        updateTerminalCwd(props.paneId, stats.cwd)
-      }
-      // Jika mendeteksi subproses aktif (misal opencode, codex, vite, cargo), simpan ke lastCommand
-      if (
-        stats.child_count > 0 &&
-        stats.process_name &&
-        !['powershell.exe', 'cmd.exe', 'bash.exe', 'zsh', 'conhost.exe'].includes(stats.process_name.toLowerCase()) && ['bun', 'node', 'deno', 'python', 'python3', 'go', 'cargo', 'npm', 'pnpm', 'yarn', 'bunx', 'npx', 'pip', 'pip3', 'uv', 'java', 'dotnet', 'rustc'].indexOf(stats.process_name.toLowerCase().replace(/\.exe$/i, '')) === -1
-      ) {
-        const procClean = stats.process_name.replace(/\.exe$/i, '')
-        updateTerminalLastCommand(props.paneId, procClean)
-      }
+  if (isBusy) {
+    wasProcessBusy = true
+    if (!props.isTabActive) {
+      setTerminalAlert(props.paneId, 'running')
     }
-  } catch (e) {
-    // Silent
+  } else if (wasProcessBusy) {
+    wasProcessBusy = false
+    triggerGitRefresh()
+    if (!props.isTabActive) {
+      setTerminalAlert(props.paneId, 'completed')
+    }
+    // Panggil handleCommandCompletion untuk cek durasi & notifikasi (fallback shell integration)
+    handleCommandCompletion()
+  }
+
+  // Jika Rust sysinfo mendeteksi CWD proses aktif (misal opencode, node, dsb),
+  // update direktori tab — hanya saat tidak ada child, karena loop Rust
+  // menimpa cwd shell dengan cwd child.
+  if (stats.cwd && stats.child_count === 0) {
+    updateTerminalCwd(props.paneId, stats.cwd)
+  }
+  // Jika mendeteksi subproses aktif (misal opencode, codex, vite, cargo), simpan ke lastCommand
+  if (
+    stats.child_count > 0 &&
+    stats.process_name &&
+    !['powershell.exe', 'cmd.exe', 'bash.exe', 'zsh', 'conhost.exe'].includes(stats.process_name.toLowerCase()) && ['bun', 'node', 'deno', 'python', 'python3', 'go', 'cargo', 'npm', 'pnpm', 'yarn', 'bunx', 'npx', 'pip', 'pip3', 'uv', 'java', 'dotnet', 'rustc'].indexOf(stats.process_name.toLowerCase().replace(/\.exe$/i, '')) === -1
+  ) {
+    const procClean = stats.process_name.replace(/\.exe$/i, '')
+    updateTerminalLastCommand(props.paneId, procClean)
   }
 }
 
@@ -1300,7 +1439,15 @@ onMounted(() => {
     initTerminal()
   })
   if (isTauri.value) {
-    statsInterval = setInterval(fetchStats, 3000)
+    registerStatsConsumer(
+      {
+        paneId: props.paneId,
+        isActive: () => Boolean(props.isTabActive),
+        isReady: () => isPtyReady.value && !isPtyExited.value,
+        onStats: handleStatsUpdate
+      },
+      getAllPtyStats
+    )
   }
   if (typeof window !== 'undefined') {
     window.addEventListener(`terminal-action-${props.paneId}`, handleTerminalAction)
@@ -1310,34 +1457,34 @@ onMounted(() => {
   })
 })
 
-onBeforeUnmount(async () => {
-  if (cwdDebounceTimer) clearTimeout(cwdDebounceTimer)
-  if (bellTimer) clearTimeout(bellTimer)
-  if (initialCmdTimer) clearTimeout(initialCmdTimer)
+onBeforeUnmount(() => {
+  isUnmounted = true
+  if (cwdDebounceTimer) { clearTimeout(cwdDebounceTimer); cwdDebounceTimer = null }
+  if (bellTimer) { clearTimeout(bellTimer); bellTimer = null }
+  if (initialCmdTimer) { clearTimeout(initialCmdTimer); initialCmdTimer = null }
+  if (selectionCopyTimer) { clearTimeout(selectionCopyTimer); selectionCopyTimer = null }
   if (fitRafId !== null) {
     cancelAnimationFrame(fitRafId)
     fitRafId = null
   }
-  if (gitRefreshTimer) clearTimeout(gitRefreshTimer)
+  if (gitRefreshTimer) { clearTimeout(gitRefreshTimer); gitRefreshTimer = null }
   if (typeof window !== 'undefined') {
     window.removeEventListener(`terminal-action-${props.paneId}`, handleTerminalAction)
   }
   terminalContainer.value?.removeEventListener('wheel', handleWheelZoom)
-  if (statsInterval) clearInterval(statsInterval)
+  unregisterStatsConsumer(props.paneId)
   resizeObserver?.disconnect()
-  if (unlistenData) unlistenData()
-  if (unlistenExit) unlistenExit()
+  resizeObserver = null
+  cleanupPtyListeners()
   clearStatus(props.paneId)
-  ligaturesAddon?.dispose()
+  clearTerminalAlert(props.paneId)
+  try { ligaturesAddon?.dispose() } catch {}
   ligaturesAddon = null
-  try {
-    webglAddon?.dispose()
-  } catch {}
+  try { webglAddon?.dispose() } catch {}
   webglAddon = null
-  await killPty(props.paneId)
-  try {
-    term?.dispose()
-  } catch {}
+  try { term?.dispose() } catch {}
+  term = null
+  killPty(props.paneId).catch(() => {})
 })
 </script>
 
@@ -1373,22 +1520,24 @@ onBeforeUnmount(async () => {
             <Check class="w-3 h-3" />
           </button>
         </div>
-        <UiTooltip v-else text="Double-click to rename" side="bottom" class="flex-shrink-0">
-          <div
-            class="flex items-center gap-1.5 cursor-pointer"
-            @dblclick.stop="startRename"
-          >
-            <span class="font-medium text-foreground/90 tracking-wide">{{ title }}</span>
-            <UiTooltip text="Rename Pane" side="bottom">
-              <button
-                class="opacity-0 group-hover:opacity-100 hover:text-foreground text-muted-foreground p-0.5 rounded transition-opacity"
-                @click.stop="startRename"
-              >
-                <Pencil class="w-2.5 h-2.5" />
-              </button>
-            </UiTooltip>
-          </div>
-        </UiTooltip>
+        <div v-else class="flex items-center gap-1 flex-shrink-0">
+          <UiTooltip text="Double-click to rename" side="bottom" class="flex-shrink-0">
+            <span
+              class="font-medium text-foreground/90 tracking-wide cursor-pointer"
+              @dblclick.stop="startRename"
+            >
+              {{ title }}
+            </span>
+          </UiTooltip>
+          <UiTooltip text="Rename Pane" side="bottom" class="flex-shrink-0">
+            <button
+              class="opacity-0 group-hover:opacity-100 hover:text-foreground text-muted-foreground p-0.5 rounded transition-opacity"
+              @click.stop="startRename"
+            >
+              <Pencil class="w-2.5 h-2.5" />
+            </button>
+          </UiTooltip>
+        </div>
 
         <!-- Process Status Badge -->
         <div v-if="isTauri && paneStats" class="flex items-center gap-1.5 pl-1">
@@ -1668,4 +1817,4 @@ onBeforeUnmount(async () => {
       </div>
         </div>
   </div>
-</template>                                                                                                                                                                                                                                                                                                                             
+</template>

@@ -1,4 +1,5 @@
-import { disposeMonacoModel, disposeAllMonacoModels, updateMonacoModelContent } from '~/utils/monacoModelManager'
+import { disposeMonacoModel, updateMonacoModelContent } from '~/utils/monacoModelManager'
+import { enqueueWorkspaceConfigUpdate } from '~/composables/useProjectExplorer'
 
 export interface OpenFileItem {
   id: string
@@ -28,11 +29,26 @@ const EDITOR_SESSION_KEY = 'mytermin_editor_session_v2'
 
 let saveSessionTimer: ReturnType<typeof setTimeout> | null = null
 let saveProjectEditorSessionTimer: ReturnType<typeof setTimeout> | null = null
+let notificationTimer: ReturnType<typeof setTimeout> | null = null
 let scratchpadCounter = 1
 let lastReloadTime = 0
-const autoSaveTimers = new Map<string, any>()
-let blameTimer: any = null
+const autoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>()
+let blameTimer: ReturnType<typeof setTimeout> | null = null
+let blameRequestSeq = 0
 let isBlameWatcherRegistered = false
+
+const normalizeWinPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '')
+const normalizeWinPathLower = (p: string): string => normalizeWinPath(p).toLowerCase()
+const pathsEqual = (a?: string | null, b?: string | null): boolean => {
+  if (!a || !b) return false
+  return normalizeWinPathLower(a) === normalizeWinPathLower(b)
+}
+const isSameOrSubpath = (target: string, prefix: string): boolean => {
+  const normT = normalizeWinPathLower(target)
+  const normP = normalizeWinPathLower(prefix)
+  if (!normP) return false
+  return normT === normP || normT.startsWith(`${normP}/`)
+}
 
 export const useEditorStore = () => {
   const { activeWorkstationId, activeWorkstation } = useWorkspaceStore()
@@ -48,13 +64,25 @@ export const useEditorStore = () => {
   const lastFocusedPane = useState<'editor' | 'terminal'>('app-last-focused-pane', () => 'editor')
   const editorNotification = useState<string | null>('editor-notification', () => null)
   const unsavedConfirmFile = useState<OpenFileItem | null>('editor-unsaved-confirm-file', () => null)
-  const targetNavigatePosition = useState<{ line: number; col: number; timestamp: number } | null>(
+  const targetNavigatePosition = useState<{ line: number; col: number; filePath?: string; timestamp: number } | null>(
     'editor-navigate-pos',
     () => null
   )
   const { isTauri } = useTauriPty()
 
-  // Simpan state berkas editor ke .mytermin/workspace.json pada folder project
+  const showNotification = (message: string, durationMs = 2200) => {
+    editorNotification.value = message
+    if (notificationTimer) {
+      clearTimeout(notificationTimer)
+      notificationTimer = null
+    }
+    notificationTimer = setTimeout(() => {
+      editorNotification.value = null
+      notificationTimer = null
+    }, durationMs)
+  }
+
+  // Simpan state berkas editor ke .mytermin/workspace.json pada folder project (serialized queue)
   const saveProjectEditorSession = async (rootPath?: string) => {
     const root = rootPath || activeWorkstation.value?.folderPath
     if (!root || !isTauri.value || typeof window === 'undefined') return
@@ -65,7 +93,7 @@ export const useEditorStore = () => {
     const state = workstationEditors.value[wsId]
     if (!state) return
 
-    const normRoot = root.replace(/\\/g, '/').replace(/\/+$/, '')
+    const normRoot = normalizeWinPath(root)
     const normRootLower = normRoot.toLowerCase()
 
     // Filter berkas reguler (kecualikan diff & scratchpad)
@@ -93,40 +121,18 @@ export const useEditorStore = () => {
       secondaryPath = norm.toLowerCase().startsWith(`${normRootLower}/`) ? norm.slice(normRoot.length + 1) : secondaryItem.path
     }
 
-    try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const dirPath = `${root.replace(/[\\/]+$/, '')}\\.mytermin`
-      const configPath = `${dirPath}\\workspace.json`
-
-      try {
-        await invoke('create_dir', { path: dirPath })
-      } catch {
-        // Folder .mytermin sudah ada
-      }
-
-      let existingData: Record<string, any> = {}
-      try {
-        const raw = await invoke<string>('read_file_content', { path: configPath })
-        existingData = JSON.parse(raw)
-      } catch {
-        existingData = {}
-      }
-
-      existingData.editor = {
-        openFiles: filesToSave,
-        activePath,
-        secondaryPath,
-        isEditorPaneSplit: state.isEditorPaneSplit,
-        splitRatio: state.splitRatio
-      }
-
-      await invoke('save_file_content', {
-        path: configPath,
-        content: `${JSON.stringify(existingData, null, 2)}\n`
-      })
-    } catch (e) {
-      console.warn('Gagal menyimpan editor session ke .mytermin/workspace.json:', e)
+    const editorPayload = {
+      openFiles: filesToSave,
+      activePath,
+      secondaryPath,
+      isEditorPaneSplit: state.isEditorPaneSplit,
+      splitRatio: state.splitRatio
     }
+
+    await enqueueWorkspaceConfigUpdate(root, (existing) => ({
+      ...existing,
+      editor: editorPayload
+    }))
   }
 
   // Pulihkan state berkas editor dari .mytermin/workspace.json
@@ -185,8 +191,8 @@ export const useEditorStore = () => {
       const activeFullPath = resolveToFull(editorData.activePath)
       const secondaryFullPath = resolveToFull(editorData.secondaryPath)
 
-      const activeFound = restoredFiles.find((f) => f.path.replace(/\\/g, '/') === activeFullPath?.replace(/\\/g, '/'))
-      const secondaryFound = restoredFiles.find((f) => f.path.replace(/\\/g, '/') === secondaryFullPath?.replace(/\\/g, '/'))
+      const activeFound = restoredFiles.find((f) => pathsEqual(f.path, activeFullPath))
+      const secondaryFound = restoredFiles.find((f) => pathsEqual(f.path, secondaryFullPath))
 
       workstationEditors.value[wsId] = {
         openFiles: restoredFiles,
@@ -316,8 +322,8 @@ export const useEditorStore = () => {
           )
         ).filter((item): item is OpenFileItem => item !== null)
 
-        const activeFound = restoredFiles.find(f => f.path === entry.activePath)
-        const secondaryFound = restoredFiles.find(f => f.path === entry.secondaryPath)
+        const activeFound = restoredFiles.find(f => pathsEqual(f.path, entry.activePath))
+        const secondaryFound = restoredFiles.find(f => pathsEqual(f.path, entry.secondaryPath))
 
         workstationEditors.value[wsId] = {
           openFiles: restoredFiles,
@@ -437,7 +443,7 @@ export const useEditorStore = () => {
     lastFocusedPane.value = 'editor'
 
     // Cek apakah file sedang dibuka di tab editor reguler
-    const openRegular = openFiles.value.find(f => f.path === filePath && !f.isDiff)
+    const openRegular = openFiles.value.find(f => pathsEqual(f.path, filePath) && !f.isDiff)
     let currentContent = openRegular ? openRegular.content : ''
 
     if (!currentContent && isTauri.value) {
@@ -481,13 +487,13 @@ export const useEditorStore = () => {
 
   const openFileAtPosition = async (filePath: string, line: number, col = 1) => {
     await openFile(filePath)
-    targetNavigatePosition.value = { line, col, timestamp: Date.now() }
+    targetNavigatePosition.value = { line, col, filePath, timestamp: Date.now() }
   }
 
   const openFile = async (filePath: string) => {
     if (!filePath) return
     const filename = filePath.split(/[\\/]/).pop() || filePath
-    const existing = openFiles.value.find((f) => f.path === filePath)
+    const existing = openFiles.value.find((f) => !f.isDiff && pathsEqual(f.path, filePath))
 
     // Membuka file dari terminal (atau dari mana pun) harus memindahkan fokus
     // pane ke editor — kalau tidak, shortcut seperti Ctrl+W akan tetap
@@ -510,10 +516,7 @@ export const useEditorStore = () => {
         content = await invoke<string>('read_file_content', { path: filePath })
       } catch (e: any) {
         console.error('Failed to read file:', e)
-        editorNotification.value = `Gagal membaca file: ${e}`
-        setTimeout(() => {
-          editorNotification.value = null
-        }, 3000)
+        showNotification(`Gagal membaca file: ${e}`, 3000)
         return
       }
     } else {
@@ -564,10 +567,7 @@ export const useEditorStore = () => {
       secondaryFileId.value = newItem.id
     }
 
-    editorNotification.value = `File draf ${name} dibuat (tanpa disimpan)`
-    setTimeout(() => {
-      editorNotification.value = null
-    }, 2000)
+    showNotification(`File draf ${name} dibuat (tanpa disimpan)`, 2000)
 
     return newItem
   }
@@ -589,9 +589,11 @@ export const useEditorStore = () => {
       let anyUpdated = false
       await Promise.all(
         candidates.map(async (file) => {
+          const prevContent = file.content
           try {
             const diskContent = await invoke<string>('read_file_content', { path: file.path })
-            if (diskContent !== file.content) {
+            // Re-check dirty state AFTER async read agar tidak menimpa ketikan terbaru user
+            if (!file.isDirty && file.content === prevContent && diskContent !== file.content) {
               file.content = diskContent
               file.originalContent = diskContent
               updateMonacoModelContent(file.path, diskContent)
@@ -603,13 +605,35 @@ export const useEditorStore = () => {
         })
       )
       if (anyUpdated) {
-        editorNotification.value = 'File disinkronkan dengan disk'
-        setTimeout(() => {
-          editorNotification.value = null
-        }, 1800)
+        showNotification('File disinkronkan dengan disk', 1800)
       }
     } catch {
       // Silent
+    }
+  }
+
+  // Reload single file from disk hanya jika tab sedang terbuka dan bersih (tidak dirty)
+  const reloadFileIfClean = async (filePath: string): Promise<boolean> => {
+    if (!isTauri.value || !filePath) return false
+    const matching = openFiles.value.filter(
+      f => !f.isDirty && !f.isDiff && !f.isScratchpad && pathsEqual(f.path, filePath)
+    )
+    if (matching.length === 0) return false
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      const diskContent = await invoke<string>('read_file_content', { path: filePath })
+      let updated = false
+      for (const file of matching) {
+        if (!file.isDirty && diskContent !== file.content) {
+          file.content = diskContent
+          file.originalContent = diskContent
+          updateMonacoModelContent(file.path, diskContent)
+          updated = true
+        }
+      }
+      return updated
+    } catch {
+      return false
     }
   }
 
@@ -630,73 +654,81 @@ export const useEditorStore = () => {
       if (!ok) return
     }
 
+    const contentBeforeRead = file.content
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       const diskContent = await invoke<string>('read_file_content', { path: file.path })
+      // Guard jika user mengetik saat proses baca disk berlangsung
+      if (!force && file.isDirty && file.content !== contentBeforeRead) {
+        return
+      }
       file.content = diskContent
       file.originalContent = diskContent
       file.isDirty = false
       updateMonacoModelContent(file.path, diskContent)
-      editorNotification.value = `${file.name} dimuat ulang dari disk`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2000)
+      showNotification(`${file.name} dimuat ulang dari disk`, 2000)
     } catch (e: any) {
-      editorNotification.value = `Gagal memuat ulang: ${e?.message || e}`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2500)
+      showNotification(`Gagal memuat ulang: ${e?.message || e}`, 2500)
     }
   }
 
-  const saveFile = async (fileId?: string) => {
+  const saveFile = async (fileId?: string): Promise<boolean> => {
     const targetId = fileId || activeFileId.value
     const file = openFiles.value.find((f) => f.id === targetId)
-    if (!file) return
+    if (!file) return false
+
+    const pendingTimer = autoSaveTimers.get(file.id)
+    if (pendingTimer) {
+      clearTimeout(pendingTimer)
+      autoSaveTimers.delete(file.id)
+    }
 
     if (file.isScratchpad) {
       const { showAppPrompt } = useAppDialog()
-      const root = activeWorkstation.value.folderPath || ''
+      const root = activeWorkstation.value?.folderPath || ''
       const promptName = await showAppPrompt(
         'Simpan draf sebagai file permanen (nama file):',
+        file.name,
+        'nama-file.ts',
         'Simpan Draf ke Berkas',
-        file.name
+        'Simpan'
       )
-      if (!promptName || !promptName.trim()) return
+      if (!promptName || !promptName.trim()) return false
       const sep = root.includes('/') ? '/' : '\\'
-      const targetPath = root ? `${root.replace(/[\\/]+$/, '')}${sep}${promptName.trim()}` : promptName.trim()
+      const trimmedName = promptName.trim()
+      const targetPath = root ? `${root.replace(/[\\/]+$/, '')}${sep}${trimmedName}` : trimmedName
+      const savedContent = file.content
       if (isTauri.value) {
         try {
           const { invoke } = await import('@tauri-apps/api/core')
-          await invoke('save_file_content', { path: targetPath, content: file.content })
+          await invoke('save_file_content', { path: targetPath, content: savedContent })
         } catch (e: any) {
-          editorNotification.value = `Gagal menyimpan: ${e}`
-          return
+          showNotification(`Gagal menyimpan: ${e}`, 3000)
+          return false
         }
       }
+      const oldScratchPath = file.path
       file.path = targetPath
-      file.name = promptName.trim()
+      file.name = trimmedName
       file.isScratchpad = false
-      file.originalContent = file.content
-      file.isDirty = false
-      editorNotification.value = `${file.name} disimpan ke disk!`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2000)
+      file.originalContent = savedContent
+      file.isDirty = file.content !== savedContent
+      if (oldScratchPath && oldScratchPath !== targetPath) {
+        disposeMonacoModel(oldScratchPath)
+      }
+      showNotification(`${file.name} disimpan ke disk!`, 2000)
       saveEditorSession()
-      return
+      return true
     }
 
+    const savedContent = file.content
     if (isTauri.value) {
       try {
         const { invoke } = await import('@tauri-apps/api/core')
-        await invoke('save_file_content', { path: file.path, content: file.content })
-        file.originalContent = file.content
-        file.isDirty = false
-        editorNotification.value = `${file.name} disimpan!`
-        setTimeout(() => {
-          editorNotification.value = null
-        }, 2000)
+        await invoke('save_file_content', { path: file.path, content: savedContent })
+        file.originalContent = savedContent
+        file.isDirty = file.content !== savedContent
+        showNotification(`${file.name} disimpan!`, 2000)
 
         const { refreshGitStatus } = useProjectExplorer()
         await refreshGitStatus()
@@ -704,36 +736,36 @@ export const useEditorStore = () => {
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('mytermin-file-saved', { detail: { path: file.path } }))
         }
+        saveEditorSession()
+        return true
       } catch (e: any) {
         console.error('Failed to save file:', e)
-        editorNotification.value = `Gagal menyimpan file: ${e}`
-        setTimeout(() => {
-          editorNotification.value = null
-        }, 3000)
+        showNotification(`Gagal menyimpan file: ${e}`, 3000)
+        return false
       }
     } else {
-      file.originalContent = file.content
-      file.isDirty = false
-      editorNotification.value = `${file.name} disimpan!`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2000)
+      file.originalContent = savedContent
+      file.isDirty = file.content !== savedContent
+      showNotification(`${file.name} disimpan!`, 2000)
+      saveEditorSession()
+      return true
     }
-
-    saveEditorSession()
   }
 
   const saveAll = async () => {
     const dirtyFiles = openFiles.value.filter((f) => f.isDirty)
     if (dirtyFiles.length === 0) return
 
+    let succeeded = 0
     for (const f of dirtyFiles) {
-      await saveFile(f.id)
+      const ok = await saveFile(f.id)
+      if (ok) succeeded++
     }
-    editorNotification.value = `Semua file (${dirtyFiles.length}) disimpan!`
-    setTimeout(() => {
-      editorNotification.value = null
-    }, 2000)
+    if (succeeded === dirtyFiles.length) {
+      showNotification(`Semua file (${succeeded}) disimpan!`, 2000)
+    } else {
+      showNotification(`${succeeded} dari ${dirtyFiles.length} file berhasil disimpan`, 2500)
+    }
   }
 
   const handleFocusLoss = async () => {
@@ -769,7 +801,33 @@ export const useEditorStore = () => {
     }
   }
 
+  const disposeModelsIfUnused = (paths: string[]) => {
+    const uniquePaths = Array.from(new Set(paths.filter(Boolean)))
+    if (uniquePaths.length === 0) return
+    setTimeout(() => {
+      for (const path of uniquePaths) {
+        let stillOpen = false
+        for (const wsId of Object.keys(workstationEditors.value)) {
+          const ws = workstationEditors.value[wsId]
+          if (ws?.openFiles?.some(f => pathsEqual(f.path, path))) {
+            stillOpen = true
+            break
+          }
+        }
+        if (!stillOpen) {
+          disposeMonacoModel(path)
+        }
+      }
+    }, 50)
+  }
+
   const performClose = (fileId: string) => {
+    const pendingAutoSave = autoSaveTimers.get(fileId)
+    if (pendingAutoSave) {
+      clearTimeout(pendingAutoSave)
+      autoSaveTimers.delete(fileId)
+    }
+
     const idx = openFiles.value.findIndex((f) => f.id === fileId)
     if (idx !== -1) {
       const closedFile = openFiles.value[idx]
@@ -796,20 +854,7 @@ export const useEditorStore = () => {
 
       // Bersihkan model Monaco dari memory jika tidak dibuka di workstation lain
       if (closedFile?.path) {
-        const path = closedFile.path
-        setTimeout(() => {
-          let stillOpen = false
-          for (const wsId of Object.keys(workstationEditors.value)) {
-            const ws = workstationEditors.value[wsId]
-            if (ws?.openFiles?.some(f => f.path === path)) {
-              stillOpen = true
-              break
-            }
-          }
-          if (!stillOpen) {
-            disposeMonacoModel(path)
-          }
-        }, 50)
+        disposeModelsIfUnused([closedFile.path])
       }
     }
     saveEditorSession()
@@ -819,12 +864,55 @@ export const useEditorStore = () => {
     const file = openFiles.value.find((f) => f.id === fileId)
     if (!file) return
 
-    if (file.isDirty && !file.isScratchpad && !force && !isAutoSave.value) {
+    const { settings } = useSettingsStore()
+    const autoSaveMode = settings.value.editorAutoSave || (isAutoSave.value ? 'afterDelay' : 'off')
+    const autoSaveEnabled = autoSaveMode !== 'off'
+
+    if (file.isDirty && !file.isScratchpad && !force && !autoSaveEnabled) {
       unsavedConfirmFile.value = file
       return
     }
 
     performClose(fileId)
+  }
+
+  const closeFilesMatching = (pathPrefix: string) => {
+    if (!pathPrefix) return
+    const closedPaths: string[] = []
+
+    for (const state of Object.values(workstationEditors.value)) {
+      const toRemove = state.openFiles.filter(f => !f.isScratchpad && f.path && isSameOrSubpath(f.path, pathPrefix))
+      if (toRemove.length === 0) continue
+
+      const removeIds = new Set(toRemove.map(f => f.id))
+      for (const f of toRemove) {
+        const pending = autoSaveTimers.get(f.id)
+        if (pending) {
+          clearTimeout(pending)
+          autoSaveTimers.delete(f.id)
+        }
+        closedPaths.push(f.path)
+      }
+
+      state.openFiles = state.openFiles.filter(f => !removeIds.has(f.id))
+      if (state.openFiles.length === 0) {
+        state.activeFileId = null
+        state.secondaryFileId = null
+        state.isEditorPaneSplit = false
+      } else {
+        if (state.activeFileId && removeIds.has(state.activeFileId)) {
+          state.activeFileId = state.openFiles[0]?.id || null
+        }
+        if (state.secondaryFileId && removeIds.has(state.secondaryFileId)) {
+          state.secondaryFileId = state.activeFileId
+        }
+      }
+    }
+
+    if (closedPaths.length > 0) {
+      disposeModelsIfUnused(closedPaths)
+      saveEditorSession(true)
+    }
   }
 
   const reopenClosedTab = async () => {
@@ -853,8 +941,25 @@ export const useEditorStore = () => {
     }
   }
 
-  const closeOtherTabs = (keepFileId: string) => {
+  const confirmCloseDirtyTabs = async (tabs: OpenFileItem[], actionTitle: string): Promise<boolean> => {
+    const dirtyTabs = tabs.filter(f => f.isDirty && !f.isScratchpad)
+    if (dirtyTabs.length === 0) return true
+    const { showAppConfirm } = useAppDialog()
+    const names = dirtyTabs.slice(0, 3).map(f => f.name).join(', ')
+    const extra = dirtyTabs.length > 3 ? ` dan ${dirtyTabs.length - 3} lainnya` : ''
+    return await showAppConfirm(
+      `${dirtyTabs.length} tab memiliki perubahan yang belum disimpan (${names}${extra}). Tutup dan buang perubahan?`,
+      actionTitle,
+      'warning',
+      'Tutup Tanpa Simpan'
+    )
+  }
+
+  const closeOtherTabs = async (keepFileId: string) => {
     const toClose = openFiles.value.filter((f) => f.id !== keepFileId)
+    if (toClose.length === 0) return
+    const ok = await confirmCloseDirtyTabs(toClose, 'Tutup Tab Lainnya')
+    if (!ok) return
     for (const f of toClose) {
       performClose(f.id)
     }
@@ -864,24 +969,40 @@ export const useEditorStore = () => {
     saveEditorSession(true)
   }
 
-  const closeTabsToTheRight = (targetFileId: string) => {
+  const closeTabsToTheRight = async (targetFileId: string) => {
     const idx = openFiles.value.findIndex(f => f.id === targetFileId)
     if (idx === -1) return
     const toClose = openFiles.value.slice(idx + 1)
+    if (toClose.length === 0) return
+    const ok = await confirmCloseDirtyTabs(toClose, 'Tutup Tab ke Kanan')
+    if (!ok) return
     for (const f of toClose) {
       performClose(f.id)
     }
     saveEditorSession(true)
   }
 
-  const closeAllTabs = () => {
+  const closeAllTabs = async () => {
+    const toClose = [...openFiles.value]
+    if (toClose.length === 0) return
+    const ok = await confirmCloseDirtyTabs(toClose, 'Tutup Semua Tab')
+    if (!ok) return
+
+    const closedPaths: string[] = []
+    for (const f of toClose) {
+      const pending = autoSaveTimers.get(f.id)
+      if (pending) {
+        clearTimeout(pending)
+        autoSaveTimers.delete(f.id)
+      }
+      if (f.path) closedPaths.push(f.path)
+    }
+
     openFiles.value = []
     activeFileId.value = null
     secondaryFileId.value = null
     isEditorPaneSplit.value = false
-    setTimeout(() => {
-      disposeAllMonacoModels()
-    }, 50)
+    disposeModelsIfUnused(closedPaths)
     saveEditorSession(true)
   }
 
@@ -929,12 +1050,14 @@ export const useEditorStore = () => {
 
   const fetchLineBlame = () => {
     if (blameTimer) clearTimeout(blameTimer)
+    const seq = ++blameRequestSeq
     blameTimer = setTimeout(async () => {
+      if (seq !== blameRequestSeq) return
       if (!isTauri.value || !isEditorVisible.value || !activeFile.value || activeFile.value.isDiff || activeFile.value.isScratchpad) {
         activeLineBlame.value = null
         return
       }
-      const repoPath = activeWorkstation.value.folderPath
+      const repoPath = activeWorkstation.value?.folderPath
       const filePath = activeFile.value.path
       const line = editorCursorPos.value.line
       if (!repoPath || !filePath || line < 1) {
@@ -947,9 +1070,13 @@ export const useEditorStore = () => {
           'git_blame_line',
           { repoPath, filePath, line }
         )
-        activeLineBlame.value = blame
+        if (seq === blameRequestSeq) {
+          activeLineBlame.value = blame
+        }
       } catch {
-        activeLineBlame.value = null
+        if (seq === blameRequestSeq) {
+          activeLineBlame.value = null
+        }
       }
     }, 250)
   }
@@ -962,35 +1089,66 @@ export const useEditorStore = () => {
   }
 
   const updateFilePath = (oldPath: string, newPath: string) => {
-    const normOld = oldPath.replace(/\\/g, '/').replace(/\/+$/, '')
+    const normOld = normalizeWinPath(oldPath)
     const normOldLower = normOld.toLowerCase()
     const newName = newPath.split(/[\\/]/).pop() || newPath
+    const root = activeWorkstation.value?.folderPath ? normalizeWinPath(activeWorkstation.value.folderPath) : ''
+    const rootLower = root.toLowerCase()
+    const oldPathsToDispose = new Set<string>([oldPath])
+    let anyChanged = false
+
     for (const state of Object.values(workstationEditors.value)) {
       for (const f of state.openFiles) {
+        if (!f.path) continue
         const normF = f.path.replace(/\\/g, '/')
         const normFLower = normF.toLowerCase()
+        let updatedPath: string | null = null
+
         if (normFLower === normOldLower) {
-          f.path = newPath
-          f.name = newName
+          updatedPath = newPath
         } else if (normFLower.startsWith(`${normOldLower}/`)) {
           const sub = normF.slice(normOld.length)
           const sep = newPath.includes('/') ? '/' : '\\'
-          f.path = `${newPath.replace(/[\\/]+$/, '')}${sep}${sub.replace(/^\//, '').replace(/\//g, sep)}`
-          f.name = f.path.split(/[\\/]/).pop() || f.path
+          updatedPath = `${newPath.replace(/[\\/]+$/, '')}${sep}${sub.replace(/^\//, '').replace(/\//g, sep)}`
+        }
+
+        if (updatedPath) {
+          oldPathsToDispose.add(f.path)
+          f.path = updatedPath
+          const baseName = updatedPath.split(/[\\/]/).pop() || updatedPath
+          f.name = f.isDiff ? `${baseName} (Diff)` : baseName
+          if (f.isDiff) {
+            const normUpdated = updatedPath.replace(/\\/g, '/')
+            f.diffRelPath = (root && normUpdated.toLowerCase().startsWith(`${rootLower}/`))
+              ? normUpdated.slice(root.length + 1)
+              : baseName
+          }
+          anyChanged = true
         }
       }
+    }
+
+    for (const p of oldPathsToDispose) {
+      disposeMonacoModel(p)
+    }
+    if (anyChanged) {
+      saveEditorSession()
     }
   }
 
   const copyRelativePath = async (filePath: string) => {
-    const root = (activeWorkstation.value.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
+    const root = normalizeWinPath(activeWorkstation.value?.folderPath || '')
     const norm = filePath.replace(/\\/g, '/')
     const rel = (root && norm.toLowerCase().startsWith(`${root.toLowerCase()}/`))
       ? norm.substring(root.length + 1)
       : filePath
-    await navigator.clipboard.writeText(rel)
-    editorNotification.value = `Disalin: ${rel}`
-    setTimeout(() => { editorNotification.value = null }, 2000)
+    try {
+      await navigator.clipboard.writeText(rel)
+      showNotification(`Disalin: ${rel}`, 2000)
+    } catch (e) {
+      console.warn('Gagal menyalin path ke clipboard:', e)
+      showNotification('Gagal menyalin path ke clipboard', 2500)
+    }
   }
 
   return {
@@ -1011,12 +1169,14 @@ export const useEditorStore = () => {
     editorNotification,
     unsavedConfirmFile,
     targetNavigatePosition,
+    showNotification,
     initEditorSession,
     saveEditorSession,
     saveProjectEditorSession,
     restoreProjectEditorSession,
     removeWorkstationEditor,
     reloadOpenFilesFromDisk,
+    reloadFileIfClean,
     reloadFile,
     openFile,
     createScratchpadFile,
@@ -1028,6 +1188,7 @@ export const useEditorStore = () => {
     updateContent,
     toggleEditorPaneSplit,
     closeFile,
+    closeFilesMatching,
     reopenClosedTab,
     discardAndClose,
     saveAndClose,

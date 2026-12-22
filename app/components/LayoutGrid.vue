@@ -45,7 +45,7 @@ const {
   saveSession
 } = useWorkspaceStore()
 
-const { viewportMode, openFiles, lastFocusedPane } = useEditorStore()
+const { viewportMode, openFiles, lastFocusedPane, isTerminalVisible: isTerminalAreaVisible } = useEditorStore()
 const { pickFolder, setWorkstationFolder, recentProjects } = useProjectExplorer()
 const { statuses, formatDuration } = useShellIntegration()
 const { isShortcut } = useSettingsStore()
@@ -68,25 +68,33 @@ const registerPane = (termId: string, el: any) => {
 const searchTerminalBuffers = (query: string, caseSensitive = false) => {
   const results: { termId: string; title: string; line: number; text: string }[] = []
   for (const [termId, pane] of paneRefs.entries()) {
-    const term = terminals.value.find(t => t.id === termId)
+    let title = 'Terminal'
+    for (const ws of workstations.value) {
+      const match = ws.terminals.find(t => t.id === termId)
+      if (match) {
+        title = match.title
+        break
+      }
+    }
     const hits = pane?.searchInBuffer?.(query, caseSensitive, 20) || []
     for (const hit of hits) {
-      results.push({ termId, title: term?.title || 'Terminal', line: hit.line, text: hit.text })
+      results.push({ termId, title, line: hit.line, text: hit.text })
     }
   }
   return results
 }
 
 const jumpToBufferLine = (termId: string, line: number) => {
-  const pane = paneRefs.get(termId)
-  pane?.scrollToBufferLine?.(line)
+  const ownerWs = workstations.value.find(w => w.terminals.some(t => t.id === termId))
+  if (ownerWs && ownerWs.id !== activeWorkstationId.value) {
+    activeWorkstationId.value = ownerWs.id
+  }
   activeTerminalId.value = termId
+  nextTick(() => {
+    const pane = paneRefs.get(termId)
+    pane?.scrollToBufferLine?.(line)
+  })
 }
-
-onBeforeUnmount(() => {
-  paneRefs.clear()
-  window.removeEventListener('keydown', onGridShortcut, true)
-})
 
 // Shortcut level LayoutGrid: panel Tasks, unified search, dan run task.
 // Forwarding dari xterm sudah terjadi di attachCustomKeyEventHandler TerminalPane.
@@ -121,10 +129,6 @@ onMounted(() => {
   window.addEventListener('keydown', onGridShortcut, true)
 })
 
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onGridShortcut, true)
-})
-
 const editingTermId = ref<string | null>(null)
 const editingTitle = ref('')
 
@@ -134,6 +138,21 @@ const dragStartIndex = ref<number | null>(null)
 const currentDragIndex = ref<number | null>(null)
 const startX = ref(0)
 const hasMoved = ref(false)
+let dragResetTimer: ReturnType<typeof setTimeout> | null = null
+let activeTabDragMove: ((e: PointerEvent) => void) | null = null
+let activeTabDragUp: (() => void) | null = null
+
+const cleanupTabDragListeners = () => {
+  if (activeTabDragMove) {
+    window.removeEventListener('pointermove', activeTabDragMove)
+    activeTabDragMove = null
+  }
+  if (activeTabDragUp) {
+    window.removeEventListener('pointerup', activeTabDragUp)
+    window.removeEventListener('pointercancel', activeTabDragUp)
+    activeTabDragUp = null
+  }
+}
 
 const handleTabPointerDown = (e: PointerEvent, index: number, termId: string) => {
   if (e.button !== 0 || editingTermId.value === termId) return
@@ -142,10 +161,27 @@ const handleTabPointerDown = (e: PointerEvent, index: number, termId: string) =>
     return
   }
 
+  cleanupTabDragListeners()
+  if (dragResetTimer) {
+    clearTimeout(dragResetTimer)
+    dragResetTimer = null
+  }
+
   dragStartIndex.value = index
   currentDragIndex.value = index
   startX.value = e.clientX
   hasMoved.value = false
+
+  // Cache tab rects at drag start to avoid layout thrashing during pointermove
+  const cachedRects: { left: number; right: number; idx: number }[] = []
+  document.querySelectorAll<HTMLElement>('[data-term-tab-index]').forEach((el) => {
+    const rect = el.getBoundingClientRect()
+    cachedRects.push({
+      left: rect.left,
+      right: rect.right,
+      idx: Number(el.getAttribute('data-term-tab-index'))
+    })
+  })
 
   const handlePointerMove = (moveEvt: PointerEvent) => {
     const deltaX = Math.abs(moveEvt.clientX - startX.value)
@@ -156,25 +192,22 @@ const handleTabPointerDown = (e: PointerEvent, index: number, termId: string) =>
 
     if (!isDraggingTab.value) return
 
-    const tabElements = document.querySelectorAll<HTMLElement>('[data-term-tab-index]')
-    tabElements.forEach((el) => {
-      const rect = el.getBoundingClientRect()
-      const idx = Number(el.getAttribute('data-term-tab-index'))
-      if (moveEvt.clientX >= rect.left && moveEvt.clientX <= rect.right) {
-        if (currentDragIndex.value !== null && currentDragIndex.value !== idx) {
-          moveTerminalTab(currentDragIndex.value, idx)
-          currentDragIndex.value = idx
+    for (const slot of cachedRects) {
+      if (moveEvt.clientX >= slot.left && moveEvt.clientX <= slot.right) {
+        if (currentDragIndex.value !== null && currentDragIndex.value !== slot.idx) {
+          moveTerminalTab(currentDragIndex.value, slot.idx)
+          currentDragIndex.value = slot.idx
         }
+        break
       }
-    })
+    }
   }
 
   const handlePointerUp = () => {
-    window.removeEventListener('pointermove', handlePointerMove)
-    window.removeEventListener('pointerup', handlePointerUp)
-    window.removeEventListener('pointercancel', handlePointerUp)
-
-    setTimeout(() => {
+    cleanupTabDragListeners()
+    if (dragResetTimer) clearTimeout(dragResetTimer)
+    dragResetTimer = setTimeout(() => {
+      dragResetTimer = null
       isDraggingTab.value = false
       dragStartIndex.value = null
       currentDragIndex.value = null
@@ -182,6 +215,8 @@ const handleTabPointerDown = (e: PointerEvent, index: number, termId: string) =>
     }, 50)
   }
 
+  activeTabDragMove = handlePointerMove
+  activeTabDragUp = handlePointerUp
   window.addEventListener('pointermove', handlePointerMove)
   window.addEventListener('pointerup', handlePointerUp)
   window.addEventListener('pointercancel', handlePointerUp)
@@ -227,37 +262,77 @@ const isTerminalVisibleInGrid = (wsId: string, termId: string): boolean => {
 // Resizable Split for 2-Terminal View (split-h & split-v)
 // terminalSplitPercent berasal dari store (per-workstation), bukan ref lokal
 const isDraggingTerminalSplit = ref(false)
+let splitDragRafId: number | null = null
+let activeSplitMove: ((e: MouseEvent) => void) | null = null
+let activeSplitUp: (() => void) | null = null
+
+const cleanupSplitDragListeners = () => {
+  if (splitDragRafId !== null) {
+    cancelAnimationFrame(splitDragRafId)
+    splitDragRafId = null
+  }
+  if (activeSplitMove) {
+    window.removeEventListener('mousemove', activeSplitMove)
+    activeSplitMove = null
+  }
+  if (activeSplitUp) {
+    window.removeEventListener('mouseup', activeSplitUp)
+    activeSplitUp = null
+  }
+  isDraggingTerminalSplit.value = false
+}
 
 const startTerminalSplitDrag = (e: MouseEvent) => {
   e.preventDefault()
+  cleanupSplitDragListeners()
   isDraggingTerminalSplit.value = true
+
+  let lastClientX = e.clientX
+  let lastClientY = e.clientY
 
   const onMouseMove = (moveEvt: MouseEvent) => {
     if (!isDraggingTerminalSplit.value) return
-    const container = document.getElementById('terminal-grid-container')
-    if (!container) return
-    const rect = container.getBoundingClientRect()
-    if (currentLayout.value === 'split-h') {
-      const relX = moveEvt.clientX - rect.left
-      const percent = Math.min(Math.max((relX / rect.width) * 100, 15), 85)
-      terminalSplitPercent.value = Math.round(percent)
-    } else if (currentLayout.value === 'split-v') {
-      const relY = moveEvt.clientY - rect.top
-      const percent = Math.min(Math.max((relY / rect.height) * 100, 15), 85)
-      terminalSplitPercent.value = Math.round(percent)
-    }
+    lastClientX = moveEvt.clientX
+    lastClientY = moveEvt.clientY
+    if (splitDragRafId !== null) return
+    splitDragRafId = requestAnimationFrame(() => {
+      splitDragRafId = null
+      const container = document.getElementById('terminal-grid-container')
+      if (!container) return
+      const rect = container.getBoundingClientRect()
+      if (currentLayout.value === 'split-h' && rect.width > 0) {
+        const relX = lastClientX - rect.left
+        const percent = Math.min(Math.max((relX / rect.width) * 100, 15), 85)
+        terminalSplitPercent.value = Math.round(percent)
+      } else if (currentLayout.value === 'split-v' && rect.height > 0) {
+        const relY = lastClientY - rect.top
+        const percent = Math.min(Math.max((relY / rect.height) * 100, 15), 85)
+        terminalSplitPercent.value = Math.round(percent)
+      }
+    })
   }
 
   const onMouseUp = () => {
-    isDraggingTerminalSplit.value = false
-    window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
+    cleanupSplitDragListeners()
     saveSession(false)
   }
 
+  activeSplitMove = onMouseMove
+  activeSplitUp = onMouseUp
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
 }
+
+onBeforeUnmount(() => {
+  paneRefs.clear()
+  window.removeEventListener('keydown', onGridShortcut, true)
+  cleanupTabDragListeners()
+  cleanupSplitDragListeners()
+  if (dragResetTimer) {
+    clearTimeout(dragResetTimer)
+    dragResetTimer = null
+  }
+})
 
 const handleOpenProjectFolder = async (folderPath?: string) => {
   const folder = folderPath || (await pickFolder())
@@ -282,7 +357,6 @@ const emit = defineEmits<{
   (e: 'close', termId: string): void
   (e: 'open-presets'): void
   (e: 'contextmenu', payload: { x: number; y: number; hasSelection: boolean; selectionText?: string; paneId: string }): void
-  (e: 'unified-search', payload: { query: string; caseSensitive: boolean }): void
 }>()
 
 defineExpose({ searchTerminalBuffers, jumpToBufferLine, isTaskPanelOpen })
@@ -587,7 +661,7 @@ const gridClass = computed(() => {
         <UiTooltip text="Cari di semua Terminal & File (Ctrl+Shift+U)">
           <button
             class="p-1 rounded hover:bg-[#181924] text-muted-foreground hover:text-foreground transition-colors"
-            @click="emit('unified-search', { query: '', caseSensitive: false })"
+            @click="isUnifiedSearchOpen = true"
           >
             <Search class="w-3.5 h-3.5" />
           </button>
@@ -650,20 +724,16 @@ const gridClass = computed(() => {
           <!-- Terminal Pane Viewport -->
           <div
             v-show="isTerminalVisibleInGrid(item.wsId, item.term.id)"
-            :style="{
-              width: (currentLayout === 'split-h' && visibleCount === 2 && item.term.id === visibleTerminals[0]?.id)
-                ? `${terminalSplitPercent}%`
-                : (currentLayout === 'split-h' && visibleCount === 2)
-                ? `${100 - terminalSplitPercent}%`
-                : '100%',
-              height: (currentLayout === 'split-v' && visibleCount === 2 && item.term.id === visibleTerminals[0]?.id)
-                ? `${terminalSplitPercent}%`
-                : (currentLayout === 'split-v' && visibleCount === 2)
-                ? `${100 - terminalSplitPercent}%`
-                : '100%'
-            }"
+            :style="
+              (currentLayout === 'split-h' || currentLayout === 'split-v') && visibleCount === 2
+                ? {
+                    flex: `${item.term.id === visibleTerminals[0]?.id ? terminalSplitPercent : 100 - terminalSplitPercent} 1 0%`
+                  }
+                : undefined
+            "
             :class="[
-              'min-h-0 min-w-0 overflow-hidden flex-shrink-0 relative transition-none',
+              'min-h-0 min-w-0 overflow-hidden relative transition-none',
+              (currentLayout === 'split-h' || currentLayout === 'split-v') && visibleCount === 2 ? '' : 'w-full h-full',
               currentLayout === 'grid-2x2' && visibleCount === 3 && item.term.id === visibleTerminals[2]?.id ? 'col-span-2' : '',
               currentLayout === 'split-3' && visibleCount === 3 && item.term.id === visibleTerminals[0]?.id ? 'col-span-2' : ''
             ]"
@@ -678,7 +748,7 @@ const gridClass = computed(() => {
               :initial-command="item.term.initialCommand"
               :last-command="item.term.lastCommand"
               :is-active="activeWorkstationId === item.wsId && activeTerminalId === item.term.id"
-              :is-tab-active="isTerminalVisibleInGrid(item.wsId, item.term.id)"
+              :is-tab-active="isTerminalAreaVisible && isTerminalVisibleInGrid(item.wsId, item.term.id)"
               @focus="activeTerminalId = $event"
               @close="emit('close', $event)"
               @contextmenu="emit('contextmenu', $event)"

@@ -32,7 +32,7 @@ const emit = defineEmits<{
 }>()
 
 const { searchInFiles, replaceInFiles } = useProjectExplorer()
-const { openFileAtPosition } = useEditorStore()
+const { openFileAtPosition, reloadFileIfClean } = useEditorStore()
 const { activeWorkstation } = useWorkspaceStore()
 const { showAppAlert, showAppConfirm } = useAppDialog()
 
@@ -47,7 +47,18 @@ const results = ref<SearchResultItem[]>([])
 const selectedIndex = ref(0)
 const inputRef = ref<HTMLInputElement | null>(null)
 const listContainerRef = ref<HTMLElement | null>(null)
-let searchTimeout: any = null
+let searchTimeout: ReturnType<typeof setTimeout> | null = null
+let notificationTimeout: ReturnType<typeof setTimeout> | null = null
+let searchSeq = 0
+
+const showReplaceNotification = (msg: string, duration = 3000) => {
+  replaceNotification.value = msg
+  if (notificationTimeout) clearTimeout(notificationTimeout)
+  notificationTimeout = setTimeout(() => {
+    replaceNotification.value = null
+    notificationTimeout = null
+  }, duration)
+}
 
 const getFileIcon = (filename: string) => {
   const ext = filename.split('.').pop()?.toLowerCase() || ''
@@ -64,7 +75,8 @@ const getFileIcon = (filename: string) => {
 }
 
 const performSearch = async () => {
-  const q = searchQuery.value.trim()
+  const seq = ++searchSeq
+  const q = searchQuery.value
   if (!q) {
     results.value = []
     isSearching.value = false
@@ -73,10 +85,15 @@ const performSearch = async () => {
 
   isSearching.value = true
   try {
-    results.value = await searchInFiles(q, matchCase.value)
-    selectedIndex.value = 0
+    const res = await searchInFiles(q, matchCase.value)
+    if (seq === searchSeq) {
+      results.value = res
+      selectedIndex.value = 0
+    }
   } finally {
-    isSearching.value = false
+    if (seq === searchSeq) {
+      isSearching.value = false
+    }
   }
 }
 
@@ -92,7 +109,7 @@ watch(
 )
 
 watch([searchQuery, matchCase], () => {
-  clearTimeout(searchTimeout)
+  if (searchTimeout) clearTimeout(searchTimeout)
   searchTimeout = setTimeout(() => {
     performSearch()
   }, 200)
@@ -104,7 +121,7 @@ const handleSelect = (item: SearchResultItem) => {
 }
 
 const handleReplaceAll = async () => {
-  const q = searchQuery.value.trim()
+  const q = searchQuery.value
   if (!q || isReplacing.value || results.value.length === 0) return
 
   const confirmed = await showAppConfirm(
@@ -120,11 +137,9 @@ const handleReplaceAll = async () => {
     const targetPaths = Array.from(new Set(results.value.map(r => r.file_path)))
     const res = await replaceInFiles(q, replaceQuery.value, matchCase.value, targetPaths)
     if (res.success) {
-      replaceNotification.value = `Berhasil mengganti ${res.count || 0} teks!`
+      await Promise.all(targetPaths.map((p) => reloadFileIfClean(p)))
+      showReplaceNotification(`Berhasil mengganti ${res.count || 0} teks!`)
       await performSearch()
-      setTimeout(() => {
-        replaceNotification.value = null
-      }, 3000)
     } else {
       await showAppAlert(`Gagal replace: ${res.error}`, 'Kesalahan')
     }
@@ -134,7 +149,7 @@ const handleReplaceAll = async () => {
 }
 
 const handleReplaceCurrentFile = async () => {
-  const q = searchQuery.value.trim()
+  const q = searchQuery.value
   const currentItem = results.value[selectedIndex.value]
   if (!q || !currentItem || isReplacing.value) return
 
@@ -142,11 +157,9 @@ const handleReplaceCurrentFile = async () => {
   try {
     const res = await replaceInFiles(q, replaceQuery.value, matchCase.value, [currentItem.file_path])
     if (res.success) {
-      replaceNotification.value = `Berhasil mengganti ${res.count || 0} teks di ${currentItem.rel_path}!`
+      await reloadFileIfClean(currentItem.file_path)
+      showReplaceNotification(`Berhasil mengganti ${res.count || 0} teks di ${currentItem.rel_path}!`)
       await performSearch()
-      setTimeout(() => {
-        replaceNotification.value = null
-      }, 3000)
     } else {
       await showAppAlert(`Gagal replace: ${res.error}`, 'Kesalahan')
     }
@@ -172,6 +185,8 @@ const handleKeyDown = (e: KeyboardEvent) => {
     selectedIndex.value = (selectedIndex.value - 1 + results.value.length) % results.value.length
     scrollToSelected()
   } else if (e.key === 'Enter') {
+    const target = e.target as HTMLElement | null
+    if (target && target.getAttribute('data-role') === 'replace-input') return
     e.preventDefault()
     const selectedResult = results.value[selectedIndex.value]
     if (selectedResult) {
@@ -191,7 +206,14 @@ const scrollToSelected = () => {
 }
 
 onBeforeUnmount(() => {
-  clearTimeout(searchTimeout)
+  if (searchTimeout) {
+    clearTimeout(searchTimeout)
+    searchTimeout = null
+  }
+  if (notificationTimeout) {
+    clearTimeout(notificationTimeout)
+    notificationTimeout = null
+  }
 })
 </script>
 
@@ -205,6 +227,7 @@ onBeforeUnmount(() => {
       <div
         class="bg-[#12131a] border border-border w-full max-w-2xl rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[80vh] animate-in fade-in zoom-in-95 duration-100"
         @click.stop
+        @keydown="handleKeyDown"
       >
         <!-- Search & Replace Header -->
         <div class="flex flex-col border-b border-border bg-[#181924] p-3 space-y-2">
@@ -229,7 +252,6 @@ onBeforeUnmount(() => {
                 type="text"
                 placeholder="Cari teks di seluruh file project..."
                 class="flex-1 bg-transparent border-none outline-none text-xs text-foreground placeholder:text-muted-foreground font-mono"
-                @keydown="handleKeyDown"
               />
             </div>
 
@@ -265,10 +287,11 @@ onBeforeUnmount(() => {
               <Replace class="w-3.5 h-3.5 text-muted-foreground mr-2 flex-shrink-0" />
               <input
                 v-model="replaceQuery"
+                data-role="replace-input"
                 type="text"
                 placeholder="Ganti dengan..."
                 class="flex-1 bg-transparent border-none outline-none text-xs text-foreground placeholder:text-muted-foreground font-mono"
-                @keydown.enter="handleReplaceAll"
+                @keydown.enter.stop="handleReplaceAll"
               />
             </div>
 

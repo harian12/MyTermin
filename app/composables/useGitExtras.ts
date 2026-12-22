@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type { GitAheadBehind, GitStashEntry, GitWorktreeEntry } from '~/types/terminal'
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+let notificationTimer: ReturnType<typeof setTimeout> | null = null
 
 // Operasi Git yang belum tersedia di useProjectExplorer: fetch, ahead/behind,
 // stash, amend, cherry-pick, tag, dan worktree.
@@ -16,20 +17,34 @@ export const useGitExtras = () => {
 
   const root = () => activeWorkstation.value?.folderPath
 
-  const run = async <T>(fn: () => Promise<T>, successMsg?: string): Promise<T | null> => {
+  const notify = (msg: string, durationMs = 2200) => {
+    saveNotification.value = msg
+    if (notificationTimer) clearTimeout(notificationTimer)
+    notificationTimer = setTimeout(() => {
+      saveNotification.value = null
+      notificationTimer = null
+    }, durationMs)
+  }
+
+  const run = async <T>(
+    fn: () => Promise<T>,
+    successMsg?: string,
+    afterSuccess?: () => Promise<unknown>
+  ): Promise<T | null> => {
     if (!isTauri()) return null
     isBusy.value = true
     try {
       const result = await fn()
       if (successMsg) {
-        saveNotification.value = successMsg
-        setTimeout(() => (saveNotification.value = null), 2200)
+        notify(successMsg, 2200)
+      }
+      if (afterSuccess) {
+        await afterSuccess()
       }
       return result
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
-      saveNotification.value = `Git: ${message.split('\n')[0]}`
-      setTimeout(() => (saveNotification.value = null), 4000)
+      notify(`Git: ${message.split('\n')[0]}`, 4000)
       return null
     } finally {
       isBusy.value = false
@@ -39,11 +54,14 @@ export const useGitExtras = () => {
   const fetchAll = () => {
     const repo = root()
     if (!repo) return Promise.resolve(null)
-    return run(() => invoke<string>('git_fetch', { repoPath: repo }), 'Fetch selesai').then(async (res) => {
-      await refreshAheadBehind()
-      await refreshGitStatus()
-      return res
-    })
+    return run(
+      () => invoke<string>('git_fetch', { repoPath: repo }),
+      'Fetch selesai',
+      async () => {
+        await refreshAheadBehind()
+        await refreshGitStatus()
+      }
+    )
   }
 
   const refreshAheadBehind = async () => {
@@ -75,12 +93,12 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_stash_save', { repoPath: repo, message: message || null }),
-      'Perubahan disimpan ke stash'
-    ).then(async (res) => {
-      await refreshStashList()
-      await refreshGitStatus()
-      return res
-    })
+      'Perubahan disimpan ke stash',
+      async () => {
+        await refreshStashList()
+        await refreshGitStatus()
+      }
+    )
   }
 
   const stashApply = (selector: string, pop = false) => {
@@ -88,21 +106,22 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_stash_apply', { repoPath: repo, selector, pop }),
-      pop ? 'Stash di-pop' : 'Stash di-apply'
-    ).then(async (res) => {
-      await refreshStashList()
-      await refreshGitStatus()
-      return res
-    })
+      pop ? 'Stash di-pop' : 'Stash di-apply',
+      async () => {
+        await refreshStashList()
+        await refreshGitStatus()
+      }
+    )
   }
 
   const stashDrop = (selector: string) => {
     const repo = root()
     if (!repo) return Promise.resolve(null)
-    return run(() => invoke<string>('git_stash_drop', { repoPath: repo, selector }), 'Stash dihapus').then(
-      async (res) => {
+    return run(
+      () => invoke<string>('git_stash_drop', { repoPath: repo, selector }),
+      'Stash dihapus',
+      async () => {
         await refreshStashList()
-        return res
       }
     )
   }
@@ -118,12 +137,12 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_amend', { repoPath: repo, message: message || null }),
-      'Commit terakhir di-amend'
-    ).then(async (res) => {
-      await refreshAheadBehind()
-      await refreshGitStatus()
-      return res
-    })
+      'Commit terakhir di-amend',
+      async () => {
+        await refreshAheadBehind()
+        await refreshGitStatus()
+      }
+    )
   }
 
   const undoLastCommit = () => {
@@ -131,12 +150,12 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_reset_to_commit', { repoPath: repo, commitHash: 'HEAD~1', mode: 'soft' }),
-      'Commit terakhir dibatalkan (perubahan tersimpan di staging)'
-    ).then(async (res) => {
-      await refreshAheadBehind()
-      await refreshGitStatus()
-      return res
-    })
+      'Commit terakhir dibatalkan (perubahan tersimpan di staging)',
+      async () => {
+        await refreshAheadBehind()
+        await refreshGitStatus()
+      }
+    )
   }
 
   const cherryPick = (commitHash: string) => {
@@ -144,12 +163,12 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_cherry_pick', { repoPath: repo, commitHash }),
-      'Cherry-pick selesai'
-    ).then(async (res) => {
-      await refreshAheadBehind()
-      await refreshGitStatus()
-      return res
-    })
+      'Cherry-pick selesai',
+      async () => {
+        await refreshAheadBehind()
+        await refreshGitStatus()
+      }
+    )
   }
 
   const refreshTags = async () => {
@@ -169,11 +188,11 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_create_tag', { repoPath: repo, tagName: name, message: message || null }),
-      `Tag ${name} dibuat`
-    ).then(async (res) => {
-      await refreshTags()
-      return res
-    })
+      `Tag ${name} dibuat`,
+      async () => {
+        await refreshTags()
+      }
+    )
   }
 
   const refreshWorktrees = async () => {
@@ -193,12 +212,12 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_worktree_add', { repoPath: repo, path, branch, newBranch }),
-      `Worktree "${branch}" dibuat`
-    ).then(async (res) => {
-      await refreshWorktrees()
-      await refreshGitStatus()
-      return res
-    })
+      `Worktree "${branch}" dibuat`,
+      async () => {
+        await refreshWorktrees()
+        await refreshGitStatus()
+      }
+    )
   }
 
   const removeWorktree = (worktreePath: string, force = false) => {
@@ -206,12 +225,12 @@ export const useGitExtras = () => {
     if (!repo) return Promise.resolve(null)
     return run(
       () => invoke<string>('git_worktree_remove', { repoPath: repo, worktreePath, force }),
-      'Worktree dihapus'
-    ).then(async (res) => {
-      await refreshWorktrees()
-      await refreshGitStatus()
-      return res
-    })
+      'Worktree dihapus',
+      async () => {
+        await refreshWorktrees()
+        await refreshGitStatus()
+      }
+    )
   }
 
   return {

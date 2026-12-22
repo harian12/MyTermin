@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Sparkles, Download, RefreshCw, X, AlertCircle } from 'lucide-vue-next'
+import { Sparkles, Download, RefreshCw, AlertCircle } from 'lucide-vue-next'
 import { useUpdater } from '~/composables/useUpdater'
 
 interface Props {
@@ -79,9 +79,9 @@ const handleClose = () => {
       </div>
 
       <!-- Error message -->
-      <div v-if="updateStatus === 'error'" class="flex items-center gap-2 p-2.5 rounded-md bg-destructive/10 border border-destructive/20 text-xs text-destructive">
-        <AlertCircle class="w-4 h-4 shrink-0" />
-        <span class="truncate">{{ statusMessage }}</span>
+      <div v-if="updateStatus === 'error'" class="flex items-start gap-2 p-2.5 rounded-md bg-destructive/10 border border-destructive/20 text-xs text-destructive" :title="statusMessage">
+        <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+        <span class="break-words whitespace-pre-wrap min-w-0 flex-1">{{ statusMessage }}</span>
       </div>
     </div>
 

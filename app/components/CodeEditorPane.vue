@@ -64,6 +64,7 @@ const {
   lastFocusedPane,
   isEditorVisible,
   editorNotification,
+  showNotification,
   unsavedConfirmFile,
   saveFile,
   saveAll,
@@ -112,9 +113,9 @@ const breadcrumbPopover = ref<{
 const breadcrumbSegments = computed(() => {
   if (!activeFile.value || !activeFile.value.path) return []
   let basePath = activeWorkstation.value?.folderPath || ''
-  
-  let fullPath = activeFile.value.path.replace(/\\/g, '/')
-  basePath = basePath.replace(/\\/g, '/')
+
+  const fullPath = activeFile.value.path.replace(/\\/g, '/')
+  basePath = basePath.replace(/\\/g, '/').replace(/\/+$/, '')
 
   let relativePath = fullPath
   if (basePath && fullPath.toLowerCase().startsWith(`${basePath.toLowerCase()}/`)) {
@@ -123,9 +124,9 @@ const breadcrumbSegments = computed(() => {
     relativePath = ''
   }
 
-  const parts = relativePath.split('/')
+  const parts = relativePath.split('/').filter(Boolean)
   const segments = []
-  
+
   const rootName = basePath ? basePath.split('/').pop() || 'Project' : 'Project'
   segments.push({
     name: rootName,
@@ -135,8 +136,7 @@ const breadcrumbSegments = computed(() => {
 
   let currentPath = basePath
   for (let i = 0; i < parts.length; i++) {
-    const part = parts[i]
-    if (!part) continue
+    const part = parts[i]!
     currentPath += `/${part}`
     const isFolder = i < parts.length - 1
     segments.push({
@@ -200,11 +200,20 @@ const dragStartIndex = ref<number | null>(null)
 const currentDragIndex = ref<number | null>(null)
 const startX = ref(0)
 const hasMoved = ref(false)
+let activeTabPointerCleanup: (() => void) | null = null
+let activeTabResetTimer: ReturnType<typeof setTimeout> | null = null
+let activePaneSplitCleanup: (() => void) | null = null
+let copiedResetTimer: ReturnType<typeof setTimeout> | null = null
 
 const handleTabPointerDown = (e: PointerEvent, index: number, fileId: string) => {
   if (e.button !== 0) return
   const target = e.target as HTMLElement
   if (target.closest('button')) return
+
+  if (activeTabPointerCleanup) {
+    activeTabPointerCleanup()
+    activeTabPointerCleanup = null
+  }
 
   dragStartIndex.value = index
   currentDragIndex.value = index
@@ -233,18 +242,26 @@ const handleTabPointerDown = (e: PointerEvent, index: number, fileId: string) =>
     })
   }
 
-  const handlePointerUp = () => {
+  const cleanup = () => {
     window.removeEventListener('pointermove', handlePointerMove)
     window.removeEventListener('pointerup', handlePointerUp)
     window.removeEventListener('pointercancel', handlePointerUp)
-    setTimeout(() => {
+    activeTabPointerCleanup = null
+  }
+
+  const handlePointerUp = () => {
+    cleanup()
+    if (activeTabResetTimer) clearTimeout(activeTabResetTimer)
+    activeTabResetTimer = setTimeout(() => {
       isDraggingTab.value = false
       dragStartIndex.value = null
       currentDragIndex.value = null
       hasMoved.value = false
+      activeTabResetTimer = null
     }, 50)
   }
 
+  activeTabPointerCleanup = cleanup
   window.addEventListener('pointermove', handlePointerMove)
   window.addEventListener('pointerup', handlePointerUp)
   window.addEventListener('pointercancel', handlePointerUp)
@@ -288,6 +305,11 @@ const startPaneSplitDrag = (e: MouseEvent) => {
   e.preventDefault()
   isDraggingPaneSplit.value = true
 
+  if (activePaneSplitCleanup) {
+    activePaneSplitCleanup()
+    activePaneSplitCleanup = null
+  }
+
   const onMouseMove = (moveEvt: MouseEvent) => {
     if (!isDraggingPaneSplit.value) return
     const container = document.getElementById('split-editor-container')
@@ -298,12 +320,18 @@ const startPaneSplitDrag = (e: MouseEvent) => {
     splitEditorRatio.value = Math.round(percent)
   }
 
-  const onMouseUp = () => {
+  const cleanup = () => {
     isDraggingPaneSplit.value = false
     window.removeEventListener('mousemove', onMouseMove)
     window.removeEventListener('mouseup', onMouseUp)
+    activePaneSplitCleanup = null
   }
 
+  const onMouseUp = () => {
+    cleanup()
+  }
+
+  activePaneSplitCleanup = cleanup
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
 }
@@ -383,14 +411,30 @@ onMounted(() => {
   window.addEventListener('click', closeTabContextMenu)
   window.addEventListener('click', closeBreadcrumbMenu)
   window.addEventListener('blur', onWindowBlur)
-  window.addEventListener('keydown', handleDiffKeydown, true)
+  window.addEventListener('keydown', handleDiffKeydown)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeTabContextMenu)
   window.removeEventListener('click', closeBreadcrumbMenu)
   window.removeEventListener('blur', onWindowBlur)
-  window.removeEventListener('keydown', handleDiffKeydown, true)
+  window.removeEventListener('keydown', handleDiffKeydown)
+  if (activeTabPointerCleanup) {
+    activeTabPointerCleanup()
+    activeTabPointerCleanup = null
+  }
+  if (activeTabResetTimer) {
+    clearTimeout(activeTabResetTimer)
+    activeTabResetTimer = null
+  }
+  if (activePaneSplitCleanup) {
+    activePaneSplitCleanup()
+    activePaneSplitCleanup = null
+  }
+  if (copiedResetTimer) {
+    clearTimeout(copiedResetTimer)
+    copiedResetTimer = null
+  }
 })
 
 const getFileIcon = (filename: string) => {
@@ -418,14 +462,12 @@ const handleResolveConflicts = (choice: 'current' | 'incoming' | 'both') => {
   const resolved = resolveAllConflicts(activeFile.value.content, choice)
   updateContent(activeFile.value.id, resolved)
   const label = choice === 'current' ? 'Accept Current' : choice === 'incoming' ? 'Accept Incoming' : 'Accept Both'
-  editorNotification.value = `Konflik merge diselesaikan (${label})`
-  setTimeout(() => {
-    editorNotification.value = null
-  }, 2500)
+  showNotification(`Konflik merge diselesaikan (${label})`, 2500)
 }
 
 // Git Diff Review Logic
 const isReviewProcessing = ref(false)
+const normalizeRelPath = (p: string) => p.replace(/\\/g, '/').toLowerCase()
 
 const allDiffFiles = computed(() => {
   const overview = gitOverview.value
@@ -433,8 +475,9 @@ const allDiffFiles = computed(() => {
   const files: string[] = []
   const seen = new Set<string>()
   for (const item of [...overview.unstaged, ...overview.untracked, ...overview.staged]) {
-    if (!seen.has(item.path)) {
-      seen.add(item.path)
+    const key = normalizeRelPath(item.path)
+    if (!seen.has(key)) {
+      seen.add(key)
       files.push(item.path)
     }
   }
@@ -454,25 +497,24 @@ const activeDiffRelPath = computed(() => {
 
 const activeDiffStatus = computed(() => {
   if (!activeFile.value?.isDiff) return null
-  const rel = activeDiffRelPath.value
+  const relKey = normalizeRelPath(activeDiffRelPath.value)
   const overview = gitOverview.value
   if (!overview) return null
-  const normalize = (p: string) => p.replace(/\\/g, '/')
-  const staged = overview.staged.find(f => normalize(f.path) === normalize(rel))
-  if (staged) return { type: 'staged', status: staged.status || 'M' }
-  const unstaged = overview.unstaged.find(f => normalize(f.path) === normalize(rel))
-  if (unstaged) return { type: 'unstaged', status: unstaged.status || 'M' }
-  const untracked = overview.untracked.find(f => normalize(f.path) === normalize(rel))
+  const unstaged = overview.unstaged.find(f => normalizeRelPath(f.path) === relKey)
+  const untracked = overview.untracked.find(f => normalizeRelPath(f.path) === relKey)
+  const staged = overview.staged.find(f => normalizeRelPath(f.path) === relKey)
+  // Jika ada perubahan unstaged sekaligus staged (MM), tampilkan sebagai unstaged agar masih bisa direview
+  if (unstaged) return { type: 'unstaged', status: staged ? `${staged.status || 'M'}${unstaged.status || 'M'}` : (unstaged.status || 'M') }
   if (untracked) return { type: 'untracked', status: 'U' }
+  if (staged) return { type: 'staged', status: staged.status || 'M' }
   return { type: 'modified', status: 'M' }
 })
 
 const diffFileIndex = computed(() => {
-  const rel = activeDiffRelPath.value
+  const relKey = normalizeRelPath(activeDiffRelPath.value)
   const all = allDiffFiles.value
-  if (!rel || all.length === 0) return { current: 1, total: 1 }
-  const normalize = (p: string) => p.replace(/\\/g, '/')
-  const idx = all.findIndex(p => normalize(p) === normalize(rel))
+  if (!relKey || all.length === 0) return { current: 1, total: 1 }
+  const idx = all.findIndex(p => normalizeRelPath(p) === relKey)
   return {
     current: idx >= 0 ? idx + 1 : 1,
     total: all.length
@@ -480,21 +522,19 @@ const diffFileIndex = computed(() => {
 })
 
 const prevDiffFile = computed(() => {
-  const rel = activeDiffRelPath.value
+  const relKey = normalizeRelPath(activeDiffRelPath.value)
   const all = allDiffFiles.value
-  if (!rel || all.length <= 1) return null
-  const normalize = (p: string) => p.replace(/\\/g, '/')
-  const idx = all.findIndex(p => normalize(p) === normalize(rel))
+  if (!relKey || all.length <= 1) return null
+  const idx = all.findIndex(p => normalizeRelPath(p) === relKey)
   if (idx > 0) return all[idx - 1]
   return null
 })
 
 const nextDiffFile = computed(() => {
-  const rel = activeDiffRelPath.value
+  const relKey = normalizeRelPath(activeDiffRelPath.value)
   const all = allDiffFiles.value
-  if (!rel || all.length <= 1) return null
-  const normalize = (p: string) => p.replace(/\\/g, '/')
-  const idx = all.findIndex(p => normalize(p) === normalize(rel))
+  if (!relKey || all.length <= 1) return null
+  const idx = all.findIndex(p => normalizeRelPath(p) === relKey)
   if (idx >= 0 && idx < all.length - 1) return all[idx + 1]
   return null
 })
@@ -528,8 +568,17 @@ const openDiffForRelativePath = async (relPath: string) => {
   const root = activeWorkstation.value?.folderPath
   if (!root) return
   const fullPath = `${root.replace(/[\\/]+$/, '')}/${relPath.replace(/^[\\/]+/, '')}`.replace(/\//g, '\\')
-  const indexContent = await getFileIndex(relPath)
-  await openGitDiffTab(fullPath, relPath, indexContent)
+  const relKey = normalizeRelPath(relPath)
+  const overview = gitOverview.value
+  const isStagedOnly = Boolean(
+    overview &&
+    overview.staged.some(f => normalizeRelPath(f.path) === relKey) &&
+    !overview.unstaged.some(f => normalizeRelPath(f.path) === relKey) &&
+    !overview.untracked.some(f => normalizeRelPath(f.path) === relKey)
+  )
+  // File yang hanya staged harus dibandingkan dengan HEAD, bukan index
+  const baseContent = isStagedOnly ? await getFileHead(relPath) : await getFileIndex(relPath)
+  await openGitDiffTab(fullPath, relPath, baseContent)
 }
 
 const handlePrevDiff = async () => {
@@ -545,6 +594,7 @@ const handleNextDiff = async () => {
 }
 
 const handleApproveDiff = async () => {
+  if (activeDiffStatus.value?.type === 'staged') return
   const rel = activeDiffRelPath.value
   if (!rel || isReviewProcessing.value) return
   isReviewProcessing.value = true
@@ -554,10 +604,7 @@ const handleApproveDiff = async () => {
     }
     const success = await stageFile(rel)
     if (success) {
-      editorNotification.value = `Perubahan disetujui (Staged): ${rel}`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2500)
+      showNotification(`Perubahan disetujui (Staged): ${rel}`, 2500)
       await refreshGitStatus()
     }
   } finally {
@@ -566,7 +613,9 @@ const handleApproveDiff = async () => {
 }
 
 const handleApproveAndNext = async () => {
+  if (activeDiffStatus.value?.type === 'staged') return
   const rel = activeDiffRelPath.value
+  const currentTabId = activeFile.value?.id
   if (!rel || isReviewProcessing.value) return
   isReviewProcessing.value = true
   try {
@@ -575,24 +624,18 @@ const handleApproveAndNext = async () => {
     }
     const success = await stageFile(rel)
     if (success) {
-      const normalize = (p: string) => p.replace(/\\/g, '/')
-      const remaining = unreviewedDiffFiles.value.filter(p => normalize(p) !== normalize(rel))
+      const relKey = normalizeRelPath(rel)
+      const remaining = unreviewedDiffFiles.value.filter(p => normalizeRelPath(p) !== relKey)
       const nextFile = remaining[0] || nextDiffFile.value
 
       if (nextFile) {
-        editorNotification.value = `Disetujui: ${rel}. Beralih ke file berikutnya.`
+        showNotification(`Disetujui: ${rel}. Beralih ke file berikutnya.`, 2500)
         await openDiffForRelativePath(nextFile)
+        if (currentTabId && activeFile.value?.id !== currentTabId) {
+          closeFile(currentTabId)
+        }
       } else {
-        editorNotification.value = `Semua perubahan telah disetujui (All Staged)!`
-      }
-
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2500)
-
-      const currentTabId = activeFile.value?.id
-      if (currentTabId && nextFile) {
-        closeFile(currentTabId)
+        showNotification(`Semua perubahan telah disetujui (All Staged)!`, 2500)
       }
 
       await refreshGitStatus()
@@ -603,24 +646,22 @@ const handleApproveAndNext = async () => {
 }
 
 const handleRejectDiff = async () => {
+  if (activeDiffStatus.value?.type === 'staged') return
   const rel = activeDiffRelPath.value
+  const currentTabId = activeFile.value?.id
   if (!rel || isReviewProcessing.value) return
   isReviewProcessing.value = true
   try {
     const isUntracked = activeDiffStatus.value?.type === 'untracked'
     const success = await discardFile(rel, isUntracked)
     if (success) {
-      editorNotification.value = `Perubahan ditolak (Discarded): ${rel}`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2500)
-      const currentTabId = activeFile.value?.id
+      showNotification(`Perubahan ditolak (Discarded): ${rel}`, 2500)
       const next = nextDiffFile.value
       if (next) {
         await openDiffForRelativePath(next)
       }
       if (currentTabId) {
-        closeFile(currentTabId)
+        closeFile(currentTabId, true)
       }
       await refreshGitStatus()
     }
@@ -636,10 +677,7 @@ const handleUnstageDiff = async () => {
   try {
     const success = await unstageFile(rel)
     if (success) {
-      editorNotification.value = `Approval dibatalkan (Unstaged): ${rel}`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2500)
+      showNotification(`Approval dibatalkan (Unstaged): ${rel}`, 2500)
       await refreshGitStatus()
     }
   } finally {
@@ -687,19 +725,17 @@ const goToNextHunk = () => {
 
 const handleStageHunk = async (change: DetailedLineRangeMapping) => {
   const rel = activeDiffRelPath.value
-  if (!rel || !activeFile.value || isReviewProcessing.value) return
+  const targetFile = activeFile.value
+  if (!rel || !targetFile || activeDiffStatus.value?.type === 'staged' || isReviewProcessing.value) return
   isReviewProcessing.value = true
   try {
-    const orig = activeFile.value.diffOriginalContent || ''
-    const mod = activeFile.value.content || ''
+    const orig = targetFile.diffOriginalContent || ''
+    const mod = targetFile.content || ''
     const newOrig = applyChangeToOriginal(orig, change, mod)
     const success = await stageContent(rel, newOrig)
     if (success) {
-      activeFile.value.diffOriginalContent = newOrig
-      editorNotification.value = `Hunk disetujui (Staged): ${rel}`
-      setTimeout(() => {
-        editorNotification.value = null
-      }, 2000)
+      targetFile.diffOriginalContent = newOrig
+      showNotification(`Hunk disetujui (Staged): ${rel}`, 2000)
       await refreshGitStatus()
     }
   } finally {
@@ -709,18 +745,16 @@ const handleStageHunk = async (change: DetailedLineRangeMapping) => {
 
 const handleDiscardHunk = async (change: DetailedLineRangeMapping) => {
   const rel = activeDiffRelPath.value
-  if (!rel || !activeFile.value || isReviewProcessing.value) return
+  const targetFile = activeFile.value
+  if (!rel || !targetFile || activeDiffStatus.value?.type === 'staged' || isReviewProcessing.value) return
   isReviewProcessing.value = true
   try {
-    const orig = activeFile.value.diffOriginalContent || ''
-    const mod = activeFile.value.content || ''
+    const orig = targetFile.diffOriginalContent || ''
+    const mod = targetFile.content || ''
     const newMod = discardChangeFromModified(mod, change, orig)
-    updateContent(activeFile.value.id, newMod)
-    await saveFile()
-    editorNotification.value = `Hunk dibatalkan (Reverted): ${rel}`
-    setTimeout(() => {
-      editorNotification.value = null
-    }, 2000)
+    updateContent(targetFile.id, newMod)
+    await saveFile(targetFile.id)
+    showNotification(`Hunk dibatalkan (Reverted): ${rel}`, 2000)
     await refreshGitStatus()
   } finally {
     isReviewProcessing.value = false
@@ -750,11 +784,21 @@ watch(
 )
 
 const handleDiffKeydown = (e: KeyboardEvent) => {
-  if (!activeFile.value?.isDiff) return
+  if (!activeFile.value?.isDiff || lastFocusedPane.value !== 'editor') return
 
   const target = e.target as HTMLElement | null
-  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') && !target.closest('.monaco-diff-editor')) {
-    return
+  // Jangan mencuri shortcut dari terminal, modal/dialog, atau input luar editor diff
+  if (target) {
+    if (target.closest('.xterm') || target.closest('[role="dialog"]') || target.closest('.z-\\[100\\]')) {
+      return
+    }
+    if ((target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') && !target.closest('.monaco-diff-editor')) {
+      return
+    }
+    const paneEl = document.getElementById('code-editor-pane')
+    if (paneEl && !paneEl.contains(target) && target !== document.body) {
+      return
+    }
   }
 
   // Ctrl+Enter or Cmd+Enter: Approve & Next
@@ -851,11 +895,17 @@ const lineCount = computed(() => {
 
 const copyAllCode = async () => {
   if (!activeFile.value?.content) return
-  await navigator.clipboard.writeText(activeFile.value.content)
-  isCopied.value = true
-  setTimeout(() => {
-    isCopied.value = false
-  }, 1500)
+  try {
+    await navigator.clipboard.writeText(activeFile.value.content)
+    isCopied.value = true
+    if (copiedResetTimer) clearTimeout(copiedResetTimer)
+    copiedResetTimer = setTimeout(() => {
+      isCopied.value = false
+      copiedResetTimer = null
+    }, 1500)
+  } catch (err) {
+    showNotification('Gagal menyalin isi file ke clipboard', 2500)
+  }
 }
 
 const handleFormat = async () => {
@@ -866,18 +916,15 @@ const handleFormat = async () => {
     const res = await formatCode(activeFile.value.content, activeFile.value.path)
     if (res.success && res.formatted !== undefined) {
       updateContent(activeFile.value.id, res.formatted)
-      editorNotification.value = 'Kode diformat dengan Prettier'
+      showNotification('Kode diformat dengan Prettier', 2500)
     } else {
       monacoRef.value?.format()
-      editorNotification.value = res.error ? `Format: ${res.error}` : 'Format dengan Monaco'
+      showNotification(res.error ? `Format: ${res.error}` : 'Format dengan Monaco', 2500)
     }
   } catch (err: any) {
     monacoRef.value?.format()
   } finally {
     isFormatting.value = false
-    setTimeout(() => {
-      editorNotification.value = null
-    }, 2500)
   }
 }
 
@@ -903,15 +950,9 @@ const handleRestartTs = async () => {
       activeFile.value?.path,
       activeFile.value?.content
     )
-    editorNotification.value = res.message
-    setTimeout(() => {
-      editorNotification.value = null
-    }, 4500)
+    showNotification(res.message, 4500)
   } catch (err: any) {
-    editorNotification.value = `Gagal me-restart TS Server: ${err?.message || err}`
-    setTimeout(() => {
-      editorNotification.value = null
-    }, 4000)
+    showNotification(`Gagal me-restart TS Server: ${err?.message || err}`, 4000)
   } finally {
     isTsRestarting.value = false
   }
@@ -924,7 +965,10 @@ const toggleFullscreenEditor = () => {
     viewportMode.value = 'editor-full'
   }
 }
-const handleEditorPaneFocus = () => {
+const handleEditorPaneClick = () => {
+  lastFocusedPane.value = 'editor'
+}
+const handleEditorPaneFocusIn = () => {
   lastFocusedPane.value = 'editor'
   reloadOpenFilesFromDisk()
 }
@@ -935,8 +979,8 @@ const handleEditorPaneFocus = () => {
     v-if="isEditorVisible"
     id="code-editor-pane"
     class="flex flex-col h-full w-full bg-[#12131a] border-r border-border/80 select-none overflow-hidden relative"
-    @click="handleEditorPaneFocus"
-    @focusin="handleEditorPaneFocus"
+    @click="handleEditorPaneClick"
+    @focusin="handleEditorPaneFocusIn"
   >
     <!-- Top Tabs Bar for Open Files -->
     <div class="flex items-center justify-between h-9 bg-[#0d0e14] border-b border-border px-1">

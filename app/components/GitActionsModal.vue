@@ -52,10 +52,12 @@ const {
   activeBranchFilter,
   dataSource,
   runningCount,
+  autoRefreshEnabled,
   isPollingActive,
   isSyncingLive,
   pollCountdown,
   lastSyncTime,
+  resetRepoState,
   detectRepo,
   fetchRuns,
   selectRun,
@@ -82,6 +84,15 @@ const successCount = computed(() => runs.value.filter((r) => r.conclusion === 's
 const failureCount = computed(() => runs.value.filter((r) => r.conclusion === 'failure').length)
 
 watch(
+  () => (activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(),
+  (nextRepo, prevRepo) => {
+    if (nextRepo === prevRepo) return
+    expandedJobs.value = {}
+    resetRepoState()
+  }
+)
+
+watch(
   () => props.open,
   async (isOpen) => {
     if (isOpen) {
@@ -91,23 +102,22 @@ watch(
         activeBranchFilter.value = 'all'
       }
       await fetchRuns(activeBranchFilter.value)
-      if (selectedRun.value) {
-        await selectRun(selectedRun.value)
-      }
-      if (isPollingActive.value) {
+      if (autoRefreshEnabled.value) {
         startPolling(6)
       }
     } else {
       stopPolling()
     }
-  }
+  },
+  { immediate: true }
 )
 
 const toggleLivePolling = () => {
-  if (isPollingActive.value) {
-    stopPolling()
-  } else {
+  autoRefreshEnabled.value = !autoRefreshEnabled.value
+  if (autoRefreshEnabled.value) {
     startPolling(6)
+  } else {
+    stopPolling()
   }
 }
 
@@ -119,18 +129,12 @@ const handleBranchChange = async (event: Event) => {
   const target = event.target as HTMLSelectElement
   activeBranchFilter.value = target.value
   await fetchRuns(activeBranchFilter.value)
-  if (selectedRun.value) {
-    await selectRun(selectedRun.value)
-  }
 }
 
 const handleRefresh = async () => {
   isSyncingLive.value = true
   try {
     await fetchRuns(activeBranchFilter.value)
-    if (selectedRun.value) {
-      await selectRun(selectedRun.value, false)
-    }
     const now = new Date()
     lastSyncTime.value = now.toLocaleTimeString(undefined, {
       hour: '2-digit',
@@ -225,11 +229,12 @@ const handleRerun = async () => {
     'Jalankan Ulang'
   )
   if (!confirmed) return
-  const ok = await rerunRun(selectedRun.value.id)
-  if (ok) {
+  const res = await rerunRun(selectedRun.value.id)
+  if (res.ok) {
     await showAppAlert(`Permintaan re-run berhasil dikirim ke ${isGitLab ? 'GitLab' : 'GitHub'}.`, 'CI/CD Pipelines')
   } else {
-    await showAppAlert(`Gagal mengirim re-run. Pastikan token ${isGitLab ? 'GitLab' : 'GitHub'} memiliki izin write atau login di CLI.`, 'Error')
+    const detail = res.error ? `\n\nDetail: ${res.error}` : ''
+    await showAppAlert(`Gagal mengirim re-run.${detail}`, 'Error')
   }
 }
 
@@ -243,11 +248,12 @@ const handleCancel = async () => {
     'Batalkan Run'
   )
   if (!confirmed) return
-  const ok = await cancelRun(selectedRun.value.id)
-  if (ok) {
+  const res = await cancelRun(selectedRun.value.id)
+  if (res.ok) {
     await showAppAlert(`Permintaan pembatalan ${isGitLab ? 'pipeline' : 'workflow'} berhasil dikirim.`, 'CI/CD Pipelines')
   } else {
-    await showAppAlert('Gagal membatalkan run.', 'Error')
+    const detail = res.error ? `\n\nDetail: ${res.error}` : ''
+    await showAppAlert(`Gagal membatalkan run.${detail}`, 'Error')
   }
 }
 </script>
@@ -354,10 +360,10 @@ const handleCancel = async () => {
               <button
                 type="button"
                 class="p-0.5 ml-0.5 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-                :title="isPollingActive ? 'Klik untuk jeda (pause) auto-refresh' : 'Klik untuk aktifkan auto-refresh'"
+                :title="autoRefreshEnabled ? 'Klik untuk jeda (pause) auto-refresh' : 'Klik untuk aktifkan auto-refresh'"
                 @click="toggleLivePolling"
               >
-                <Pause v-if="isPollingActive" class="w-3 h-3 text-emerald-400 hover:text-emerald-300" />
+                <Pause v-if="autoRefreshEnabled" class="w-3 h-3 text-emerald-400 hover:text-emerald-300" />
                 <Play v-else class="w-3 h-3 text-muted-foreground hover:text-foreground" />
               </button>
             </div>
@@ -444,7 +450,7 @@ const handleCancel = async () => {
               <!-- Loading State -->
               <div v-if="isLoadingRuns && runs.length === 0" class="flex flex-col items-center justify-center p-8 text-center text-muted-foreground">
                 <Loader2 class="w-6 h-6 animate-spin text-indigo-400 mb-2" />
-                <span class="text-xs">Memuat daftar GitHub Actions...</span>
+                <span class="text-xs">Memuat daftar {{ providerTitle }}...</span>
               </div>
 
               <!-- Error State -->

@@ -44,7 +44,8 @@ const {
   isDiffLoading,
   runCompare,
   loadFileDiff,
-  mergeCompareBranch
+  mergeCompareBranch,
+  syncBranchesWithList
 } = useBranchCompare()
 
 const { gitBranch, gitBranchesList, fetchBranches, refreshGitStatus } = useProjectExplorer()
@@ -63,12 +64,7 @@ watch(
   async (open) => {
     if (open) {
       await fetchBranches()
-      if (!compareBranch.value) {
-        compareBranch.value = gitBranch.value || 'main'
-      }
-      if (!baseBranch.value) {
-        baseBranch.value = gitBranchesList.value.find(b => b === 'main' || b === 'master') || gitBranchesList.value[0] || 'main'
-      }
+      syncBranchesWithList()
       await runCompare()
     }
   }
@@ -86,8 +82,11 @@ const swapBranches = () => {
 }
 
 const handleMerge = async () => {
+  const switchNote = gitBranch.value !== baseBranch.value
+    ? `\n\nMyTermin akan berpindah dari branch "${gitBranch.value || 'HEAD'}" ke "${baseBranch.value}" terlebih dahulu sebelum melakukan merge.`
+    : ''
   const confirmed = await showAppConfirm(
-    `Apakah Anda yakin ingin melakukan merge branch "${compareBranch.value}" ke dalam branch "${baseBranch.value}"?`,
+    `Apakah Anda yakin ingin melakukan merge branch "${compareBranch.value}" ke dalam branch "${baseBranch.value}"?${switchNote}`,
     'Konfirmasi Merge Branch',
     'warning',
     'Merge Sekarang'
@@ -196,7 +195,7 @@ const handleMerge = async () => {
             <!-- Merge Button -->
             <UiTooltip
               v-if="compareData && compareData.ahead_count > 0"
-              text="Merge compare branch ke branch aktif"
+              :text="`Berpindah ke ${baseBranch} lalu merge ${compareBranch} ke dalamnya`"
               side="bottom"
             >
               <button

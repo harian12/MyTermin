@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch, computed, nextTick } from 'vue'
+import { ref, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import * as monaco from 'monaco-editor'
 import { useEditorStore } from '~/composables/useEditorStore'
 import { useSettingsStore } from '~/composables/useSettingsStore'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { registerUniversalDefinitionProvider, setGlobalFileOpener } from '~/utils/monacoDefinitionProvider'
-import { saveMonacoViewState, getMonacoViewState, patchMonacoTextModelService } from '~/utils/monacoModelManager'
-import { initTypeScriptDefaults, syncTsConfig, resolveFileImports } from '~/utils/monacoTypeScriptManager'
+import { saveMonacoViewState, getMonacoViewState, patchMonacoTextModelService, toMonacoUri } from '~/utils/monacoModelManager'
+import { syncTsConfig, resolveFileImports } from '~/utils/monacoTypeScriptManager'
 
 interface Props {
   modelValue: string
@@ -40,6 +40,22 @@ let editor: monaco.editor.IStandaloneCodeEditor | null = null
 let resizeObserver: ResizeObserver | null = null
 let layoutRafId: number | null = null
 let currentModelUri = ''
+let lastEmittedValue = props.modelValue
+
+const normalizePathEq = (a?: string, b?: string): boolean => {
+  if (!a || !b) return false
+  return a.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === b.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+const applyTargetNavigation = (pos: { line: number; col: number; filePath?: string; timestamp: number } | null) => {
+  if (!pos || !editor) return
+  const thisPath = props.filePath || props.filename
+  if (pos.filePath && !normalizePathEq(pos.filePath, thisPath)) return
+  editor.revealLineInCenter(pos.line)
+  editor.setPosition({ lineNumber: pos.line, column: pos.col })
+  editor.focus()
+  targetNavigatePosition.value = null
+}
 
 const getLanguageFromFilename = (filename: string): string => {
   if (!filename) return 'plaintext'
@@ -126,43 +142,6 @@ const getLanguageFromFilename = (filename: string): string => {
 onMounted(() => {
   if (!containerRef.value) return
 
-  monaco.editor.defineTheme('mytermin-dark', {
-    base: 'vs-dark',
-    inherit: true,
-    rules: [
-      { token: 'comment', foreground: '6272a4', fontStyle: 'italic' },
-      { token: 'keyword', foreground: 'ff79c6', fontStyle: 'bold' },
-      { token: 'identifier', foreground: 'f8f8f2' },
-      { token: 'string', foreground: 'f1fa8c' },
-      { token: 'number', foreground: 'bd93f9' },
-      { token: 'type', foreground: '8be9fd' },
-      { token: 'function', foreground: '50fa7b' }
-    ],
-    colors: {
-      'editor.background': '#0d0e14',
-      'editor.foreground': '#f8f8f2',
-      'editor.lineHighlightBackground': '#181924',
-      'editorCursor.foreground': '#6366f1',
-      'editorWhitespace.foreground': '#282a36',
-      'editorIndentGuide.background': '#1e1f2e',
-      'editorIndentGuide.activeBackground': '#4b5563',
-      'editorLineNumber.foreground': '#4b5563',
-      'editorLineNumber.activeForeground': '#a5b4fc',
-      'editor.selectionBackground': '#2d3748',
-      'editor.inactiveSelectionBackground': '#1f2937',
-      // Git Diff Highlighting Colors (GitHub & VS Code style: Green + Red)
-      'diffEditor.insertedTextBackground': '#10b98130',
-      'diffEditor.insertedLineBackground': '#10b98115',
-      'diffEditor.removedTextBackground': '#ef444430',
-      'diffEditor.removedLineBackground': '#ef444418',
-      'diffEditorGutter.insertedLineBackground': '#10b98140',
-      'diffEditorGutter.removedLineBackground': '#ef444440',
-      'diffEditorOverview.insertedForeground': '#10b981',
-      'diffEditorOverview.removedForeground': '#ef4444',
-      'diffEditor.diagonalFill': '#181924'
-    }
-  })
-
   setGlobalFileOpener((filePath, line, col) => {
     openFileAtPosition(filePath, line, col)
   })
@@ -170,8 +149,9 @@ onMounted(() => {
 
   const resolvedPath = props.filePath || props.filename
   const language = getLanguageFromFilename(props.filename)
-  const uri = monaco.Uri.file(resolvedPath)
+  const uri = toMonacoUri(resolvedPath)
   currentModelUri = uri.toString()
+  lastEmittedValue = props.modelValue
 
   let model = monaco.editor.getModel(uri)
   if (!model) {
@@ -224,7 +204,8 @@ onMounted(() => {
   editor.onDidChangeModelContent(() => {
     if (!editor) return
     const val = editor.getValue()
-    if (val !== props.modelValue) {
+    if (val !== lastEmittedValue) {
+      lastEmittedValue = val
       emit('update:modelValue', val)
     }
   })
@@ -323,10 +304,7 @@ onMounted(() => {
   resizeObserver.observe(containerRef.value)
 
   if (targetNavigatePosition.value) {
-    const pos = targetNavigatePosition.value
-    editor.revealLineInCenter(pos.line)
-    editor.setPosition({ lineNumber: pos.line, column: pos.col })
-    editor.focus()
+    applyTargetNavigation(targetNavigatePosition.value)
   }
 
   if (language === 'typescript' || language === 'javascript') {
@@ -340,7 +318,7 @@ const syncEditorModel = (newPath: string | undefined, newFilename: string | unde
   const resolvedPath = newPath || newFilename || ''
   if (!resolvedPath) return
 
-  const targetUri = monaco.Uri.file(resolvedPath)
+  const targetUri = toMonacoUri(resolvedPath)
   const targetUriStr = targetUri.toString()
 
   // 1. Berpindah file (tab ditutup/diganti/dibuka): switch model langsung tanpa re-parse model lama
@@ -361,12 +339,17 @@ const syncEditorModel = (newPath: string | undefined, newFilename: string | unde
       monaco.editor.setModelLanguage(model, language)
     }
 
+    lastEmittedValue = newVal
     editor.setModel(model)
     currentModelUri = targetUriStr
 
     const savedViewState = getMonacoViewState(targetUriStr)
     if (savedViewState) {
       editor.restoreViewState(savedViewState)
+    }
+
+    if (targetNavigatePosition.value) {
+      applyTargetNavigation(targetNavigatePosition.value)
     }
 
     if (language === 'typescript' || language === 'javascript') {
@@ -377,8 +360,10 @@ const syncEditorModel = (newPath: string | undefined, newFilename: string | unde
   }
 
   // 2. File sama, tapi konten berubah dari luar (format prettier, revert git, dll.)
+  if (newVal === lastEmittedValue) return
   const currentModel = editor.getModel()
   if (currentModel && !currentModel.isDisposed() && currentModel.getValue() !== newVal) {
+    lastEmittedValue = newVal
     const pos = editor.getPosition()
     editor.setValue(newVal)
     if (pos) editor.setPosition(pos)
@@ -389,6 +374,13 @@ watch(
   () => [props.filePath, props.filename, props.modelValue] as const,
   ([newPath, newFilename, newVal]) => {
     syncEditorModel(newPath, newFilename, newVal)
+  }
+)
+
+watch(
+  () => props.readonly,
+  (val) => {
+    editor?.updateOptions({ readOnly: Boolean(val) })
   }
 )
 
@@ -404,9 +396,7 @@ watch(
   (pos) => {
     if (pos && editor) {
       nextTick(() => {
-        editor?.revealLineInCenter(pos.line)
-        editor?.setPosition({ lineNumber: pos.line, column: pos.col })
-        editor?.focus()
+        applyTargetNavigation(pos)
       })
     }
   }

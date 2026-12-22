@@ -17,20 +17,21 @@ const { saveNotification } = useWorkspaceStore()
 const { info, error: logError } = useDiagnostics()
 
 const busyLabel = ref<string | null>(null)
+let notifyTimer: ReturnType<typeof setTimeout> | null = null
 
 watch(
-  () => props.projectFolder,
-  (folder) => {
-    if (props.open && folder) loadTasks(folder)
+  [() => props.open, () => props.projectFolder],
+  ([open, folder], prev) => {
+    if (!open) return
+    const wasOpen = prev?.[0]
+    const prevFolder = prev?.[1]
+    if (!folder) {
+      loadTasks(undefined)
+      return
+    }
+    loadTasks(folder, !wasOpen || folder !== prevFolder)
   },
   { immediate: true }
-)
-
-watch(
-  () => props.open,
-  (open) => {
-    if (open && props.projectFolder) loadTasks(props.projectFolder, true)
-  }
 )
 
 const refresh = async () => {
@@ -44,12 +45,20 @@ const run = async (task: TaskDefinition) => {
   busyLabel.value = null
   if (result.ok) {
     saveNotification.value = `Task "${task.label}" dijalankan di terminal aktif`
-    setTimeout(() => (saveNotification.value = null), 2000)
+    if (notifyTimer) clearTimeout(notifyTimer)
+    notifyTimer = setTimeout(() => {
+      saveNotification.value = null
+      notifyTimer = null
+    }, 2000)
     info('task-runner', `Menjalankan ${task.command}`)
   } else {
     logError('task-runner', `${task.command}: ${result.error}`)
   }
 }
+
+onBeforeUnmount(() => {
+  if (notifyTimer) clearTimeout(notifyTimer)
+})
 </script>
 
 <template>

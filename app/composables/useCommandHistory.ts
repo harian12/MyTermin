@@ -2,30 +2,52 @@ import type { CommandHistoryEntry } from '~/types/terminal'
 import { isRecordable, clipCommand, recordInto } from '~/utils/commandHistory'
 
 const STORAGE_KEY = 'mytermin_command_history_v1'
+let initialized = false
+let saveHistoryTimer: ReturnType<typeof setTimeout> | null = null
 
 export const useCommandHistory = () => {
   const entries = useState<CommandHistoryEntry[]>('command-history-entries', () => [])
   const isPaletteOpen = useState<boolean>('command-history-palette-open', () => false)
 
   const initFromStorage = () => {
-    if (typeof window === 'undefined') return
+    if (typeof window === 'undefined' || initialized) return
+    initialized = true
     try {
       const raw = localStorage.getItem(STORAGE_KEY)
       if (raw) {
-        entries.value = JSON.parse(raw)
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) {
+          entries.value = parsed
+        }
       }
     } catch (e) {
       console.error('Failed to load command history:', e)
     }
   }
 
-  const saveToStorage = () => {
+  const doSaveToStorage = () => {
     if (typeof window === 'undefined') return
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(entries.value))
     } catch (e) {
       console.error('Failed to save command history:', e)
     }
+  }
+
+  const saveToStorage = (immediate = false) => {
+    if (typeof window === 'undefined') return
+    if (saveHistoryTimer) {
+      clearTimeout(saveHistoryTimer)
+      saveHistoryTimer = null
+    }
+    if (immediate) {
+      doSaveToStorage()
+      return
+    }
+    saveHistoryTimer = setTimeout(() => {
+      saveHistoryTimer = null
+      doSaveToStorage()
+    }, 250)
   }
 
   const recordCommand = (cmd: string, cwd?: string, shell?: string) => {
@@ -46,7 +68,7 @@ export const useCommandHistory = () => {
 
   const clearHistory = () => {
     entries.value = []
-    saveToStorage()
+    saveToStorage(true)
   }
 
   const removeEntry = (id: string) => {
@@ -66,8 +88,8 @@ export const useCommandHistory = () => {
     isPaletteOpen.value = !isPaletteOpen.value
   }
 
-  // Load immediately if called on client
-  if (typeof window !== 'undefined' && entries.value.length === 0) {
+  // Load once on client (module-level guard prevents re-reading localStorage when empty)
+  if (typeof window !== 'undefined' && !initialized) {
     initFromStorage()
   }
 

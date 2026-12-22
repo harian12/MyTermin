@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import {
   Radio,
   RotateCcw,
@@ -8,9 +8,7 @@ import {
   ExternalLink,
   Trash2,
   AlertTriangle,
-  Cpu,
-  Activity,
-  Check
+  Cpu
 } from 'lucide-vue-next'
 import { usePortManager } from '~/composables/usePortManager'
 import { useAppDialog } from '~/composables/useAppDialog'
@@ -45,15 +43,16 @@ watch(
   () => props.open,
   (open) => {
     if (open) {
-      startPolling(3000)
+      startPolling(3000, 'modal')
     } else {
-      stopPolling()
+      stopPolling('modal')
     }
-  }
+  },
+  { immediate: true }
 )
 
 onBeforeUnmount(() => {
-  stopPolling()
+  stopPolling('modal')
 })
 
 const filteredPorts = computed(() => {
@@ -69,6 +68,7 @@ const filteredPorts = computed(() => {
 })
 
 const handleKillProcess = async (port: number, pid: number, procName: string) => {
+  if (isKilling.value) return
   const confirmed = await showAppConfirm(
     `Apakah Anda yakin ingin menghentikan proses "${procName}" (PID: ${pid}) yang sedang menggunakan Port ${port}?`,
     'Kill Process Port',
@@ -84,7 +84,8 @@ const handleKillProcess = async (port: number, pid: number, procName: string) =>
   if (success) {
     await showAppAlert(`Proses ${procName} (PID: ${pid}) berhasil dihentikan. Port ${port} sekarang bebas.`, 'Proses Dihentikan')
   } else {
-    await showAppAlert(`Gagal menghentikan proses ${procName} (PID: ${pid}).`, 'Error')
+    const detail = errorMsg.value ? `\n\nDetail: ${errorMsg.value}` : ''
+    await showAppAlert(`Gagal menghentikan proses ${procName} (PID: ${pid}).${detail}`, 'Error')
   }
 }
 </script>
@@ -135,7 +136,7 @@ const handleKillProcess = async (port: number, pid: number, procName: string) =>
             <UiTooltip text="Refresh Port Aktif" side="bottom" class="flex-shrink-0">
               <button
                 class="p-1.5 rounded-lg border border-border/80 hover:bg-[#1f202e] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-                @click="fetchPorts"
+                @click="fetchPorts(true)"
               >
                 <RotateCcw :class="['w-4 h-4', isLoading ? 'animate-spin text-primary' : '']" />
               </button>
@@ -149,6 +150,15 @@ const handleKillProcess = async (port: number, pid: number, procName: string) =>
               <X class="w-4 h-4" />
             </button>
           </div>
+        </div>
+
+        <!-- Error Banner -->
+        <div
+          v-if="errorMsg"
+          class="flex items-center gap-2 px-4 py-2 bg-rose-500/10 border-b border-rose-500/30 text-xs text-rose-300 flex-shrink-0"
+        >
+          <AlertTriangle class="w-4 h-4 text-rose-400 shrink-0" />
+          <span class="break-words min-w-0">{{ errorMsg }}</span>
         </div>
 
         <!-- Port Table Container -->
@@ -172,7 +182,7 @@ const handleKillProcess = async (port: number, pid: number, procName: string) =>
 
             <div
               v-for="item in filteredPorts"
-              :key="`${item.protocol}-${item.port}-${item.pid}`"
+              :key="`${item.protocol}-${item.local_address}-${item.port}-${item.pid}`"
               class="flex items-center justify-between px-3 py-2 rounded-lg bg-[#14151f] hover:bg-[#181924] border border-border/40 text-xs transition-colors group select-none font-mono"
             >
               <!-- Port Badge -->
@@ -222,7 +232,7 @@ const handleKillProcess = async (port: number, pid: number, procName: string) =>
               <div class="w-28 text-right flex items-center justify-end gap-1.5">
                 <UiTooltip text="Hentikan proses beserta seluruh process tree-nya (Kill PID /T)" side="left" class="flex-shrink-0">
                   <button
-                    :disabled="killingPid === item.pid"
+                    :disabled="isKilling || killingPid === item.pid"
                     class="px-2.5 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 hover:text-rose-200 border border-rose-500/30 text-[10px] font-medium flex items-center gap-1 transition-all cursor-pointer disabled:opacity-40"
                     @click="handleKillProcess(item.port, item.pid, item.process_name)"
                   >

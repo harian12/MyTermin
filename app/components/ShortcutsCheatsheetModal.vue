@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch, nextTick, onBeforeUnmount } from 'vue'
 import { Keyboard, Search, Settings, X } from 'lucide-vue-next'
 import { useSettingsStore } from '~/composables/useSettingsStore'
 
@@ -17,15 +17,37 @@ const { settings } = useSettingsStore()
 const query = ref('')
 const inputRef = ref<HTMLInputElement | null>(null)
 
+const handleEscapeKey = (e: KeyboardEvent) => {
+  if (!props.open) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('update:open', false)
+  }
+}
+
 watch(
   () => props.open,
   (val) => {
+    if (typeof window !== 'undefined') {
+      if (val) {
+        window.addEventListener('keydown', handleEscapeKey)
+      } else {
+        window.removeEventListener('keydown', handleEscapeKey)
+      }
+    }
     if (val) {
       query.value = ''
       nextTick(() => inputRef.value?.focus())
     }
-  }
+  },
+  { immediate: true }
 )
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleEscapeKey)
+  }
+})
 
 interface ShortcutItem {
   keys: string[]
@@ -39,8 +61,9 @@ interface ShortcutGroup {
 }
 
 const kb = (key: string, fallback: string) => {
-  const map = settings.value.keybindings as Record<string, string> | undefined
-  return map?.[key] || fallback
+  const map = settings.value.keybindings as Record<string, string | undefined> | undefined
+  const val = map?.[key]
+  return val ?? fallback
 }
 
 const groups = computed<ShortcutGroup[]>(() => [
@@ -219,12 +242,18 @@ const totalCount = computed(() =>
                     </span>
                   </UiTooltip>
                   <kbd
-                    v-for="k in item.keys"
+                    v-for="k in item.keys.filter(Boolean)"
                     :key="k"
                     class="px-2 py-0.5 rounded-md bg-[#0d0e14] border border-border/70 text-[10px] font-mono text-muted-foreground whitespace-nowrap"
                   >
                     {{ k }}
                   </kbd>
+                  <span
+                    v-if="item.keys.filter(Boolean).length === 0"
+                    class="text-[10px] italic text-muted-foreground/60"
+                  >
+                    Tidak diset
+                  </span>
                 </div>
               </div>
             </div>

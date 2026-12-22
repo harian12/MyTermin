@@ -12,10 +12,18 @@ export interface HunkItem {
 }
 
 /**
- * Mendeteksi Line Endings (CRLF vs LF) agar konsisten dengan file asli
+ * Mendeteksi Line Endings (CRLF vs LF) agar konsisten dengan file asli.
+ * Mengembalikan null bila string belum memiliki karakter newline (mis. file kosong).
  */
-function detectEol(text: string): string {
-  return text.includes('\r\n') ? '\r\n' : '\n'
+function detectEol(text: string): '\r\n' | '\n' | null {
+  if (text.includes('\r\n')) return '\r\n'
+  if (text.includes('\n')) return '\n'
+  return null
+}
+
+function splitLines(text: string): string[] {
+  if (text === '') return []
+  return text.split(/\r?\n/)
 }
 
 /**
@@ -29,9 +37,9 @@ export function applyChangeToOriginal(
   },
   modContent: string
 ): string {
-  const eol = detectEol(origContent) || detectEol(modContent)
-  const origLines = origContent.split(/\r?\n/)
-  const modLines = modContent.split(/\r?\n/)
+  const eol = detectEol(origContent) || detectEol(modContent) || '\n'
+  const origLines = splitLines(origContent)
+  const modLines = splitLines(modContent)
 
   const origStart = Math.max(0, change.original.startLineNumber - 1)
   const origDeleteCount = change.original.isEmpty
@@ -58,9 +66,9 @@ export function discardChangeFromModified(
   },
   origContent: string
 ): string {
-  const eol = detectEol(modContent) || detectEol(origContent)
-  const origLines = origContent.split(/\r?\n/)
-  const modLines = modContent.split(/\r?\n/)
+  const eol = detectEol(modContent) || detectEol(origContent) || '\n'
+  const origLines = splitLines(origContent)
+  const modLines = splitLines(modContent)
 
   const modStart = Math.max(0, change.modified.startLineNumber - 1)
   const modDeleteCount = change.modified.isEmpty

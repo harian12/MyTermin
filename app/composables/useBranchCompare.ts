@@ -1,14 +1,16 @@
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import type { GitBranchCompareData } from '~/types/terminal'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 
+const normRepo = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
 export const useBranchCompare = () => {
   const { activeWorkstation, activeTerminal } = useWorkspaceStore()
-  const { gitBranch, gitBranchesList, fetchBranches } = useProjectExplorer()
+  const { gitBranch, gitBranchesList } = useProjectExplorer()
 
-  const baseBranch = ref('main')
+  const baseBranch = ref('')
   const compareBranch = ref('')
   const compareData = ref<GitBranchCompareData | null>(null)
   const isLoading = ref(false)
@@ -21,13 +23,53 @@ export const useBranchCompare = () => {
   const compareFileContent = ref('')
   const isDiffLoading = ref(false)
 
+  let compareSeq = 0
+  let diffSeq = 0
+
   const getRepoRoot = () => {
     return activeWorkstation.value?.folderPath || activeTerminal.value?.cwd || ''
+  }
+
+  const resetCompareState = () => {
+    compareSeq++
+    diffSeq++
+    baseBranch.value = ''
+    compareBranch.value = ''
+    compareData.value = null
+    errorMsg.value = null
+    activeDiffFile.value = null
+    baseFileContent.value = ''
+    compareFileContent.value = ''
+    isLoading.value = false
+    isDiffLoading.value = false
+  }
+
+  watch(
+    () => normRepo(getRepoRoot()),
+    (newRoot, oldRoot) => {
+      if (newRoot === oldRoot) return
+      resetCompareState()
+    }
+  )
+
+  const syncBranchesWithList = () => {
+    const branches = gitBranchesList.value
+    if (branches.length === 0) return
+
+    if (!compareBranch.value || !branches.includes(compareBranch.value)) {
+      compareBranch.value = (gitBranch.value && branches.includes(gitBranch.value))
+        ? gitBranch.value
+        : (branches[0] || '')
+    }
+    if (!baseBranch.value || !branches.includes(baseBranch.value)) {
+      baseBranch.value = branches.find(b => b === 'main' || b === 'master') || branches[0] || ''
+    }
   }
 
   const runCompare = async (base?: string, target?: string) => {
     const root = getRepoRoot()
     if (!root) {
+      resetCompareState()
       errorMsg.value = 'Buka folder project terlebih dahulu.'
       return
     }
@@ -35,15 +77,16 @@ export const useBranchCompare = () => {
     if (base) baseBranch.value = base
     if (target) compareBranch.value = target
 
-    // Default target branch to current git branch if empty
+    syncBranchesWithList()
+
     if (!compareBranch.value) {
       compareBranch.value = gitBranch.value || 'main'
     }
-
     if (!baseBranch.value) {
       baseBranch.value = 'main'
     }
 
+    const seq = ++compareSeq
     isLoading.value = true
     errorMsg.value = null
     try {
@@ -52,13 +95,23 @@ export const useBranchCompare = () => {
         baseBranch: baseBranch.value,
         compareBranch: compareBranch.value
       })
+      if (seq !== compareSeq || normRepo(getRepoRoot()) !== normRepo(root)) return
       compareData.value = res
       activeDiffFile.value = null
+      baseFileContent.value = ''
+      compareFileContent.value = ''
+      diffSeq++
     } catch (e: any) {
+      if (seq !== compareSeq) return
       errorMsg.value = e?.message || String(e)
       compareData.value = null
+      activeDiffFile.value = null
+      baseFileContent.value = ''
+      compareFileContent.value = ''
     } finally {
-      isLoading.value = false
+      if (seq === compareSeq) {
+        isLoading.value = false
+      }
     }
   }
 
@@ -66,7 +119,10 @@ export const useBranchCompare = () => {
     const root = getRepoRoot()
     if (!root || !filePath) return
 
+    const seq = ++diffSeq
     activeDiffFile.value = filePath
+    baseFileContent.value = ''
+    compareFileContent.value = ''
     isDiffLoading.value = true
     try {
       const [baseText, compareText] = await Promise.all([
@@ -81,12 +137,19 @@ export const useBranchCompare = () => {
           relPath: filePath
         })
       ])
+      if (seq !== diffSeq || normRepo(getRepoRoot()) !== normRepo(root)) return
       baseFileContent.value = baseText || ''
       compareFileContent.value = compareText || ''
     } catch (e: any) {
+      if (seq !== diffSeq) return
+      baseFileContent.value = ''
+      compareFileContent.value = ''
+      errorMsg.value = e?.message || String(e)
       console.error('Failed to load file diff:', e)
     } finally {
-      isDiffLoading.value = false
+      if (seq === diffSeq) {
+        isDiffLoading.value = false
+      }
     }
   }
 
@@ -129,6 +192,8 @@ export const useBranchCompare = () => {
     baseFileContent,
     compareFileContent,
     isDiffLoading,
+    resetCompareState,
+    syncBranchesWithList,
     runCompare,
     loadFileDiff,
     mergeCompareBranch

@@ -49,7 +49,34 @@ const {
 } = useWorkspaceStore()
 
 const { pickFolder } = useProjectExplorer()
-const { showAppAlert, showAppConfirm } = useAppDialog()
+const { showAppAlert, showAppConfirm, dialog: appDialog } = useAppDialog()
+
+const handleEscapeKey = (e: KeyboardEvent) => {
+  if (!props.open || appDialog.value.isOpen) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('update:open', false)
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (typeof window === 'undefined') return
+    if (isOpen) {
+      window.addEventListener('keydown', handleEscapeKey)
+    } else {
+      window.removeEventListener('keydown', handleEscapeKey)
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleEscapeKey)
+  }
+})
 
 const showCreateForm = ref(false)
 const presetName = ref('')
@@ -176,7 +203,25 @@ const getWorkstationSummary = (preset: WorkspacePreset): string[] => {
   return [preset.name]
 }
 
-const handleSelectPreset = (preset: WorkspacePreset, asNewWorkstation = true) => {
+const removeEditWorkstationCard = (idx: number) => {
+  if (!editForm.value) return
+  if (editForm.value.workstations.length <= 1) {
+    showAppAlert('Preset harus memiliki minimal 1 Workstation card.', 'Peringatan')
+    return
+  }
+  editForm.value.workstations.splice(idx, 1)
+}
+
+const handleSelectPreset = async (preset: WorkspacePreset, asNewWorkstation = true) => {
+  if (!asNewWorkstation) {
+    const confirmed = await showAppConfirm(
+      `Terapkan preset "${preset.name}" ke workspace saat ini?\n\nSemua workstation dan tab terminal yang sedang terbuka akan diganti oleh preset ini.`,
+      'Ganti Workspace Saat Ini',
+      'destructive',
+      'Ya, Terapkan'
+    )
+    if (!confirmed) return
+  }
   applyPreset(preset, asNewWorkstation)
   emit('update:open', false)
 }
@@ -619,7 +664,7 @@ const handleDelete = async (e: MouseEvent, presetId: string) => {
                       <UiTooltip text="Hapus Card" side="bottom" class="flex-shrink-0">
                         <button
                           class="p-1 rounded hover:bg-destructive/20 text-muted-foreground hover:text-destructive"
-                          @click="editForm.workstations.splice(wIdx, 1)"
+                          @click="removeEditWorkstationCard(wIdx)"
                         >
                           <Trash2 class="w-3.5 h-3.5" />
                         </button>

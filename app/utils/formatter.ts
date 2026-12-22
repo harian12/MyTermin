@@ -1,32 +1,17 @@
-import * as prettier from 'prettier/standalone'
-import prettierPluginBabel from 'prettier/plugins/babel'
-import prettierPluginEstree from 'prettier/plugins/estree'
-import prettierPluginTypescript from 'prettier/plugins/typescript'
-import prettierPluginHtml from 'prettier/plugins/html'
-import prettierPluginPostcss from 'prettier/plugins/postcss'
-import prettierPluginMarkdown from 'prettier/plugins/markdown'
-import prettierPluginYaml from 'prettier/plugins/yaml'
-
 export interface FormatResult {
   success: boolean
   formatted?: string
   error?: string
 }
 
-export async function formatCode(code: string, filepath: string): Promise<FormatResult> {
+export async function formatCode(
+  code: string,
+  filepath: string,
+  tabWidth?: number
+): Promise<FormatResult> {
   const ext = filepath.split('.').pop()?.toLowerCase() || ''
-  
-  let parser: string | null = null
-  const plugins = [
-    prettierPluginEstree,
-    prettierPluginBabel,
-    prettierPluginTypescript,
-    prettierPluginHtml,
-    prettierPluginPostcss,
-    prettierPluginMarkdown,
-    prettierPluginYaml
-  ]
 
+  let parser: string | null = null
   switch (ext) {
     case 'js':
     case 'jsx':
@@ -41,8 +26,10 @@ export async function formatCode(code: string, filepath: string): Promise<Format
       parser = 'typescript'
       break
     case 'json':
-    case 'jsonc':
       parser = 'json'
+      break
+    case 'jsonc':
+      parser = 'jsonc'
       break
     case 'html':
     case 'htm':
@@ -56,6 +43,7 @@ export async function formatCode(code: string, filepath: string): Promise<Format
       break
     case 'scss':
       parser = 'scss'
+      break
     case 'less':
       parser = 'less'
       break
@@ -75,15 +63,72 @@ export async function formatCode(code: string, filepath: string): Promise<Format
     return { success: false, error: 'Bahasa belum didukung Prettier' }
   }
 
+  let resolvedTabWidth = tabWidth
+  if (!resolvedTabWidth) {
+    try {
+      const { settings } = useSettingsStore()
+      resolvedTabWidth = settings.value.editorTabSize || 2
+    } catch {
+      resolvedTabWidth = 2
+    }
+  }
+
+  const endOfLine: 'crlf' | 'lf' = code.includes('\r\n') ? 'crlf' : 'lf'
+
   try {
+    const prettier = await import('prettier/standalone')
+    const plugins: any[] = []
+
+    if (parser === 'babel' || parser === 'json' || parser === 'jsonc') {
+      const [babelMod, estreeMod] = await Promise.all([
+        import('prettier/plugins/babel'),
+        import('prettier/plugins/estree')
+      ])
+      plugins.push(babelMod.default || babelMod, estreeMod.default || estreeMod)
+    } else if (parser === 'typescript') {
+      const [tsMod, estreeMod] = await Promise.all([
+        import('prettier/plugins/typescript'),
+        import('prettier/plugins/estree')
+      ])
+      plugins.push(tsMod.default || tsMod, estreeMod.default || estreeMod)
+    } else if (parser === 'html') {
+      const htmlMod = await import('prettier/plugins/html')
+      plugins.push(htmlMod.default || htmlMod)
+    } else if (parser === 'vue') {
+      const [htmlMod, babelMod, tsMod, estreeMod, postcssMod] = await Promise.all([
+        import('prettier/plugins/html'),
+        import('prettier/plugins/babel'),
+        import('prettier/plugins/typescript'),
+        import('prettier/plugins/estree'),
+        import('prettier/plugins/postcss')
+      ])
+      plugins.push(
+        htmlMod.default || htmlMod,
+        babelMod.default || babelMod,
+        tsMod.default || tsMod,
+        estreeMod.default || estreeMod,
+        postcssMod.default || postcssMod
+      )
+    } else if (parser === 'css' || parser === 'scss' || parser === 'less') {
+      const postcssMod = await import('prettier/plugins/postcss')
+      plugins.push(postcssMod.default || postcssMod)
+    } else if (parser === 'markdown') {
+      const mdMod = await import('prettier/plugins/markdown')
+      plugins.push(mdMod.default || mdMod)
+    } else if (parser === 'yaml') {
+      const yamlMod = await import('prettier/plugins/yaml')
+      plugins.push(yamlMod.default || yamlMod)
+    }
+
     const formatted = await prettier.format(code, {
       parser,
       plugins,
       semi: false,
       singleQuote: true,
-      tabWidth: 2,
+      tabWidth: resolvedTabWidth,
       trailingComma: 'none',
-      printWidth: 100
+      printWidth: 100,
+      endOfLine
     })
     return { success: true, formatted }
   } catch (err: any) {

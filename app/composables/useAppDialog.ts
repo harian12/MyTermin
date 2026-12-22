@@ -1,3 +1,5 @@
+export type AppDialogVariant = 'primary' | 'destructive' | 'warning' | 'info'
+
 export interface DialogState {
   isOpen: boolean
   type: 'alert' | 'confirm' | 'prompt'
@@ -7,9 +9,13 @@ export interface DialogState {
   promptPlaceholder: string
   confirmText: string
   cancelText: string
-  variant: 'primary' | 'destructive' | 'warning'
+  variant: AppDialogVariant
   resolve: (value: any) => void
 }
+
+type QueuedDialog = Omit<DialogState, 'isOpen'>
+
+const dialogQueue: QueuedDialog[] = []
 
 export const useAppDialog = () => {
   const dialog = useState<DialogState>('app-global-dialog-state', () => ({
@@ -25,10 +31,33 @@ export const useAppDialog = () => {
     resolve: () => {}
   }))
 
-  const showAppAlert = (message: string, title = 'Pemberitahuan'): Promise<void> => {
-    return new Promise((resolve) => {
+  const presentNext = () => {
+    const next = dialogQueue.shift()
+    if (!next) {
+      dialog.value.isOpen = false
+      return
+    }
+    dialog.value = {
+      isOpen: true,
+      ...next
+    }
+  }
+
+  const enqueueDialog = (entry: QueuedDialog) => {
+    if (dialog.value.isOpen) {
+      dialogQueue.push(entry)
+    } else {
       dialog.value = {
         isOpen: true,
+        ...entry
+      }
+    }
+  }
+
+  const showAppAlert = (message: string, title = 'Pemberitahuan'): Promise<void> => {
+    return new Promise((resolve) => {
+      let settled = false
+      enqueueDialog({
         type: 'alert',
         title,
         message,
@@ -38,23 +67,25 @@ export const useAppDialog = () => {
         cancelText: '',
         variant: 'primary',
         resolve: () => {
-          dialog.value.isOpen = false
+          if (settled) return
+          settled = true
           resolve()
+          presentNext()
         }
-      }
+      })
     })
   }
 
   const showAppConfirm = (
     message: string,
     title = 'Konfirmasi',
-    variant: 'primary' | 'destructive' | 'warning' = 'primary',
+    variant: AppDialogVariant = 'primary',
     confirmText = 'Lanjutkan',
     cancelText = 'Batal'
   ): Promise<boolean> => {
     return new Promise((resolve) => {
-      dialog.value = {
-        isOpen: true,
+      let settled = false
+      enqueueDialog({
         type: 'confirm',
         title,
         message,
@@ -64,10 +95,12 @@ export const useAppDialog = () => {
         cancelText,
         variant,
         resolve: (result: boolean) => {
-          dialog.value.isOpen = false
+          if (settled) return
+          settled = true
           resolve(result)
+          presentNext()
         }
-      }
+      })
     })
   }
 
@@ -79,8 +112,8 @@ export const useAppDialog = () => {
     confirmText = 'Simpan'
   ): Promise<string | null> => {
     return new Promise((resolve) => {
-      dialog.value = {
-        isOpen: true,
+      let settled = false
+      enqueueDialog({
         type: 'prompt',
         title,
         message,
@@ -90,10 +123,12 @@ export const useAppDialog = () => {
         cancelText: 'Batal',
         variant: 'primary',
         resolve: (result: string | null) => {
-          dialog.value.isOpen = false
+          if (settled) return
+          settled = true
           resolve(result)
+          presentNext()
         }
-      }
+      })
     })
   }
 

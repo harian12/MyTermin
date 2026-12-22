@@ -217,11 +217,16 @@ const allCommands = computed<CommandItem[]>(() => {
   )
 
   // 2. Layouts
+  const kb = settings.value.keybindings
+  const gridSc = normalizeShortcut(kb?.grid2x2 ?? 'Ctrl+Shift+G')
+  const splitHSc = normalizeShortcut(kb?.splitHorizontal ?? 'Ctrl+Shift+E')
+  const splitVSc = normalizeShortcut(kb?.splitVertical ?? 'Ctrl+Shift+O')
+  const singleSc = normalizeShortcut(kb?.singleView ?? 'Ctrl+Shift+L')
   list.push(
     {
       id: 'layout-grid',
       title: 'Layout: 4-Grid (2x2 Matrix)',
-      subtitle: 'Ctrl+Shift+G - Tampilkan 4 panel serentak',
+      subtitle: `${gridSc ? `${gridSc} - ` : ''}Tampilkan 4 panel serentak`,
       category: 'Layout',
       icon: LayoutGrid,
       action: () => setLayout('grid-2x2')
@@ -229,7 +234,7 @@ const allCommands = computed<CommandItem[]>(() => {
     {
       id: 'layout-split-h',
       title: 'Layout: Split Horizontal (2 Columns)',
-      subtitle: 'Ctrl+Shift+E - Tampilkan 2 panel berdampingan',
+      subtitle: `${splitHSc ? `${splitHSc} - ` : ''}Tampilkan 2 panel berdampingan`,
       category: 'Layout',
       icon: Columns2,
       action: () => setLayout('split-h')
@@ -237,7 +242,7 @@ const allCommands = computed<CommandItem[]>(() => {
     {
       id: 'layout-split-v',
       title: 'Layout: Split Vertical (2 Rows)',
-      subtitle: 'Ctrl+Shift+O - Tampilkan 2 panel atas & bawah',
+      subtitle: `${splitVSc ? `${splitVSc} - ` : ''}Tampilkan 2 panel atas & bawah`,
       category: 'Layout',
       icon: Rows2,
       action: () => setLayout('split-v')
@@ -245,7 +250,7 @@ const allCommands = computed<CommandItem[]>(() => {
     {
       id: 'layout-single',
       title: 'Layout: Single Panel Fullscreen',
-      subtitle: 'Ctrl+Shift+S - Fokus penuh pada 1 panel',
+      subtitle: `${singleSc ? `${singleSc} - ` : ''}Fokus penuh pada 1 panel`,
       category: 'Layout',
       icon: Square,
       action: () => setLayout('single')
@@ -282,7 +287,7 @@ const allCommands = computed<CommandItem[]>(() => {
     }
   )
 
-  // Tambahkan semua preset (custom & built-in) ke list command
+  // Tambahkan semua preset (custom & built-in) ke list command — buka sebagai workstation baru agar aman
   presets.value.forEach((p) => {
     list.push({
       id: `apply-preset-${p.id}`,
@@ -290,7 +295,7 @@ const allCommands = computed<CommandItem[]>(() => {
       subtitle: `${p.isCustom ? '[Custom] ' : ''}${p.description} (${p.layout})`,
       category: 'Presets',
       icon: p.isCustom ? BookmarkPlus : Sparkles,
-      action: () => applyPreset(p)
+      action: () => applyPreset(p, true)
     })
   })
 
@@ -322,7 +327,7 @@ const allCommands = computed<CommandItem[]>(() => {
     {
       id: 'toggle-task-panel',
       title: 'Toggle Panel Tasks',
-      subtitle: `${normalizeShortcut(settings.value.keybindings?.taskPanel || 'Ctrl+Shift+M')} - Task dari package.json / Makefile / justfile`,
+      subtitle: `${normalizeShortcut(settings.value.keybindings?.taskPanel ?? 'Ctrl+Shift+M')} - Task dari package.json / Makefile / justfile`,
       category: 'System',
       icon: ListTodo,
       action: () => {
@@ -333,7 +338,7 @@ const allCommands = computed<CommandItem[]>(() => {
     {
       id: 'unified-search',
       title: 'Unified Search',
-      subtitle: `${normalizeShortcut(settings.value.keybindings?.unifiedSearch || 'Ctrl+Shift+U')} - Cari di buffer terminal & file project`,
+      subtitle: `${normalizeShortcut(settings.value.keybindings?.unifiedSearch ?? 'Ctrl+Shift+U')} - Cari di buffer terminal & file project`,
       category: 'System',
       icon: SearchIcon,
       action: () => {
@@ -357,6 +362,17 @@ const allCommands = computed<CommandItem[]>(() => {
     })
   })
 
+  if (settings.value.customTheme) {
+    list.push({
+      id: 'theme-custom',
+      title: `Theme: ${settings.value.customTheme.name || 'Custom'}`,
+      subtitle: settings.value.theme === 'custom' ? 'Active Theme (kustom)' : 'Ganti ke tema kustom Anda',
+      category: 'Themes',
+      icon: Palette,
+      action: () => updateSettings({ theme: 'custom' })
+    })
+  }
+
   return list
 })
 
@@ -372,35 +388,14 @@ const filteredCommands = computed(() => {
   )
 })
 
-watch(
-  () => isOpen.value,
-  (val) => {
-    if (val) {
-      searchQuery.value = ''
-      selectedIndex.value = 0
-      nextTick(() => {
-        setTimeout(() => {
-          inputRef.value?.focus()
-        }, 50)
-      })
-    }
+let focusTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearFocusTimer = () => {
+  if (focusTimer) {
+    clearTimeout(focusTimer)
+    focusTimer = null
   }
-)
-
-watch(searchQuery, () => {
-  selectedIndex.value = 0
-})
-
-watch(selectedIndex, (newIdx) => {
-  nextTick(() => {
-    if (!listContainerRef.value) return
-    const items = listContainerRef.value.querySelectorAll('[data-palette-item]')
-    const targetItem = items[newIdx] as HTMLElement
-    if (targetItem) {
-      targetItem.scrollIntoView({ block: 'nearest', behavior: 'auto' })
-    }
-  })
-})
+}
 
 const handleKeyDown = (e: KeyboardEvent) => {
   if (!isOpen.value) return
@@ -425,6 +420,50 @@ const handleKeyDown = (e: KeyboardEvent) => {
   }
 }
 
+watch(
+  () => isOpen.value,
+  (val) => {
+    clearFocusTimer()
+    if (val) {
+      searchQuery.value = ''
+      selectedIndex.value = 0
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleKeyDown)
+      }
+      nextTick(() => {
+        focusTimer = setTimeout(() => {
+          focusTimer = null
+          inputRef.value?.focus()
+        }, 50)
+      })
+    } else if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }
+)
+
+onBeforeUnmount(() => {
+  clearFocusTimer()
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleKeyDown)
+  }
+})
+
+watch(searchQuery, () => {
+  selectedIndex.value = 0
+})
+
+watch(selectedIndex, (newIdx) => {
+  nextTick(() => {
+    if (!listContainerRef.value) return
+    const items = listContainerRef.value.querySelectorAll('[data-palette-item]')
+    const targetItem = items[newIdx] as HTMLElement
+    if (targetItem) {
+      targetItem.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+    }
+  })
+})
+
 const executeSelected = () => {
   const item = filteredCommands.value[selectedIndex.value]
   if (item) {
@@ -448,7 +487,6 @@ const selectItem = (idx: number) => {
     <div
       class="w-full max-w-xl bg-[#14151f] border border-border/80 rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-150"
       @click.stop
-      @keydown="handleKeyDown"
     >
       <!-- Search Input Header -->
       <div class="flex items-center gap-3 px-4 py-3 border-b border-border/60 bg-[#181926]">

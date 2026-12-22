@@ -1,22 +1,11 @@
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue'
+import { ref, watch, nextTick, onBeforeUnmount } from 'vue'
 import { AlertCircle, HelpCircle, Info, Edit3, X } from 'lucide-vue-next'
 import { useAppDialog } from '~/composables/useAppDialog'
 
 const { dialog } = useAppDialog()
+const containerRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
-
-watch(
-  () => dialog.value.isOpen,
-  (open) => {
-    if (open && dialog.value.type === 'prompt') {
-      nextTick(() => {
-        inputRef.value?.focus()
-        inputRef.value?.select()
-      })
-    }
-  }
-)
 
 const handleConfirm = () => {
   if (dialog.value.type === 'prompt') {
@@ -38,16 +27,54 @@ const handleCancel = () => {
   }
 }
 
-const handleKeydown = (e: KeyboardEvent) => {
+const handleWindowKeydown = (e: KeyboardEvent) => {
   if (!dialog.value.isOpen) return
   if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
     handleCancel()
   } else if (e.key === 'Enter') {
+    const target = e.target as HTMLElement | null
+    if (target && target.tagName === 'BUTTON') return
     e.preventDefault()
+    e.stopPropagation()
     handleConfirm()
   }
 }
+
+const attachKeyListener = () => {
+  if (typeof window === 'undefined') return
+  window.addEventListener('keydown', handleWindowKeydown, true)
+}
+
+const detachKeyListener = () => {
+  if (typeof window === 'undefined') return
+  window.removeEventListener('keydown', handleWindowKeydown, true)
+}
+
+watch(
+  () => dialog.value.isOpen,
+  (open) => {
+    if (open) {
+      attachKeyListener()
+      nextTick(() => {
+        if (dialog.value.type === 'prompt') {
+          inputRef.value?.focus()
+          inputRef.value?.select()
+        } else {
+          containerRef.value?.focus()
+        }
+      })
+    } else {
+      detachKeyListener()
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  detachKeyListener()
+})
 </script>
 
 <template>
@@ -58,9 +85,13 @@ const handleKeydown = (e: KeyboardEvent) => {
       @click="handleCancel"
     >
       <div
-        class="bg-[#181924] border border-border/90 rounded-xl p-5 max-w-md w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-100"
+        ref="containerRef"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="dialog.title"
+        tabindex="-1"
+        class="bg-[#181924] border border-border/90 rounded-xl p-5 max-w-md w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-100 outline-none"
         @click.stop
-        @keydown="handleKeydown"
       >
         <!-- Dialog Header -->
         <div class="flex items-start gap-3">
@@ -68,7 +99,8 @@ const handleKeydown = (e: KeyboardEvent) => {
             :class="[
               'p-2 rounded-lg flex-shrink-0 mt-0.5',
               dialog.variant === 'destructive' ? 'bg-rose-500/20 text-rose-400' :
-              dialog.variant === 'warning' ? 'bg-amber-500/20 text-amber-400' : 'bg-primary/20 text-primary'
+              dialog.variant === 'warning' ? 'bg-amber-500/20 text-amber-400' :
+              dialog.variant === 'info' ? 'bg-sky-500/20 text-sky-400' : 'bg-primary/20 text-primary'
             ]"
           >
             <AlertCircle v-if="dialog.variant === 'destructive'" class="w-5 h-5" />
@@ -86,6 +118,7 @@ const handleKeydown = (e: KeyboardEvent) => {
 
           <button
             class="p-1 hover:bg-white/10 rounded-md text-muted-foreground hover:text-foreground transition-colors flex-shrink-0"
+            aria-label="Tutup dialog"
             @click="handleCancel"
           >
             <X class="w-4 h-4" />
@@ -100,7 +133,6 @@ const handleKeydown = (e: KeyboardEvent) => {
             type="text"
             :placeholder="dialog.promptPlaceholder"
             class="w-full bg-[#0d0e14] border border-border/80 focus:border-primary rounded-lg px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground outline-none font-mono transition-colors"
-            @keydown.enter.prevent="handleConfirm"
           />
         </div>
 

@@ -99,16 +99,25 @@ const handleBlur = () => {
   emit('close')
 }
 
+const handleKeydown = (e: KeyboardEvent) => {
+  if (props.visible && e.key === 'Escape') {
+    e.preventDefault()
+    emit('close')
+  }
+}
+
 onMounted(() => {
   window.addEventListener('click', handleClickOutside)
   window.addEventListener('blur', handleBlur)
   window.addEventListener('resize', handleResize)
+  window.addEventListener('keydown', handleKeydown)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', handleClickOutside)
   window.removeEventListener('blur', handleBlur)
   window.removeEventListener('resize', handleResize)
+  window.removeEventListener('keydown', handleKeydown)
 })
 </script>
 

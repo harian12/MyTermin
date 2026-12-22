@@ -138,24 +138,34 @@ export const shortcutFromEvent = (e: KeyboardEvent): string | null => {
 
 export const matchesShortcut = (e: KeyboardEvent, shortcut: string): boolean => {
   if (!shortcut) return false
-  const parts = shortcut.toLowerCase().split('+').map(s => s.trim())
+  const parts = shortcut.toLowerCase().split('+').map(s => s.trim()).filter(Boolean)
   const hasCtrl = parts.includes('ctrl') || parts.includes('control')
   const hasShift = parts.includes('shift')
-  const hasAlt = parts.includes('alt')
+  const hasAlt = parts.includes('alt') || parts.includes('option')
+  const hasMeta = parts.includes('meta') || parts.includes('win') || parts.includes('command') || parts.includes('os') || parts.includes('cmd')
 
   if (e.ctrlKey !== hasCtrl) return false
   if (e.shiftKey !== hasShift) return false
   if (e.altKey !== hasAlt) return false
+  if (e.metaKey !== hasMeta) return false
 
-  const keyPart = parts.find(p => !['ctrl', 'control', 'shift', 'alt', 'meta', 'command'].includes(p))
-  if (!keyPart) return false
+  const rawKeyPart = parts.find(
+    p => !['ctrl', 'control', 'shift', 'alt', 'option', 'meta', 'win', 'command', 'os', 'cmd'].includes(p)
+  )
+  if (!rawKeyPart) return false
 
-  const eventKey = e.key.toLowerCase()
-  if (eventKey === keyPart) return true
-  if (keyPart.length === 1 && e.code.toLowerCase() === `key${keyPart}`) return true
-  if (keyPart === 'space' && eventKey === ' ') return true
-  if (keyPart === 'tab' && eventKey === 'tab') return true
-  if (keyPart === 'esc' && eventKey === 'escape') return true
+  const normKeyPart = (PRETTY_KEYS[rawKeyPart] || rawKeyPart).toLowerCase()
+  const rawEventKey = e.key.toLowerCase()
+  const normEventKey = (PRETTY_KEYS[rawEventKey] || rawEventKey).toLowerCase()
+
+  if (normEventKey === normKeyPart || rawEventKey === rawKeyPart) return true
+  if (rawKeyPart.length === 1) {
+    const code = e.code.toLowerCase()
+    if (code === `key${rawKeyPart}`) return true
+    if (/^\d$/.test(rawKeyPart) && (code === `digit${rawKeyPart}` || code === `numpad${rawKeyPart}`)) {
+      return true
+    }
+  }
 
   return false
 }
@@ -224,6 +234,9 @@ export const playCompletionChime = () => {
   } catch {}
 }
 
+const isPlainObject = (v: unknown): v is Record<string, any> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
 export const useSettingsStore = () => {
   const settings = useState<TerminalSettings>('terminal-settings', () => defaultSettings)
 
@@ -233,17 +246,18 @@ export const useSettingsStore = () => {
       const raw = localStorage.getItem(SETTINGS_KEY)
       if (raw) {
         const parsed = JSON.parse(raw)
+        if (!isPlainObject(parsed)) return
         settings.value = {
           ...defaultSettings,
           ...parsed,
           keybindings: {
             ...DEFAULT_KEYBINDINGS,
-            ...(parsed.keybindings || {})
+            ...(isPlainObject(parsed.keybindings) ? parsed.keybindings : {})
           },
           notificationRules: Array.isArray(parsed.notificationRules)
             ? parsed.notificationRules
             : DEFAULT_NOTIFICATION_RULES,
-          quickCommands: parsed.quickCommands && parsed.quickCommands.length > 0
+          quickCommands: Array.isArray(parsed.quickCommands) && parsed.quickCommands.length > 0
             ? parsed.quickCommands
             : DEFAULT_QUICK_COMMANDS
         }
@@ -254,7 +268,7 @@ export const useSettingsStore = () => {
   }
 
   const isShortcut = (e: KeyboardEvent, action: keyof KeybindingConfig): boolean => {
-    const sc = settings.value.keybindings?.[action] || DEFAULT_KEYBINDINGS[action]
+    const sc = settings.value.keybindings?.[action] ?? DEFAULT_KEYBINDINGS[action]
     return sc ? matchesShortcut(e, sc) : false
   }
 
@@ -338,13 +352,26 @@ export const useSettingsStore = () => {
     return result
   })
 
-  const exportSettingsJson = (): string => JSON.stringify(settings.value, null, 2)
+  const exportSettingsJson = (): string => {
+    const sanitized: TerminalSettings = {
+      ...settings.value,
+      githubToken: '',
+      gitlabToken: ''
+    }
+    return JSON.stringify(sanitized, null, 2)
+  }
 
   const importSettingsJson = (raw: string) => {
     const parsed = JSON.parse(raw)
+    if (!isPlainObject(parsed)) {
+      throw new Error('Format JSON pengaturan tidak valid: harus berupa objek.')
+    }
     updateSettings({
       ...parsed,
-      keybindings: { ...DEFAULT_KEYBINDINGS, ...(parsed.keybindings || {}) }
+      keybindings: {
+        ...DEFAULT_KEYBINDINGS,
+        ...(isPlainObject(parsed.keybindings) ? parsed.keybindings : {})
+      }
     })
   }
 

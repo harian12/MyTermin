@@ -1,4 +1,5 @@
 import * as monaco from 'monaco-editor'
+import { resolveRelativePath, resolveImportCandidateBases } from '~/utils/monacoTypeScriptManager'
 
 const IGNORED_KEYWORDS = new Set([
   'const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while',
@@ -12,53 +13,132 @@ const IGNORED_KEYWORDS = new Set([
   'func', 'package'
 ])
 
-export function getDeclarationRegex(word: string): RegExp {
-  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const CASE_INSENSITIVE_LANGS = new Set(['php', 'sql', 'ini', 'bat'])
+const NON_CODE_ASSET_EXT_RE = /\.(css|scss|less|sass|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|mp4|mp3|pdf|zip)$/i
+
+const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+const findWordColumn = (lineContent: string, word: string, caseInsensitive = false): number => {
+  const re = new RegExp(`\\b${escapeRegExp(word)}\\b`, caseInsensitive ? 'i' : '')
+  const match = re.exec(lineContent)
+  return match ? match.index : -1
+}
+
+export function getDeclarationRegex(word: string, caseInsensitive = false): RegExp {
+  const escaped = escapeRegExp(word)
   return new RegExp(
     `(?:` +
     // JS/TS: function foo, async function foo, export function foo
-    `(?:export\\s+)?(?:async\\s+)?function\\s*\\*?\\s+${escaped}\\b|` +
+    `(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?function\\s*\\*?\\s+${escaped}\\b|` +
     // JS/TS: const foo =, let foo =, var foo =
     `(?:export\\s+)?(?:const|let|var)\\s+${escaped}\\s*[:=]|` +
     // JS/TS/PHP/Java/C++: class foo, interface foo, type foo =
-    `(?:export\\s+)?(?:class|interface|enum)\\s+${escaped}\\b|` +
+    `(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?(?:class|interface|enum)\\s+${escaped}\\b|` +
     `(?:export\\s+)?type\\s+${escaped}\\s*=|` +
     // Python: def foo(, class foo(
     `def\\s+${escaped}\\s*\\(|` +
     `class\\s+${escaped}\\s*[:\\(]|` +
     // Rust: fn foo(, pub fn foo(, struct foo, enum foo, trait foo
-    `(?:pub(?:\\([^)]+\\))?\\s+)?(?:fn|struct|enum|trait|type)\\s+${escaped}\\b|` +
+    `(?:pub(?:\\([^)]+\\))?\\s+)?(?:async\\s+)?(?:fn|struct|enum|trait|type)\\s+${escaped}\\b|` +
     // Go: func foo(, func (x *Y) foo(
     `func\\s+(?:\\([^)]+\\)\\s+)?${escaped}\\b|` +
-    // Method shorthand: foo(args) { or foo: (args) =>
-    `^\\s*(?:async\\s+)?${escaped}\\s*\\([^)]*\\)\\s*\\{?|` +
+    // Method shorthand: wajib diikuti '{' agar tidak cocok dengan call site foo(bar)
+    `^\\s*(?:(?:public|private|protected|static|override|readonly|async)\\s+)*${escaped}\\s*(?:<[^>]*>)?\\s*\\([^)]*\\)\\s*(?::\\s*[^{;=]+)?\\{|` +
     `^\\s*${escaped}\\s*:\\s*(?:async\\s*)?\\([^)]*\\)\\s*=>` +
     `)`,
-    'i'
+    caseInsensitive ? 'i' : ''
   )
 }
 
-export function getImportPathForSymbol(content: string, word: string): string | null {
-  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const importRegex = new RegExp(
-    `import\\s+(?:(?:\\{[^}]*?\\b${escaped}\\b[^}]*?\\})|(?:\\b${escaped}\\b))\\s+from\\s+['"]([^'"]+)['"]`,
-    'i'
-  )
-  const match = content.match(importRegex)
-  if (match && match[1]) {
-    return match[1]
+export interface ImportSymbolInfo {
+  path: string
+  exportedName: string
+  isNamespace?: boolean
+  isDefault?: boolean
+}
+
+export function getImportInfoForSymbol(content: string, word: string): ImportSymbolInfo | null {
+  const escaped = escapeRegExp(word)
+
+  // Match ES module import statements including:
+  // - import { Foo } from '...'
+  // - import type { Foo, Bar as Baz } from '...'
+  // - import Foo from '...'
+  // - import Default, { Foo, Bar as Baz } from '...'
+  // - import * as Foo from '...'
+  // - import type Foo from '...'
+  const importStatementRe = /import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g
+  let m: RegExpExecArray | null
+  while ((m = importStatementRe.exec(content)) !== null) {
+    const clause = m[1]!.trim()
+    const modPath = m[2]!
+
+    // Namespace import: * as Foo
+    const nsMatch = clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)
+    if (nsMatch && nsMatch[1] === word) {
+      return { path: modPath, exportedName: word, isNamespace: true }
+    }
+
+    // Named imports: { Foo, Bar as Baz, type Qux }
+    const bracesMatch = clause.match(/\{([^}]*)\}/)
+    if (bracesMatch && bracesMatch[1]) {
+      const specs = bracesMatch[1].split(',').map((s) => s.trim()).filter(Boolean)
+      for (const spec of specs) {
+        const cleanSpec = spec.replace(/^type\s+/, '').trim()
+        const aliasMatch = cleanSpec.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/)
+        if (aliasMatch && aliasMatch[2] === word) {
+          return { path: modPath, exportedName: aliasMatch[1]! }
+        }
+        if (cleanSpec === word) {
+          return { path: modPath, exportedName: word }
+        }
+      }
+    }
+
+    // Default import (possibly combined with named/namespace): Default, { Foo }
+    const defaultPart = clause.replace(/\{[^}]*\}/, '').replace(/\*\s+as\s+[A-Za-z_$][\w$]*/, '').replace(/,/g, '').trim()
+    if (defaultPart === word) {
+      return { path: modPath, exportedName: word, isDefault: true }
+    }
   }
 
-  const requireRegex = new RegExp(
-    `(?:const|let|var)\\s+(?:(?:\\{[^}]*?\\b${escaped}\\b[^}]*?\\})|(?:\\b${escaped}\\b))\\s*=\\s*require\\(['"]([^'"]+)['"]\\)`,
-    'i'
+  // CommonJS require: const Foo = require('...') / const { Orig: Foo } = require('...')
+  const requireRe = new RegExp(
+    `(?:const|let|var)\\s+(\\{[^}]*\\}|[A-Za-z_$][\\w$]*)\\s*=\\s*require\\(\\s*['"]([^'"]+)['"]\\s*\\)`,
+    'g'
   )
-  const reqMatch = content.match(requireRegex)
-  if (reqMatch && reqMatch[1]) {
-    return reqMatch[1]
+  while ((m = requireRe.exec(content)) !== null) {
+    const binding = m[1]!.trim()
+    const modPath = m[2]!
+    if (binding === word) {
+      return { path: modPath, exportedName: word, isDefault: true }
+    }
+    if (binding.startsWith('{') && binding.endsWith('}')) {
+      const inner = binding.slice(1, -1).split(',').map((s) => s.trim()).filter(Boolean)
+      for (const spec of inner) {
+        const aliasMatch = spec.match(/^([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)$/)
+        if (aliasMatch && aliasMatch[2] === word) {
+          return { path: modPath, exportedName: aliasMatch[1]! }
+        }
+        if (spec === word) {
+          return { path: modPath, exportedName: word }
+        }
+      }
+    }
+  }
+
+  // Simple fallback match for edge cases
+  const simpleRe = new RegExp(`import\\s+(?:type\\s+)?\\{[^}]*?\\b${escaped}\\b[^}]*?\\}\\s+from\\s+['"]([^'"]+)['"]`)
+  const simpleMatch = simpleRe.exec(content)
+  if (simpleMatch && simpleMatch[1]) {
+    return { path: simpleMatch[1], exportedName: word }
   }
 
   return null
+}
+
+export function getImportPathForSymbol(content: string, word: string): string | null {
+  return getImportInfoForSymbol(content, word)?.path ?? null
 }
 
 interface SearchResultItem {
@@ -119,7 +199,9 @@ export function registerUniversalDefinitionProvider(
       const word = wordInfo.word.trim()
       if (word.length < 2 || IGNORED_KEYWORDS.has(word)) return null
 
-      const declRegex = getDeclarationRegex(word)
+      const langId = model.getLanguageId ? model.getLanguageId() : ''
+      const caseInsensitive = CASE_INSENSITIVE_LANGS.has(langId)
+      const declRegex = getDeclarationRegex(word, caseInsensitive)
 
       // 1. Cari deklarasi di file yang sama (batasi 10.000 baris agar tidak freeze)
       const lineCount = Math.min(model.getLineCount(), 10000)
@@ -128,7 +210,7 @@ export function registerUniversalDefinitionProvider(
         if (i === position.lineNumber) continue
         const lineContent = model.getLineContent(i)
         if (declRegex.test(lineContent)) {
-          const col = lineContent.indexOf(word)
+          const col = findWordColumn(lineContent, word, caseInsensitive)
           return {
             uri: model.uri,
             range: new monaco.Range(
@@ -143,59 +225,53 @@ export function registerUniversalDefinitionProvider(
 
       if (_token?.isCancellationRequested) return null
 
-      // 2. Periksa apakah simbol di-import dari file relatif
+      // 2. Periksa apakah simbol di-import dari file relatif / alias
       const currentFilePath = model.uri.fsPath || model.uri.path || ''
       const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
       if (isTauri) {
         const fullContent = model.getValue()
-        const importTarget = getImportPathForSymbol(fullContent, word)
+        const importInfo = getImportInfoForSymbol(fullContent, word)
 
-        if (importTarget && currentFilePath) {
+        if (importInfo && currentFilePath && !NON_CODE_ASSET_EXT_RE.test(importInfo.path)) {
           try {
             const { invoke } = await import('@tauri-apps/api/core')
             const normCurrent = currentFilePath.replace(/^[/\\]+([A-Za-z]:)/, '$1').replace(/\//g, '\\')
             const lastSlash = Math.max(normCurrent.lastIndexOf('\\'), normCurrent.lastIndexOf('/'))
             const currentDir = lastSlash > 0 ? normCurrent.substring(0, lastSlash) : ''
 
-            let candidateBase = ''
-            if (importTarget.startsWith('.')) {
-              candidateBase = `${currentDir}\\${importTarget.replace(/^[./\\]+/, '').replace(/\//g, '\\')}`
-            } else if ((importTarget.startsWith('@/') || importTarget.startsWith('~/')) && getProjectRoot) {
-              const root = getProjectRoot()
-              if (root) {
-                candidateBase = `${root.replace(/[/\\]+$/, '')}\\${importTarget.substring(2).replace(/\//g, '\\')}`
-              }
-            }
+            const root = getProjectRoot ? getProjectRoot() : undefined
+            const candidateBases = resolveImportCandidateBases(importInfo.path, currentDir, root)
+            const targetSymbol = importInfo.exportedName || word
+            const targetDeclRegex = getDeclarationRegex(targetSymbol, caseInsensitive)
+            const exts = ['', '.ts', '.tsx', '.d.ts', '.js', '.jsx', '.vue', '\\index.ts', '\\index.tsx', '\\index.js']
 
-            if (candidateBase) {
-              const exts = ['', '.ts', '.js', '.vue', '.tsx', '.jsx', '\\index.ts', '\\index.js']
+            for (const candidateBase of candidateBases) {
               for (const ext of exts) {
+                if (_token?.isCancellationRequested) return null
                 const targetFile = `${candidateBase}${ext}`
                 try {
                   const targetContent = await invoke<string>('read_file_content', { path: targetFile })
-                  if (targetContent) {
+                  if (typeof targetContent === 'string' && targetContent.length > 0) {
                     const targetUri = monaco.Uri.file(targetFile)
-                    if (!monaco.editor.getModel(targetUri)) {
-                      monaco.editor.createModel(targetContent, undefined, targetUri)
-                    }
-                    const lines = targetContent.split('\n')
-                    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-                      const lineText = lines[lineIdx]!
-                      if (declRegex.test(lineText)) {
-                        const col = lineText.indexOf(word)
-                        return {
-                          uri: targetUri,
-                          range: new monaco.Range(
-                            lineIdx + 1,
-                            col >= 0 ? col + 1 : 1,
-                            lineIdx + 1,
-                            col >= 0 ? col + 1 + word.length : lineText.length + 1
-                          )
+                    if (!importInfo.isNamespace) {
+                      const lines = targetContent.split('\n')
+                      for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+                        const lineText = lines[lineIdx]!
+                        if (targetDeclRegex.test(lineText)) {
+                          const col = findWordColumn(lineText, targetSymbol, caseInsensitive)
+                          return {
+                            uri: targetUri,
+                            range: new monaco.Range(
+                              lineIdx + 1,
+                              col >= 0 ? col + 1 : 1,
+                              lineIdx + 1,
+                              col >= 0 ? col + 1 + targetSymbol.length : lineText.length + 1
+                            )
+                          }
                         }
                       }
                     }
-                    // Jika deklarasi tidak ditemukan spesifik tapi file valid di-import,
-                    // arahkan ke baris 1 file tersebut
+                    // File valid di-import; arahkan ke baris 1 tanpa membocorkan model permanen
                     return {
                       uri: targetUri,
                       range: new monaco.Range(1, 1, 1, 1)
@@ -221,7 +297,7 @@ export function registerUniversalDefinitionProvider(
               const searchResults = await invoke<SearchResultItem[]>('search_in_files', {
                 rootPath,
                 query: word,
-                matchCase: true,
+                matchCase: !caseInsensitive,
                 maxResults: 30
               })
 
@@ -229,37 +305,24 @@ export function registerUniversalDefinitionProvider(
 
               for (const item of searchResults) {
                 if (declRegex.test(item.line_content)) {
-                  const col = item.col_start || item.line_content.indexOf(word)
+                  const col = findWordColumn(item.line_content, word, caseInsensitive)
+                  const fallbackCol = typeof item.col_start === 'number' ? item.col_start : 0
+                  const startCol = col >= 0 ? col : fallbackCol
                   matchingLocations.push({
                     uri: monaco.Uri.file(item.file_path),
                     range: new monaco.Range(
                       item.line_number,
-                      col >= 0 ? col + 1 : 1,
+                      startCol + 1,
                       item.line_number,
-                      col >= 0 ? col + 1 + word.length : item.line_content.length + 1
+                      startCol + 1 + word.length
                     )
                   })
                 }
               }
 
               if (matchingLocations.length > 0) {
-                for (const loc of matchingLocations) {
-                  if (!monaco.editor.getModel(loc.uri)) {
-                    const filePath = loc.uri.fsPath || loc.uri.path
-                    if (filePath) {
-                      try {
-                        const content = await invoke<string>('read_file_content', { path: filePath })
-                        if (!monaco.editor.getModel(loc.uri)) {
-                          monaco.editor.createModel(content, undefined, loc.uri)
-                        }
-                      } catch {
-                        if (!monaco.editor.getModel(loc.uri)) {
-                          monaco.editor.createModel('', undefined, loc.uri)
-                        }
-                      }
-                    }
-                  }
-                }
+                // Jangan membuat puluhan ITextModel permanen untuk hasil pencarian;
+                // patchMonacoTextModelService akan memuat konten secara lazy saat user membuka/peek.
                 return matchingLocations.length === 1 ? matchingLocations[0]! : matchingLocations
               }
             } catch {

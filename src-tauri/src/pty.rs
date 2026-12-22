@@ -1,8 +1,11 @@
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize, Child};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter};
 
@@ -26,9 +29,18 @@ pub struct PtyStats {
 
 // Script injeksi shell integration untuk PowerShell.
 // Mengirim status command (selesai/durasi/exit code/cwd/git branch) ke frontend lewat
-// OSC 1337 ; MyTermin=<base64 json> agar xterm.js bisa.metadata tanpa parses ANSI prompt.
+// OSC 1337 ; MyTermin=<base64 json> agar xterm.js bisa membaca metadata tanpa parsing ANSI prompt.
 const POWERSHELL_INIT_SCRIPT: &str = r#"
-$global:MyTerminPromptStamp = $null
+if (-not $global:MyTerminPromptStamp) {
+  $global:MyTerminPromptStamp = $null
+}
+
+if (-not $global:MyTerminOrigPrompt -and (Test-Path Function:\Prompt)) {
+  $existing = (Get-Command Prompt).ScriptBlock
+  if ($existing -and ($existing.ToString() -notmatch 'MyTermin-Report')) {
+    $global:MyTerminOrigPrompt = $existing
+  }
+}
 
 function global:MyTermin-GetBranch {
   try {
@@ -56,16 +68,30 @@ function global:MyTermin-Report($exitCode, $durationMs, $branch) {
 }
 
 function global:Prompt {
+  # Tangkap $? pada baris pertama sebelum cmdlet apa pun mengubah nilainya
+  $lastOk = $?
   $now = Get-Date
   $ms = 0
   if ($global:MyTerminPromptStamp) {
     $ms = [int]($now - $global:MyTerminPromptStamp).TotalMilliseconds
   }
   $code = 0
-  if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE }
+  if (-not $lastOk) {
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+      $code = [int]$LASTEXITCODE
+    } else {
+      $code = 1
+    }
+  }
   $branch = MyTermin-GetBranch
   MyTermin-Report $code $ms $branch
   $global:MyTerminPromptStamp = $now
+
+  if ($global:MyTerminOrigPrompt) {
+    try {
+      return (& $global:MyTerminOrigPrompt)
+    } catch { }
+  }
 
   $loc = $executionContext.SessionState.Path.CurrentLocation.Path
   $suffix = ''
@@ -76,8 +102,20 @@ function global:Prompt {
 
 // Versi bash (Git Bash / MSYS) untuk shell integration yang sama.
 const BASH_INIT_SCRIPT: &str = r#"
+[ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc"
+
 __mytermin_branch() {
   git rev-parse --abbrev-ref HEAD 2>/dev/null
+}
+
+__mytermin_json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
 }
 
 __mytermin_report() {
@@ -86,8 +124,11 @@ __mytermin_report() {
   local branch=$3
   local cwd
   cwd=$(pwd)
+  local esc_cwd esc_branch
+  esc_cwd=$(__mytermin_json_escape "$cwd")
+  esc_branch=$(__mytermin_json_escape "$branch")
   local payload
-  payload=$(printf '{"state":"idle","exit":%s,"ms":%s,"cwd":"%s","branch":"%s"}' "$code" "$ms" "$cwd" "$branch")
+  payload=$(printf '{"state":"idle","exit":%s,"ms":%s,"cwd":"%s","branch":"%s"}' "$code" "$ms" "$esc_cwd" "$esc_branch")
   local b64
   b64=$(printf '%s' "$payload" | base64 | tr -d '\n')
   printf '\033]1337;MyTermin=%s\a' "$b64"
@@ -96,38 +137,198 @@ __mytermin_report() {
 __mytermin_prompt() {
   local exit_code=$?
   local now
-  now=$(date +%s%3N)
+  now=$(date +%s%3N 2>/dev/null)
+  case "$now" in
+    *N*|'') now=$(( $(date +%s) * 1000 )) ;;
+  esac
   local branch
   branch=$(__mytermin_branch)
   if [ -n "$__MYTERMIN_STAMP" ]; then
     __mytermin_report "$exit_code" "$((now - __MYTERMIN_STAMP))" "$branch"
   fi
   __MYTERMIN_STAMP=$now
-  local suffix=""
-  [ -n "$branch" ] && suffix=" [$branch]"
-  printf '\033[32m%s\033[0m%s$ ' "$(pwd)" "$suffix"
+  local safe_branch=""
+  if [ -n "$branch" ]; then
+    safe_branch="${branch//[\$\`\\]/}"
+    PS1='\[\033[32m\]\w\[\033[0m\] ['"$safe_branch"']\$ '
+  else
+    PS1='\[\033[32m\]\w\[\033[0m\]\$ '
+  fi
 }
-PS1='$(__mytermin_prompt)'
+
 PROMPT_COMMAND=__mytermin_prompt
 "#;
 
+fn init_script_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("MyTermin");
+            }
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            let trimmed = user_profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".mytermin");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("mytermin");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".local").join("share").join("mytermin");
+            }
+        }
+    }
+    std::env::temp_dir().join("mytermin")
+}
+
 fn write_init_script(file_name: &str, content: &str) -> Option<String> {
-    let path = std::env::temp_dir().join(file_name);
+    let dir = init_script_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(file_name);
     if let Ok(existing) = std::fs::read_to_string(&path) {
         if existing == content {
             return Some(path.to_string_lossy().to_string());
         }
     }
     std::fs::write(&path, content).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Some(path.to_string_lossy().to_string())
+}
+
+fn parse_shell_command(target_shell: &str) -> (String, Vec<String>) {
+    let trimmed = target_shell.trim();
+    if trimmed.is_empty() {
+        let default = if cfg!(target_os = "windows") {
+            "powershell.exe"
+        } else {
+            "bash"
+        };
+        return (default.to_string(), Vec::new());
+    }
+
+    // Jika path lengkap shell langsung ada di disk (mis. "C:\Program Files\PowerShell\7\pwsh.exe"),
+    // jangan pernah di-split berdasarkan spasi.
+    let unquoted = trimmed.trim_matches('"');
+    if Path::new(trimmed).exists() || Path::new(unquoted).exists() {
+        return (unquoted.to_string(), Vec::new());
+    }
+
+    // Jika executable dibungkus tanda kutip: "\"C:\\Program Files\\Git\\bin\\bash.exe\" --login"
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(close_idx) = after_open.find('"') {
+            let program = after_open[..close_idx].to_string();
+            let rest = after_open[close_idx + 1..].trim();
+            let args = if rest.is_empty() {
+                Vec::new()
+            } else {
+                rest.split_whitespace().map(|p| p.to_string()).collect()
+            };
+            return (program, args);
+        }
+    }
+
+    // Penanganan khusus "wsl.exe -d <nama distro>" agar nama distro dengan spasi tidak terpotong
+    if trimmed.is_ascii() {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find(" -d ") {
+            let program = trimmed[..pos].trim().to_string();
+            let distro = trimmed[pos + 4..].trim().trim_matches('"').to_string();
+            if !program.is_empty() && !distro.is_empty() {
+                return (program, vec!["-d".to_string(), distro]);
+            }
+        }
+    } else if let Some(pos) = trimmed.find(" -d ") {
+        let program = trimmed[..pos].trim().to_string();
+        let distro = trimmed[pos + 4..].trim().trim_matches('"').to_string();
+        if !program.is_empty() && !distro.is_empty() {
+            return (program, vec!["-d".to_string(), distro]);
+        }
+    }
+
+    // Shell command line umum
+    let mut parts = trimmed.split_whitespace();
+    if let Some(program) = parts.next() {
+        let args = parts.map(|p| p.to_string()).collect();
+        (program.to_string(), args)
+    } else {
+        (trimmed.to_string(), Vec::new())
+    }
+}
+
+fn default_home_dir() -> Option<String> {
+    if cfg!(target_os = "windows") {
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && Path::new(s.trim()).is_dir())
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty() && Path::new(s.trim()).is_dir())
+            })
+    } else {
+        std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && Path::new(s.trim()).is_dir())
+    }
+}
+
+fn is_conhost_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("conhost.exe")
+}
+
+fn collect_descendants(
+    root: Pid,
+    children_map: &HashMap<Pid, Vec<Pid>>,
+    out: &mut Vec<Pid>,
+    visited: &mut HashSet<Pid>,
+) {
+    let mut stack = vec![root];
+    while let Some(curr) = stack.pop() {
+        if !visited.insert(curr) {
+            continue;
+        }
+        out.push(curr);
+        if let Some(kids) = children_map.get(&curr) {
+            for kid in kids {
+                if !visited.contains(kid) {
+                    stack.push(*kid);
+                }
+            }
+        }
+    }
 }
 
 pub struct PtySession {
     pub pid: Option<u32>,
+    pub generation: u64,
     pub child: Box<dyn Child + Send>,
     pub master: Box<dyn MasterPty + Send>,
-    pub writer: Box<dyn Write + Send>,
+    pub writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub cwd: Option<String>,
+    pub last_osc_cwd_at: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -136,7 +337,8 @@ pub struct PtyManager {
     sys: Arc<Mutex<System>>,
     // Cache statistik global: semua caller get_all_stats berbagi snapshot yang sama.
     // Mencegah N× full-process refresh tiap 2 detik ketika banyak terminal aktif.
-    stats_cache: Arc<Mutex<Option<(std::time::Instant, HashMap<String, PtyStats>)>>>,
+    stats_cache: Arc<Mutex<Option<(Instant, HashMap<String, PtyStats>)>>>,
+    next_gen: Arc<AtomicU64>,
 }
 
 impl PtyManager {
@@ -145,6 +347,7 @@ impl PtyManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             sys: Arc::new(Mutex::new(System::new())),
             stats_cache: Arc::new(Mutex::new(None)),
+            next_gen: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -163,11 +366,14 @@ impl PtyManager {
         // yang menumpuk (insert di bawah akan menimpa sesi lama tanpa kill).
         self.kill_pty(&id)?;
 
+        let safe_cols = cols.max(1);
+        let safe_rows = rows.max(1);
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
-                rows,
-                cols,
+                rows: safe_rows,
+                cols: safe_cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -181,17 +387,7 @@ impl PtyManager {
             }
         });
 
-        // Shell boleh berupa command line utuh (mis. "wsl.exe -d Ubuntu"),
-        // sehingga distro WSL bisa dipilih tanpa menambah argumen terpisah.
-        let mut shell_program = target_shell.clone();
-        let mut extra_args: Vec<String> = Vec::new();
-        if target_shell.contains(' ') {
-            let mut parts = target_shell.split_whitespace();
-            if let Some(program) = parts.next() {
-                shell_program = program.to_string();
-                extra_args = parts.map(|p| p.to_string()).collect();
-            }
-        }
+        let (shell_program, extra_args) = parse_shell_command(&target_shell);
 
         let mut cmd = CommandBuilder::new(&shell_program);
         cmd.env("TERM", "xterm-256color");
@@ -217,19 +413,34 @@ impl PtyManager {
 
         if cfg!(target_os = "windows") {
             let lower = shell_program.to_lowercase();
-            if lower.ends_with("powershell.exe") || lower.ends_with("pwsh.exe") || lower == "powershell" || lower == "pwsh" {
+            if lower.ends_with("powershell.exe")
+                || lower.ends_with("pwsh.exe")
+                || lower == "powershell"
+                || lower == "pwsh"
+            {
                 let mut setup = String::from("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Console]::InputEncoding=[System.Text.Encoding]::UTF8; chcp 65001 > $null");
                 if use_shell_integration {
-                    if let Some(script_path) = write_init_script("mytermin_shell_init.ps1", POWERSHELL_INIT_SCRIPT) {
+                    if let Some(script_path) =
+                        write_init_script("mytermin_shell_init.ps1", POWERSHELL_INIT_SCRIPT)
+                    {
                         setup.push_str(&format!("; . '{}'", script_path.replace('\'', "''")));
                     }
                 }
-                cmd.args(["-ExecutionPolicy", "Bypass", "-NoExit", "-NoLogo", "-Command", &setup]);
+                cmd.args([
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-NoExit",
+                    "-NoLogo",
+                    "-Command",
+                    &setup,
+                ]);
             } else if lower.ends_with("cmd.exe") || lower == "cmd" {
                 cmd.args(["/K", "chcp 65001 > nul"]);
             } else if lower.ends_with("bash.exe") || lower == "bash" {
                 if use_shell_integration {
-                    if let Some(script_path) = write_init_script("mytermin_shell_init.sh", BASH_INIT_SCRIPT) {
+                    if let Some(script_path) =
+                        write_init_script("mytermin_shell_init.sh", BASH_INIT_SCRIPT)
+                    {
                         cmd.args(["--init-file", &script_path]);
                     }
                 }
@@ -239,33 +450,71 @@ impl PtyManager {
         let mut effective_cwd: Option<String> = None;
         if let Some(dir) = cwd {
             let clean_dir = dir.trim_matches('"').trim();
-            if !clean_dir.is_empty() && std::path::Path::new(clean_dir).exists() {
+            if !clean_dir.is_empty() && Path::new(clean_dir).is_dir() {
                 cmd.cwd(clean_dir);
                 effective_cwd = Some(clean_dir.to_string());
             }
         }
         if effective_cwd.is_none() {
-            effective_cwd = std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string());
+            if let Some(home) = default_home_dir() {
+                cmd.cwd(&home);
+                effective_cwd = Some(home);
+            }
         }
 
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("Failed to spawn command: {}", e))?;
-        
+
         let pid = child.process_id();
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("Failed to clone reader: {}", e))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("Failed to take writer: {}", e))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to clone reader: {}", e));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to take writer: {}", e));
+            }
+        };
 
-        let session_id = id.clone();
-        let app_handle = app.clone();
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let writer_arc = Arc::new(Mutex::new(writer));
+
+        // Masukkan sesi ke map sebelum thread reader/emitter berjalan agar emitter exit cleanup
+        // tidak pernah mengalami race condition.
+        {
+            let mut sessions = self.sessions.lock().map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                e.to_string()
+            })?;
+            sessions.insert(
+                id.clone(),
+                PtySession {
+                    pid,
+                    generation,
+                    child,
+                    master: pair.master,
+                    writer: writer_arc,
+                    cwd: effective_cwd,
+                    last_osc_cwd_at: None,
+                },
+            );
+        }
+
+        let session_id = id;
+        let app_handle = app;
+        let sessions_ref = Arc::clone(&self.sessions);
+        let cache_ref = Arc::clone(&self.stats_cache);
         let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(128);
 
         // Reader thread membaca raw bytes dari PTY dengan backpressure channel
@@ -301,7 +550,7 @@ impl PtyManager {
                         Ok(more) => combined.extend_from_slice(&more),
                         Err(_) => {
                             if combined.len() < 1024 {
-                                if let Ok(more) = rx.recv_timeout(std::time::Duration::from_millis(4)) {
+                                if let Ok(more) = rx.recv_timeout(Duration::from_millis(4)) {
                                     combined.extend_from_slice(&more);
                                     continue;
                                 }
@@ -311,26 +560,36 @@ impl PtyManager {
                     }
                 }
 
-                match std::str::from_utf8(&combined) {
-                    Ok(valid_str) => {
-                        let _ = app_handle.emit(&event_name, valid_str);
-                    }
-                    Err(e) => {
-                        let valid_up_to = e.valid_up_to();
-                        if valid_up_to > 0 {
-                            if let Ok(valid_str) = std::str::from_utf8(&combined[..valid_up_to]) {
-                                let _ = app_handle.emit(&event_name, valid_str);
+                let mut cursor = 0usize;
+                let mut out = String::new();
+                while cursor < combined.len() {
+                    match std::str::from_utf8(&combined[cursor..]) {
+                        Ok(valid_str) => {
+                            out.push_str(valid_str);
+                            cursor = combined.len();
+                        }
+                        Err(e) => {
+                            let valid_up_to = e.valid_up_to();
+                            if valid_up_to > 0 {
+                                if let Ok(valid_str) =
+                                    std::str::from_utf8(&combined[cursor..cursor + valid_up_to])
+                                {
+                                    out.push_str(valid_str);
+                                }
+                            }
+                            if let Some(error_len) = e.error_len() {
+                                out.push('\u{FFFD}');
+                                cursor += valid_up_to + error_len;
+                            } else {
+                                leftover = combined[cursor + valid_up_to..].to_vec();
+                                break;
                             }
                         }
-                        if let Some(error_len) = e.error_len() {
-                            let remaining_start = valid_up_to + error_len;
-                            if remaining_start < combined.len() {
-                                leftover = combined[remaining_start..].to_vec();
-                            }
-                        } else {
-                            leftover = combined[valid_up_to..].to_vec();
-                        }
                     }
+                }
+
+                if !out.is_empty() {
+                    let _ = app_handle.emit(&event_name, out);
                 }
             }
 
@@ -338,57 +597,76 @@ impl PtyManager {
                 let data = String::from_utf8_lossy(&leftover).to_string();
                 let _ = app_handle.emit(&event_name, data);
             }
+
+            // Bersihkan sesi hanya jika generation masih cocok (bukan sesi baru hasil respawn).
+            let removed = {
+                if let Ok(mut sessions) = sessions_ref.lock() {
+                    let matches = sessions
+                        .get(&session_id)
+                        .map(|s| s.generation == generation)
+                        .unwrap_or(false);
+                    if matches {
+                        let item = sessions.remove(&session_id);
+                        if let Ok(mut cache) = cache_ref.lock() {
+                            if let Some((_, map)) = cache.as_mut() {
+                                map.remove(&session_id);
+                            }
+                        }
+                        item
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(mut session) = removed {
+                let _ = session.child.wait();
+            }
+
             let exit_event = format!("pty-exit-{}", session_id);
             let _ = app_handle.emit(&exit_event, ());
         });
-
-        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
-        sessions.insert(
-            id,
-            PtySession {
-                pid,
-                child,
-                master: pair.master,
-                writer,
-                cwd: effective_cwd,
-            },
-        );
 
         Ok(())
     }
 
     pub fn write_pty(&self, id: &str, data: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
-        if let Some(session) = sessions.get_mut(id) {
-            if let Err(e) = session.writer.write_all(data.as_bytes()) {
-                // Jangan gagal jika pipe terminal sudah ditutup di Windows (os error 232 / BrokenPipe)
-                if e.kind() == std::io::ErrorKind::BrokenPipe
-                    || e.raw_os_error() == Some(232)
-                {
-                    return Ok(());
-                }
-                return Err(format!("Write failed: {}", e));
+        // Clone Arc writer lalu segera lepas lock sessions agar I/O pipe tidak memblokir sesi lain
+        let writer_arc = {
+            let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+            match sessions.get(id) {
+                Some(session) => Arc::clone(&session.writer),
+                None => return Ok(()),
             }
-            if let Err(e) = session.writer.flush() {
-                if e.kind() == std::io::ErrorKind::BrokenPipe
-                    || e.raw_os_error() == Some(232)
-                {
-                    return Ok(());
-                }
-                return Err(format!("Flush failed: {}", e));
+        };
+
+        let mut writer = writer_arc.lock().map_err(|e| e.to_string())?;
+        if let Err(e) = writer.write_all(data.as_bytes()) {
+            // Jangan gagal jika pipe terminal sudah ditutup di Windows (os error 232 / BrokenPipe)
+            if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
+                return Ok(());
             }
-            Ok(())
-        } else {
-            Ok(())
+            return Err(format!("Write failed: {}", e));
         }
+        if let Err(e) = writer.flush() {
+            if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
+                return Ok(());
+            }
+            return Err(format!("Flush failed: {}", e));
+        }
+        Ok(())
     }
 
     pub fn resize_pty(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let safe_cols = cols.max(1);
+        let safe_rows = rows.max(1);
         let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
         if let Some(session) = sessions.get(id) {
             if let Err(e) = session.master.resize(PtySize {
-                rows,
-                cols,
+                rows: safe_rows,
+                cols: safe_cols,
                 pixel_width: 0,
                 pixel_height: 0,
             }) {
@@ -436,6 +714,7 @@ impl PtyManager {
                 }
             }
             let _ = session.child.kill();
+            let _ = session.child.wait();
         }
         Ok(())
     }
@@ -465,77 +744,115 @@ impl PtyManager {
                 }
             }
             let _ = session.child.kill();
+            let _ = session.child.wait();
         }
     }
 
     pub fn update_session_cwd(&self, id: &str, cwd: &str) {
+        self.update_session_cwd_inner(id, cwd, true);
+    }
+
+    fn update_session_cwd_inner(&self, id: &str, cwd: &str, from_osc: bool) {
+        let clean = cwd.trim_matches('"').trim();
+        if clean.is_empty() {
+            return;
+        }
         if let Ok(mut sessions) = self.sessions.lock() {
             if let Some(session) = sessions.get_mut(id) {
-                let clean = cwd.trim_matches('"').trim();
-                if !clean.is_empty() {
-                    session.cwd = Some(clean.to_string());
+                if !from_osc && session.last_osc_cwd_at.is_some() {
+                    // Jangan timpa CWD akurat dari OSC shell integration dengan proc.cwd() yang sering basi
+                    return;
+                }
+                session.cwd = Some(clean.to_string());
+                if from_osc {
+                    session.last_osc_cwd_at = Some(Instant::now());
                 }
             }
         }
     }
 
     pub fn get_session_cwd(&self, id: &str) -> Option<String> {
-        let (raw_pid, fallback_cwd) = {
+        let (raw_pid, fallback_cwd, has_osc_cwd) = {
             let sessions = self.sessions.lock().ok()?;
             let session = sessions.get(id)?;
-            (session.pid, session.cwd.clone())
+            (
+                session.pid,
+                session.cwd.clone(),
+                session.last_osc_cwd_at.is_some(),
+            )
         };
+
+        if has_osc_cwd && fallback_cwd.is_some() {
+            return fallback_cwd;
+        }
+
+        let mut detected: Option<String> = None;
 
         if let Some(pid) = raw_pid {
             let parent_sys_pid = Pid::from_u32(pid);
             if let Ok(mut sys) = self.sys.lock() {
+                // Refresh pohon proses minimal tanpa .with_exe
                 sys.refresh_processes_specifics(
                     ProcessesToUpdate::All,
                     true,
-                    ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+                    ProcessRefreshKind::nothing(),
                 );
 
-                let mut relevant_pids = vec![parent_sys_pid];
+                let mut children_map: HashMap<Pid, Vec<Pid>> = HashMap::new();
                 for (p_id, p_info) in sys.processes() {
                     if let Some(p_parent) = p_info.parent() {
-                        if p_parent == parent_sys_pid {
-                            relevant_pids.push(*p_id);
-                        }
+                        children_map.entry(p_parent).or_default().push(*p_id);
                     }
                 }
 
-                sys.refresh_processes_specifics(
-                    ProcessesToUpdate::Some(&relevant_pids),
-                    true,
-                    ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
-                );
+                let mut relevant_pids = Vec::new();
+                let mut visited = HashSet::new();
+                collect_descendants(parent_sys_pid, &children_map, &mut relevant_pids, &mut visited);
 
-                // Cek anak proses terlebih dahulu
-                for (_p_id, p_info) in sys.processes() {
-                    if let Some(p_parent) = p_info.parent() {
-                        if p_parent == parent_sys_pid {
-                            if let Some(child_cwd) = p_info.cwd() {
-                                let c_str = child_cwd.to_string_lossy().to_string();
-                                if !c_str.is_empty() {
-                                    self.update_session_cwd(id, &c_str);
-                                    return Some(c_str);
-                                }
+                if !relevant_pids.is_empty() {
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&relevant_pids),
+                        true,
+                        ProcessRefreshKind::nothing()
+                            .with_cwd(UpdateKind::Always)
+                            .with_exe(UpdateKind::OnlyIfNotSet),
+                    );
+                }
+
+                // Cek turunan non-conhost terlebih dahulu
+                for p_id in relevant_pids.iter().skip(1) {
+                    if let Some(p_info) = sys.process(*p_id) {
+                        let name = p_info.name().to_string_lossy();
+                        if is_conhost_name(&name) {
+                            continue;
+                        }
+                        if let Some(child_cwd) = p_info.cwd() {
+                            let c_str = child_cwd.to_string_lossy().to_string();
+                            if !c_str.is_empty() {
+                                detected = Some(c_str);
+                                break;
                             }
                         }
                     }
                 }
 
-                // Cek proses shell utama
-                if let Some(proc) = sys.process(parent_sys_pid) {
-                    if let Some(c) = proc.cwd() {
-                        let path_str = c.to_string_lossy().to_string();
-                        if !path_str.is_empty() {
-                            self.update_session_cwd(id, &path_str);
-                            return Some(path_str);
+                // Fallback ke proses shell utama
+                if detected.is_none() {
+                    if let Some(proc) = sys.process(parent_sys_pid) {
+                        if let Some(c) = proc.cwd() {
+                            let path_str = c.to_string_lossy().to_string();
+                            if !path_str.is_empty() {
+                                detected = Some(path_str);
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if let Some(c_str) = detected {
+            self.update_session_cwd_inner(id, &c_str, false);
+            return Some(c_str);
         }
 
         fallback_cwd
@@ -552,16 +869,16 @@ impl PtyManager {
             }
         }
 
-        // Salin ID dan PID sesi dengan cepat lalu lepas sessions lock
+        // Salin ID, PID, dan status OSC dengan cepat lalu lepas sessions lock
         // agar write_pty dan input user tidak terblokir selama sysinfo berjalan.
-        let session_targets: Vec<(String, Option<u32>, Option<String>)> = {
+        let session_targets: Vec<(String, Option<u32>, Option<String>, bool)> = {
             let sessions = match self.sessions.lock() {
                 Ok(s) => s,
                 Err(_) => return HashMap::new(),
             };
             sessions
                 .iter()
-                .map(|(id, s)| (id.clone(), s.pid, s.cwd.clone()))
+                .map(|(id, s)| (id.clone(), s.pid, s.cwd.clone(), s.last_osc_cwd_at.is_some()))
                 .collect()
         };
 
@@ -570,6 +887,15 @@ impl PtyManager {
             Err(_) => return HashMap::new(),
         };
 
+        // Re-check cache setelah memperoleh sys lock untuk menghindari refresh ganda konkuren
+        if let Ok(cache) = self.stats_cache.lock() {
+            if let Some((at, map)) = cache.as_ref() {
+                if at.elapsed().as_millis() < 2000 {
+                    return map.clone();
+                }
+            }
+        }
+
         // 1. Refresh pohon proses ringan (tanpa CPU/Memory/CWD ke semua proses OS)
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
@@ -577,19 +903,31 @@ impl PtyManager {
             ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
         );
 
-        // 2. Kumpulkan HANYA PID proses shell dan anak-anaknya
+        // Bangun peta parent -> children sekali (O(P))
+        let mut children_map: HashMap<Pid, Vec<Pid>> = HashMap::new();
+        for (p_id, p_info) in sys.processes() {
+            if let Some(p_parent) = p_info.parent() {
+                children_map.entry(p_parent).or_default().push(*p_id);
+            }
+        }
+
+        // 2. Kumpulkan HANYA PID proses shell dan seluruh turunannya
         let mut relevant_pids: Vec<Pid> = Vec::new();
-        for (_, raw_pid, _) in &session_targets {
+        let mut visited: HashSet<Pid> = HashSet::new();
+        let mut per_session_descendants: HashMap<String, Vec<Pid>> = HashMap::new();
+
+        for (id, raw_pid, _, _) in &session_targets {
             if let Some(pid) = raw_pid {
                 let parent_sys_pid = Pid::from_u32(*pid);
-                relevant_pids.push(parent_sys_pid);
-                for (p_id, p_info) in sys.processes() {
-                    if let Some(p_parent) = p_info.parent() {
-                        if p_parent == parent_sys_pid {
-                            relevant_pids.push(*p_id);
-                        }
+                let mut desc = Vec::new();
+                let mut local_visited = HashSet::new();
+                collect_descendants(parent_sys_pid, &children_map, &mut desc, &mut local_visited);
+                for p in &desc {
+                    if visited.insert(*p) {
+                        relevant_pids.push(*p);
                     }
                 }
+                per_session_descendants.insert(id.clone(), desc);
             }
         }
 
@@ -606,80 +944,93 @@ impl PtyManager {
         }
 
         let mut stats_map = HashMap::new();
+        let mut cwd_updates: Vec<(String, String)> = Vec::new();
 
-        for (id, raw_pid_opt, cached_cwd) in session_targets {
+        for (id, raw_pid_opt, cached_cwd, has_osc_cwd) in session_targets {
             if let Some(raw_pid) = raw_pid_opt {
                 let parent_sys_pid = Pid::from_u32(raw_pid);
                 let mut total_cpu = 0.0f32;
                 let mut is_running = false;
                 let mut main_proc_name = String::new();
                 let mut child_count = 0usize;
-
+                let mut shell_mem = 0u64;
+                let mut child_mem_sum = 0u64;
                 let mut detected_cwd: Option<String> = None;
 
-                // Ambil proses utama atau anak proses yang paling aktif
-                let mut max_proc_mem = 0u64;
                 if let Some(proc) = sys.process(parent_sys_pid) {
                     is_running = true;
                     total_cpu += proc.cpu_usage();
-                    max_proc_mem = max_proc_mem.max(proc.memory());
+                    shell_mem = proc.memory();
                     main_proc_name = proc.name().to_string_lossy().to_string();
-                    if let Some(c) = proc.cwd() {
-                        let path_str = c.to_string_lossy().to_string();
-                        if !path_str.is_empty() {
-                            detected_cwd = Some(path_str);
+                    if !has_osc_cwd {
+                        if let Some(c) = proc.cwd() {
+                            let path_str = c.to_string_lossy().to_string();
+                            if !path_str.is_empty() {
+                                detected_cwd = Some(path_str);
+                            }
                         }
                     }
                 }
 
-                // Temukan anak proses (misal: node.exe, cargo.exe, opencode.exe yang di-spawn di dalam PowerShell)
-                let mut child_mem_sum = 0u64;
-                for (_p_id, p_info) in sys.processes() {
-                    if let Some(p_parent) = p_info.parent() {
-                        if p_parent == parent_sys_pid {
+                // Evaluasi seluruh proses turunan (kecuali conhost.exe)
+                if let Some(desc) = per_session_descendants.get(&id) {
+                    for p_id in desc.iter().skip(1) {
+                        if let Some(p_info) = sys.process(*p_id) {
+                            let child_name = p_info.name().to_string_lossy().to_string();
+                            if is_conhost_name(&child_name) {
+                                continue;
+                            }
                             child_count += 1;
                             total_cpu += p_info.cpu_usage();
                             child_mem_sum += p_info.memory();
-                            let child_name = p_info.name().to_string_lossy().to_string();
-                            if !child_name.is_empty() && child_name != "conhost.exe" {
+                            if !child_name.is_empty() {
                                 main_proc_name = child_name;
                             }
-                            if let Some(child_cwd) = p_info.cwd() {
-                                let c_str = child_cwd.to_string_lossy().to_string();
-                                if !c_str.is_empty() {
-                                    detected_cwd = Some(c_str);
+                            if !has_osc_cwd {
+                                if let Some(child_cwd) = p_info.cwd() {
+                                    let c_str = child_cwd.to_string_lossy().to_string();
+                                    if !c_str.is_empty() {
+                                        detected_cwd = Some(c_str);
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                // Jika ada child process aktif (seperti opencode/node), gunakan memory child process utama
-                // agar tidak overcount shared mapped DLLs antara parent dan child
+                // Ambil nilai maksimum antara memory shell dan total turunan non-conhost
+                // agar PowerShell idle tidak pernah tampak 5 MB dan tidak double-count DLL bersama
                 let effective_mem = if child_count > 0 {
-                    child_mem_sum
+                    shell_mem.max(child_mem_sum)
                 } else {
-                    max_proc_mem
+                    shell_mem
                 };
 
                 let memory_mb = (effective_mem as f32) / (1024.0 * 1024.0);
 
-                if let Some(ref cwd_str) = detected_cwd {
-                    self.update_session_cwd(&id, cwd_str);
-                } else if detected_cwd.is_none() && cached_cwd.is_some() {
-                    detected_cwd = cached_cwd;
-                }
+                let final_cwd = if has_osc_cwd {
+                    cached_cwd
+                } else if let Some(ref cwd_str) = detected_cwd {
+                    cwd_updates.push((id.clone(), cwd_str.clone()));
+                    detected_cwd
+                } else {
+                    cached_cwd
+                };
 
                 stats_map.insert(
                     id.clone(),
                     PtyStats {
                         pid: Some(raw_pid),
-                        process_name: if main_proc_name.is_empty() { "PowerShell".to_string() } else { main_proc_name },
+                        process_name: if main_proc_name.is_empty() {
+                            "PowerShell".to_string()
+                        } else {
+                            main_proc_name
+                        },
                         cpu_usage: (total_cpu * 10.0).round() / 10.0,
                         memory_mb: (memory_mb * 10.0).round() / 10.0,
                         is_running,
                         child_count,
-                        cwd: detected_cwd,
+                        cwd: final_cwd,
                     },
                 );
             } else {
@@ -699,7 +1050,14 @@ impl PtyManager {
         }
 
         if let Ok(mut cache) = self.stats_cache.lock() {
-            *cache = Some((std::time::Instant::now(), stats_map.clone()));
+            *cache = Some((Instant::now(), stats_map.clone()));
+        }
+
+        drop(sys);
+
+        // Terapkan update CWD di luar sys lock
+        for (id, cwd_str) in cwd_updates {
+            self.update_session_cwd_inner(&id, &cwd_str, false);
         }
 
         stats_map

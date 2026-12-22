@@ -1,10 +1,172 @@
 import * as monaco from 'monaco-editor'
 
+const MAX_EXTRA_LIBS = 150
 const registeredExtraLibs = new Map<string, monaco.IDisposable>()
+const registeredJsExtraLibs = new Map<string, monaco.IDisposable>()
 const missingImportCache = new Set<string>()
 let isDefaultsInitialized = false
 let lastLoadedProjectRoot = ''
 let lastLoadedTsConfigSummary = 'default (bundler / ESNext)'
+let cachedTsBaseUrl: string | null = null
+let cachedTsPaths: Record<string, string[]> | null = null
+
+const normalizeKeyPath = (p: string): string =>
+  p.replace(/^[/\\]+([A-Za-z]:)/, '$1').replace(/\\/g, '/').toLowerCase()
+
+const disposeExtraLibEntry = (key: string) => {
+  const tsDisp = registeredExtraLibs.get(key)
+  if (tsDisp) {
+    try { tsDisp.dispose() } catch {}
+    registeredExtraLibs.delete(key)
+  }
+  const jsDisp = registeredJsExtraLibs.get(key)
+  if (jsDisp) {
+    try { jsDisp.dispose() } catch {}
+    registeredJsExtraLibs.delete(key)
+  }
+}
+
+export function clearExtraLibs() {
+  for (const d of registeredExtraLibs.values()) {
+    try { d.dispose() } catch {}
+  }
+  registeredExtraLibs.clear()
+  for (const d of registeredJsExtraLibs.values()) {
+    try { d.dispose() } catch {}
+  }
+  registeredJsExtraLibs.clear()
+  missingImportCache.clear()
+}
+
+export function invalidateMissingImport(filePath?: string) {
+  if (!filePath) {
+    missingImportCache.clear()
+    return
+  }
+  const targetNorm = normalizeKeyPath(filePath).replace(/\/+$/, '')
+  const stemNorm = targetNorm.replace(/\.(d\.ts|ts|tsx|js|jsx|mts|cts|mjs|cjs)$/i, '')
+  for (const cached of Array.from(missingImportCache)) {
+    const cachedNorm = normalizeKeyPath(cached)
+    if (
+      cachedNorm === targetNorm ||
+      cachedNorm.startsWith(`${targetNorm}/`) ||
+      cachedNorm.startsWith(`${stemNorm}.`) ||
+      cachedNorm === stemNorm
+    ) {
+      missingImportCache.delete(cached)
+    }
+  }
+}
+
+/**
+ * Resolusi path relatif (., ..) secara aman untuk path Windows maupun POSIX
+ */
+export function resolveRelativePath(baseDir: string, relativeSpecifier: string): string {
+  const normBase = baseDir.replace(/^[/\\]+([A-Za-z]:)/, '$1').replace(/\\/g, '/')
+  const useBackslash = baseDir.includes('\\') || /^[A-Za-z]:/.test(normBase)
+
+  let prefix = ''
+  let restBase = normBase
+  const driveMatch = normBase.match(/^([A-Za-z]:)(?:\/(.*))?$/)
+  if (driveMatch) {
+    prefix = driveMatch[1]!
+    restBase = driveMatch[2] || ''
+  } else if (normBase.startsWith('/')) {
+    prefix = ''
+    restBase = normBase.slice(1)
+  }
+
+  const stack = restBase.split('/').filter(Boolean)
+  const relParts = relativeSpecifier.replace(/\\/g, '/').split('/')
+
+  for (const part of relParts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (stack.length > 0) stack.pop()
+    } else {
+      stack.push(part)
+    }
+  }
+
+  const joined = driveMatch
+    ? `${prefix}/${stack.join('/')}`
+    : normBase.startsWith('/')
+      ? `/${stack.join('/')}`
+      : stack.join('/')
+
+  return useBackslash ? joined.replace(/\//g, '\\') : joined
+}
+
+/**
+ * Menghitung kandidat base path dari compilerOptions.paths / baseUrl serta fallback Nuxt 4 app/
+ */
+export function resolveImportCandidateBases(
+  specifier: string,
+  currentDir: string,
+  projectRoot?: string
+): string[] {
+  const bases: string[] = []
+  const addUnique = (p: string) => {
+    if (!p) return
+    const norm = normalizeKeyPath(p)
+    if (!bases.some((b) => normalizeKeyPath(b) === norm)) {
+      bases.push(p)
+    }
+  }
+
+  if (specifier.startsWith('.')) {
+    if (currentDir) {
+      addUnique(resolveRelativePath(currentDir, specifier))
+    }
+    return bases
+  }
+
+  if (!projectRoot) return bases
+
+  const root = projectRoot.replace(/[/\\]+$/, '')
+
+  // 1. compilerOptions.paths
+  if (cachedTsPaths) {
+    const baseDir = cachedTsBaseUrl ? resolveRelativePath(root, cachedTsBaseUrl) : root
+    for (const [pattern, targets] of Object.entries(cachedTsPaths)) {
+      const starIdx = pattern.indexOf('*')
+      if (starIdx === -1) {
+        if (specifier === pattern && Array.isArray(targets)) {
+          for (const t of targets) {
+            addUnique(resolveRelativePath(baseDir, t))
+          }
+        }
+      } else {
+        const before = pattern.slice(0, starIdx)
+        const after = pattern.slice(starIdx + 1)
+        if (specifier.startsWith(before) && specifier.endsWith(after)) {
+          const matched = specifier.slice(before.length, specifier.length - after.length)
+          if (Array.isArray(targets)) {
+            for (const t of targets) {
+              addUnique(resolveRelativePath(baseDir, t.replace('*', matched)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Alias umum @/ dan ~/ (+ fallback Nuxt 4 app/)
+  if (specifier.startsWith('@/') || specifier.startsWith('~/')) {
+    const sub = specifier.substring(2)
+    addUnique(resolveRelativePath(root, sub))
+    addUnique(resolveRelativePath(root, `app/${sub}`))
+    addUnique(resolveRelativePath(root, `src/${sub}`))
+  } else if (specifier.startsWith('@@/') || specifier.startsWith('~~/')) {
+    const sub = specifier.substring(3)
+    addUnique(resolveRelativePath(root, sub))
+  } else if (cachedTsBaseUrl && !specifier.startsWith('/')) {
+    const baseDir = resolveRelativePath(root, cachedTsBaseUrl)
+    addUnique(resolveRelativePath(baseDir, specifier))
+  }
+
+  return bases
+}
 
 /**
  * Akses modul TypeScript Monaco yang kompatibel dengan runtime ESM maupun AMD
@@ -16,12 +178,92 @@ export function getTsModule(): any {
 
 /**
  * Hapus komentar single-line //, multi-line /* *\/ dan trailing commas dari file JSONC
+ * secara string-aware (tidak merusak // atau /* di dalam string literal).
  */
 export function stripJsonComments(json: string): string {
-  return json
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/.*$/gm, '')
-    .replace(/,(\s*[}\]])/g, '$1')
+  let out = ''
+  let i = 0
+  let inString = false
+  let escaped = false
+
+  while (i < json.length) {
+    const ch = json[i]!
+    const next = json[i + 1]
+
+    if (inString) {
+      out += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      i++
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      out += ch
+      i++
+      continue
+    }
+
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < json.length && json[i] !== '\n') i++
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < json.length && !(json[i] === '*' && json[i + 1] === '/')) i++
+      i += 2
+      continue
+    }
+
+    out += ch
+    i++
+  }
+
+  // Hapus trailing comma di luar string
+  let cleaned = ''
+  i = 0
+  inString = false
+  escaped = false
+  while (i < out.length) {
+    const ch = out[i]!
+    if (inString) {
+      cleaned += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      i++
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      cleaned += ch
+      i++
+      continue
+    }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < out.length && /\s/.test(out[j]!)) j++
+      if (out[j] === '}' || out[j] === ']') {
+        i++
+        continue
+      }
+    }
+    cleaned += ch
+    i++
+  }
+  return cleaned
 }
 
 export function mapScriptTarget(target?: string): number {
@@ -156,8 +398,18 @@ export async function syncTsConfig(projectRoot?: string, force = false): Promise
     return { found: false, info: 'Folder project tidak tersedia' }
   }
 
-  if (!force && lastLoadedProjectRoot === projectRoot) {
+  const normProjectRoot = normalizeKeyPath(projectRoot).replace(/\/+$/, '')
+  const lastNormRoot = normalizeKeyPath(lastLoadedProjectRoot).replace(/\/+$/, '')
+
+  if (!force && lastNormRoot === normProjectRoot) {
     return { found: true, info: lastLoadedTsConfigSummary }
+  }
+
+  // Bersihkan extraLibs & cache jika project root berubah
+  if (lastNormRoot && lastNormRoot !== normProjectRoot) {
+    clearExtraLibs()
+    cachedTsBaseUrl = null
+    cachedTsPaths = null
   }
 
   initTypeScriptDefaults()
@@ -194,6 +446,8 @@ export async function syncTsConfig(projectRoot?: string, force = false): Promise
     }
 
     if (!content) {
+      cachedTsBaseUrl = null
+      cachedTsPaths = null
       lastLoadedProjectRoot = projectRoot
       lastLoadedTsConfigSummary = 'default (bundler / ESNext)'
       return { found: false, info: 'tsconfig.json tidak ditemukan, menggunakan standar bundler ESNext' }
@@ -202,6 +456,9 @@ export async function syncTsConfig(projectRoot?: string, force = false): Promise
     const clean = stripJsonComments(content)
     const parsed = JSON.parse(clean)
     const rawOpts = parsed.compilerOptions || {}
+
+    cachedTsBaseUrl = typeof rawOpts.baseUrl === 'string' ? rawOpts.baseUrl : null
+    cachedTsPaths = rawOpts.paths && typeof rawOpts.paths === 'object' ? rawOpts.paths : null
 
     const existingOpts = ts.typescriptDefaults.getCompilerOptions ? ts.typescriptDefaults.getCompilerOptions() : {}
     const mergedOpts: any = {
@@ -269,7 +526,7 @@ export async function resolveFileImports(
   const lastSlash = Math.max(normCurrent.lastIndexOf('\\'), normCurrent.lastIndexOf('/'))
   const currentDir = lastSlash > 0 ? normCurrent.substring(0, lastSlash) : ''
 
-  const importRegex = /(?:import\s+(?:[\w*\s{},]*\s+from\s+)?|export\s+(?:[\w*\s{},]*\s+from\s+)?|require\s*\(\s*)['"]([^'"]+)['"]/g
+  const importRegex = /(?:import\s+(?:type\s+)?(?:[\w*\s{},]*\s+from\s+)?|export\s+(?:type\s+)?(?:[\w*\s{},]*\s+from\s+)?|require\s*\(\s*)['"]([^'"]+)['"]/g
   const matchedImports: string[] = []
   let match: RegExpExecArray | null
   while ((match = importRegex.exec(content)) !== null) {
@@ -283,54 +540,57 @@ export async function resolveFileImports(
 
   try {
     const { invoke } = await import('@tauri-apps/api/core')
-    const tasks = matchedImports.map(async (specifier) => {
-      // Lewati aset/SFC non-TS agar tidak memicu 9× probe gagal per import
-      if (/\.(vue|svelte|css|scss|less|sass|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|json)$/i.test(specifier)) {
+    const tasks: Promise<number>[] = matchedImports.map(async (specifier): Promise<number> => {
+      // Lewati aset/SFC non-TS agar tidak memicu probe gagal per import
+      if (/\.(vue|svelte|css|scss|less|sass|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|json|mp4|mp3|pdf|zip)$/i.test(specifier)) {
         return 0
       }
 
-      let candidateBase = ''
-      if (specifier.startsWith('.')) {
-        candidateBase = `${currentDir}\\${specifier.replace(/^[./\\]+/, '').replace(/\//g, '\\')}`
-      } else if ((specifier.startsWith('@/') || specifier.startsWith('~/')) && projectRoot) {
-        const root = projectRoot.replace(/[/\\]+$/, '')
-        candidateBase = `${root}\\${specifier.substring(2).replace(/\//g, '\\')}`
-      }
+      const candidateBases = resolveImportCandidateBases(specifier, currentDir, projectRoot)
+      if (candidateBases.length === 0) return 0
 
-      if (!candidateBase) return 0
+      for (const candidateBase of candidateBases) {
+        for (const ext of exts) {
+          const fullCandidate = `${candidateBase}${ext}`
+          if (missingImportCache.has(fullCandidate)) continue
+          const fileUri = monaco.Uri.file(fullCandidate)
+          const fileUriStr = fileUri.toString()
 
-      for (const ext of exts) {
-        const fullCandidate = `${candidateBase}${ext}`
-        if (missingImportCache.has(fullCandidate)) continue
-        const fileUriStr = monaco.Uri.file(fullCandidate).toString()
-
-        if (monaco.editor.getModel(monaco.Uri.file(fullCandidate)) || registeredExtraLibs.has(fileUriStr)) {
-          return 1
-        }
-
-        try {
-          const fileContent = await invoke<string>('read_file_content', { path: fullCandidate })
-          if (fileContent !== undefined && fileContent !== null) {
-            if (typeof ts.typescriptDefaults.addExtraLib === 'function') {
-              const disposable = ts.typescriptDefaults.addExtraLib(fileContent, fileUriStr)
-              registeredExtraLibs.set(fileUriStr, disposable)
-            }
-
-            if (ts.javascriptDefaults && typeof ts.javascriptDefaults.addExtraLib === 'function') {
-              ts.javascriptDefaults.addExtraLib(fileContent, fileUriStr)
-            }
+          if (monaco.editor.getModel(fileUri) || registeredExtraLibs.has(fileUriStr)) {
             return 1
           }
-        } catch {
-          if (missingImportCache.size > 500) missingImportCache.clear()
-          missingImportCache.add(fullCandidate)
+
+          try {
+            const fileContent = await invoke<string>('read_file_content', { path: fullCandidate })
+            if (fileContent !== undefined && fileContent !== null) {
+              // Terapkan batas jumlah extraLibs agar memori tidak membengkak
+              if (registeredExtraLibs.size >= MAX_EXTRA_LIBS) {
+                const oldestKey = registeredExtraLibs.keys().next().value
+                if (oldestKey) disposeExtraLibEntry(oldestKey)
+              }
+
+              if (typeof ts.typescriptDefaults.addExtraLib === 'function') {
+                const disposable = ts.typescriptDefaults.addExtraLib(fileContent, fileUriStr)
+                registeredExtraLibs.set(fileUriStr, disposable)
+              }
+
+              if (ts.javascriptDefaults && typeof ts.javascriptDefaults.addExtraLib === 'function') {
+                const jsDisposable = ts.javascriptDefaults.addExtraLib(fileContent, fileUriStr)
+                registeredJsExtraLibs.set(fileUriStr, jsDisposable)
+              }
+              return 1
+            }
+          } catch {
+            if (missingImportCache.size > 500) missingImportCache.clear()
+            missingImportCache.add(fullCandidate)
+          }
         }
       }
       return 0
     })
 
     const counts = await Promise.all(tasks)
-    resolvedCount = counts.reduce((acc, n) => acc + n, 0)
+    resolvedCount = counts.reduce<number>((acc, n) => acc + n, 0)
   } catch {
     // Abaikan kegagalan invoke
   }
@@ -358,16 +618,8 @@ export async function restartTypeScriptServer(
       return { success: false, message: 'TypeScript service tidak ditemukan di editor' }
     }
 
-    // 1. Bersihkan extraLibs cache
-    for (const disposable of registeredExtraLibs.values()) {
-      try {
-        disposable.dispose()
-      } catch {
-        // Ignore
-      }
-    }
-    registeredExtraLibs.clear()
-    missingImportCache.clear()
+    // 1. Bersihkan TS & JS extraLibs cache
+    clearExtraLibs()
 
     // 2. Sinkronkan tsconfig.json dari project root
     let configMsg = ''

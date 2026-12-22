@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { Bot, Play, Copy, FileCode2, GitCompare, Terminal as TerminalIcon, TextSelect, Sparkles } from 'lucide-vue-next'
+import { Play, Copy, FileCode2, GitCompare, Terminal as TerminalIcon, TextSelect } from 'lucide-vue-next'
 
 interface Props {
   open: boolean
 }
 
-const props = defineProps<Props>()
+defineProps<Props>()
 const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
 }>()
@@ -20,11 +20,10 @@ const AI_TOOLS = [
 ]
 
 const { settings, updateSettings } = useSettingsStore()
-const { activeWorkstation, addTerminal, terminals } = useWorkspaceStore()
-const { openFiles, activeFile } = useEditorStore()
+const { activeWorkstation, addTerminal, saveNotification } = useWorkspaceStore()
+const { activeFile } = useEditorStore()
 const { copyToClipboard } = useTauriPty()
-const { gitOverview, refreshGitStatus } = useProjectExplorer()
-const { saveNotification } = useWorkspaceStore()
+const { gitOverview } = useProjectExplorer()
 const { info, warn } = useDiagnostics()
 
 const tool = ref<string>(settings.value.aiTool || 'opencode')
@@ -36,6 +35,18 @@ const contexts = reactive<Record<ContextKey, boolean>>({
   gitDiff: false,
   cwd: true
 })
+
+let notifyTimer: ReturnType<typeof setTimeout> | null = null
+let settingsDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+const showNotice = (msg: string, durationMs = 2200) => {
+  saveNotification.value = msg
+  if (notifyTimer) clearTimeout(notifyTimer)
+  notifyTimer = setTimeout(() => {
+    saveNotification.value = null
+    notifyTimer = null
+  }, durationMs)
+}
 
 const getSelectedText = () => {
   const win = window as any
@@ -75,6 +86,26 @@ const buildPrompt = (): string => {
   return parts.join('\n\n')
 }
 
+const formatShellArg = (text: string, shellPath: string): string => {
+  // Ratakan newline & karakter kontrol berbahaya agar argumen tidak memecah baris perintah PTY
+  const cleaned = text.replace(/[\r\n]+/g, ' ').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim()
+  const lower = (shellPath || '').toLowerCase()
+
+  if (lower.includes('powershell') || lower.includes('pwsh') || lower === '') {
+    // PowerShell single-quoted string mencegah ekspansi $(), backtick, ;, |, &, >
+    return `'${cleaned.replace(/'/g, "''")}'`
+  }
+
+  if (/\bcmd(\.exe)?$/i.test(lower.trim())) {
+    // cmd.exe: hindari penutup kutip dan ekspansi %VAR%
+    const safeCmd = cleaned.replace(/"/g, "'").replace(/%/g, ' ')
+    return `"${safeCmd}"`
+  }
+
+  // POSIX shell (bash, zsh, sh, wsl)
+  return `'${cleaned.replace(/'/g, "'\\''")}'`
+}
+
 const runInNewTerminal = async () => {
   const selectedTool = AI_TOOLS.find(t => t.id === tool.value)
   const baseCommand = tool.value === 'custom' ? customCommand.value.trim() : selectedTool?.command || ''
@@ -83,12 +114,11 @@ const runInNewTerminal = async () => {
     return
   }
   const composed = buildPrompt()
-  // Prompt ditulis sebagai argumen pertama agar tool langsung menerima konteks.
-  const fullCommand = composed ? `${baseCommand} ${JSON.stringify(composed)}` : baseCommand
+  const shellPath = settings.value.defaultShell || ''
+  const fullCommand = composed ? `${baseCommand} ${formatShellArg(composed, shellPath)}` : baseCommand
 
   addTerminal({ title: `AI: ${selectedTool?.label || 'Custom'}`, command: fullCommand, cwd: activeWorkstation.value.folderPath })
-  saveNotification.value = `Terminal AI (${selectedTool?.label || 'Custom'}) dibuka`
-  setTimeout(() => (saveNotification.value = null), 2200)
+  showNotice(`Terminal AI (${selectedTool?.label || 'Custom'}) dibuka`, 2200)
   info('ai-panel', fullCommand.slice(0, 120))
   emit('update:open', false)
 }
@@ -97,16 +127,24 @@ const copyPrompt = async () => {
   const composed = buildPrompt()
   if (!composed) return
   await copyToClipboard(composed)
-  saveNotification.value = 'Prompt AI disalin ke clipboard'
-  setTimeout(() => (saveNotification.value = null), 2000)
+  showNotice('Prompt AI disalin ke clipboard', 2000)
 }
 
 watch([tool, customCommand], () => {
-  const selectedTool = AI_TOOLS.find(t => t.id === tool.value)
-  updateSettings({
-    aiTool: tool.value,
-    aiCommand: tool.value === 'custom' ? customCommand.value : selectedTool?.command || ''
-  })
+  if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer)
+  settingsDebounceTimer = setTimeout(() => {
+    settingsDebounceTimer = null
+    const selectedTool = AI_TOOLS.find(t => t.id === tool.value)
+    updateSettings({
+      aiTool: tool.value,
+      aiCommand: tool.value === 'custom' ? customCommand.value : selectedTool?.command || ''
+    })
+  }, 300)
+})
+
+onBeforeUnmount(() => {
+  if (notifyTimer) clearTimeout(notifyTimer)
+  if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer)
 })
 </script>
 
@@ -153,7 +191,7 @@ watch([tool, customCommand], () => {
           >
             <FileCode2 class="h-3 w-3" />
             File aktif
-            <span v-if="openFiles.length" class="text-muted-foreground">({{ openFiles.length }})</span>
+            <span class="text-muted-foreground">({{ activeFile ? activeFile.name : 'Tidak ada' }})</span>
           </button>
           <button
             :class="[

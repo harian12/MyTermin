@@ -26,7 +26,12 @@ export const useTaskRunner = () => {
   })
 
   const loadTasks = async (root?: string, force = false) => {
-    if (!root) return
+    if (!root) {
+      tasks.value = []
+      tasksRoot.value = ''
+      lastError.value = null
+      return
+    }
     if (!force && tasksRoot.value === root && tasks.value.length > 0) return
     isLoading.value = true
     lastError.value = null

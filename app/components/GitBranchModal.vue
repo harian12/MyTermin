@@ -98,8 +98,10 @@ watch(
 )
 
 const handleSwitchBranch = async (branchName: string) => {
-  emit('update:open', false)
-  await switchBranch(branchName)
+  const ok = await switchBranch(branchName)
+  if (ok !== false) {
+    emit('update:open', false)
+  }
 }
 
 const handleCreateBranch = async () => {
@@ -114,6 +116,15 @@ const handleCreateBranch = async () => {
   } finally {
     isCreatingBranch.value = false
   }
+}
+
+const getParentDir = (p: string): string => {
+  const cleaned = p.replace(/[\\/]+$/, '')
+  return cleaned.replace(/[\\/][^\\/]+$/, '')
+}
+
+const isAbsolutePath = (p: string): boolean => {
+  return /^(\\\\|[a-zA-Z]:[\\/]|\/)/.test(p.trim())
 }
 
 // Buka terminal baru langsung di folder worktree yang sudah ada
@@ -146,7 +157,7 @@ const handleQuickOpenBranchInWorktree = async (branchName: string) => {
 
   // Buat folder worktree di sibling directory
   const sanitized = branchName.replace(/[^a-zA-Z0-9._-]/g, '-')
-  const parentDir = repoRoot.value.replace(/[\\/][^\\/]+$/, '')
+  const parentDir = getParentDir(repoRoot.value)
   const targetPath = `${parentDir}\\${repoBaseName.value}-${sanitized}`
 
   isAddingWorktree.value = true
@@ -178,8 +189,8 @@ const handleCreateWorktreeSubmit = async () => {
     return
   }
 
-  const parentDir = repoRoot.value.replace(/[\\/][^\\/]+$/, '')
-  const targetPath = folderName.includes(':') || folderName.startsWith('/')
+  const parentDir = getParentDir(repoRoot.value)
+  const targetPath = isAbsolutePath(folderName)
     ? folderName
     : `${parentDir}\\${folderName}`
 
@@ -194,17 +205,28 @@ const handleCreateWorktreeSubmit = async () => {
   }
 }
 
-// Hapus worktree
+// Hapus worktree (coba hapus aman dulu, lalu tawarkan force bila ada perubahan belum disimpan)
 const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
   const confirmed = await showAppConfirm(
-    `Apakah Anda yakin ingin menghapus worktree "${branchName}" di folder "${wtPath}"? Berkas kerja di folder tersebut akan dibersihkan.`,
+    `Apakah Anda yakin ingin menghapus worktree "${branchName}" di folder "${wtPath}"?`,
     'Hapus Worktree',
-    'destructive',
+    'warning',
     'Hapus'
   )
   if (!confirmed) return
 
-  await removeWorktree(wtPath, true)
+  const res = await removeWorktree(wtPath, false)
+  if (res === null) {
+    const forceConfirmed = await showAppConfirm(
+      `Worktree "${branchName}" tidak bisa dihapus secara aman (kemungkinan masih ada perubahan belum di-commit atau file untracked).\n\nPaksa hapus worktree beserta seluruh perubahan di "${wtPath}"?`,
+      'Paksa Hapus Worktree',
+      'destructive',
+      'Paksa Hapus'
+    )
+    if (forceConfirmed) {
+      await removeWorktree(wtPath, true)
+    }
+  }
 }
 </script>
 

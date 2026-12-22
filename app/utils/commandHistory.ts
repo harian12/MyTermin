@@ -14,20 +14,27 @@ export function clipCommand(cmd: string, max = 500): string {
   return c
 }
 
+function normCwd(cwd?: string): string {
+  return (cwd || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
 export function recordInto(
   entries: CommandHistoryEntry[],
   entry: Omit<CommandHistoryEntry, 'id' | 'runCount' | 'at'>,
   cap = 500
 ): CommandHistoryEntry[] {
   const newEntries = [...entries]
+  const targetCwd = normCwd(entry.cwd)
   const existingIdx = newEntries.findIndex(
-    (e) => e.cmd === entry.cmd && e.cwd === entry.cwd
+    (e) => e.cmd === entry.cmd && normCwd(e.cwd) === targetCwd
   )
 
-  if (existingIdx !== -1) {
-    const existing = newEntries.splice(existingIdx, 1)[0]
+  const existing = existingIdx !== -1 ? newEntries.splice(existingIdx, 1)[0] : undefined
+  if (existing) {
     newEntries.unshift({
-      ...existing,
+      id: existing.id,
+      cmd: existing.cmd,
+      cwd: entry.cwd || existing.cwd,
       at: Date.now(),
       runCount: existing.runCount + 1,
       shell: entry.shell || existing.shell
@@ -56,11 +63,11 @@ export function filterByScope(
   projectFolder: string
 ): CommandHistoryEntry[] {
   if (scope === 'all') return entries
-  const pFolder = projectFolder.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const pFolder = normCwd(projectFolder)
   if (!pFolder) return entries
   return entries.filter((e) => {
     if (!e.cwd) return false
-    const eCwd = e.cwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    const eCwd = normCwd(e.cwd)
     return eCwd === pFolder || eCwd.startsWith(`${pFolder}/`)
   })
 }

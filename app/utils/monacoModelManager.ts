@@ -14,10 +14,17 @@ export function removeMonacoViewState(uriStr: string) {
   viewStateMap.delete(uriStr)
 }
 
+export function toMonacoUri(filePath: string): monaco.Uri {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(filePath)) {
+    return monaco.Uri.parse(filePath)
+  }
+  return monaco.Uri.file(filePath)
+}
+
 export function disposeMonacoModel(filePath: string) {
   if (typeof window === 'undefined') return
   try {
-    const uri = monaco.Uri.file(filePath)
+    const uri = toMonacoUri(filePath)
     const uriStr = uri.toString()
     viewStateMap.delete(uriStr)
     const model = monaco.editor.getModel(uri)
@@ -32,7 +39,7 @@ export function disposeMonacoModel(filePath: string) {
 export function updateMonacoModelContent(filePath: string, newContent: string) {
   if (typeof window === 'undefined') return
   try {
-    const uri = monaco.Uri.file(filePath)
+    const uri = toMonacoUri(filePath)
     const model = monaco.editor.getModel(uri)
     if (model && !model.isDisposed() && model.getValue() !== newContent) {
       model.setValue(newContent)

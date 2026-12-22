@@ -46,7 +46,7 @@ const emit = defineEmits<{
 const { settings, updateSettings, addQuickCommand, removeQuickCommand, resetQuickCommands, addNotificationRule, updateNotificationRule, removeNotificationRule, findKeybindingConflicts, exportSettingsJson, importSettingsJson } = useSettingsStore()
 const { clearSavedSession, activeWorkstation } = useWorkspaceStore()
 const { getAvailableShells } = useTauriPty()
-const { config, configPath, envEntries, saveState, loadConfig, saveConfig, setEnvValue, removeEnvValue, loadEnvFile, checkEnvSecretExposure, reset: resetProjectConfig } = useProjectConfig()
+const { config, configPath, envEntries, saveState, loadConfig, saveConfig, loadEnvFile, checkEnvSecretExposure, reset: resetProjectConfig } = useProjectConfig()
 const { entries: logEntries, runtimeErrors, clear: clearLogs, collectDebugInfo } = useDiagnostics()
 const { copyToClipboard } = useTauriPty()
 const { showAppAlert } = useAppDialog()
@@ -65,7 +65,7 @@ const {
 } = useUpdater()
 
 const shells = ref<ShellOption[]>([])
-const themeKeys = [...Object.keys(TERMINAL_THEMES), ...(settings.value.customTheme ? ['custom'] : [])]
+const themeKeys = computed(() => [...Object.keys(TERMINAL_THEMES), ...(settings.value.customTheme ? ['custom'] : [])])
 
 const tabs: { key: TabKey; label: string; icon: typeof Palette }[] = [
   { key: 'appearance', label: 'Tampilan', icon: Palette },
@@ -164,8 +164,39 @@ const handleToggleNotification = async (enabled: boolean) => {
   }
 }
 
+const ENV_SECRET_RE = /secret|token|key|password/i
+
 const handleAddEnvRow = () => {
   envEntries.value = [...envEntries.value, { key: '', value: '', isSecret: false }]
+}
+
+const updateEnvKeyAt = (idx: number, newKey: string) => {
+  const entry = envEntries.value[idx]
+  if (!entry) return
+  envEntries.value[idx] = {
+    ...entry,
+    key: newKey,
+    isSecret: ENV_SECRET_RE.test(newKey)
+  }
+}
+
+const updateEnvValueAt = (idx: number, newValue: string) => {
+  const entry = envEntries.value[idx]
+  if (!entry) return
+  envEntries.value[idx] = {
+    ...entry,
+    value: newValue
+  }
+}
+
+const removeEnvRowAt = (idx: number) => {
+  envEntries.value = envEntries.value.filter((_, i) => i !== idx)
+}
+
+const clampNumber = (raw: unknown, min: number, max: number, fallback: number): number => {
+  const num = Number(raw)
+  if (Number.isNaN(num) || !Number.isFinite(num)) return fallback
+  return Math.max(min, Math.min(max, Math.round(num)))
 }
 
 const handleImportEnvFile = async () => {
@@ -228,12 +259,91 @@ const handleImportClick = () => {
   importInput.value?.click()
 }
 
+const validateImportedSettings = (parsed: unknown): string | null => {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 'Format JSON harus berupa objek konfigurasi.'
+  }
+  const obj = parsed as Record<string, unknown>
+
+  const numericBounds: [string, number, number][] = [
+    ['fontSize', 8, 32],
+    ['editorFontSize', 10, 24],
+    ['editorTabSize', 1, 8],
+    ['scrollback', 1000, 50000],
+    ['editorAutoSaveDelay', 500, 5000]
+  ]
+  for (const [field, min, max] of numericBounds) {
+    if (obj[field] !== undefined) {
+      if (typeof obj[field] !== 'number' || !Number.isFinite(obj[field])) {
+        return `Nilai "${field}" harus berupa angka yang valid.`
+      }
+      if ((obj[field] as number) < min || (obj[field] as number) > max) {
+        return `Nilai "${field}" harus berada di antara ${min} dan ${max}.`
+      }
+    }
+  }
+
+  const boolFields = [
+    'fontLigatures', 'cursorBlink', 'enableWebgl', 'enableNotifications',
+    'autoRestoreSession', 'shellIntegration', 'useProjectConfig', 'firstRunDone',
+    'copyOnSelect', 'editorMinimap', 'editorRenderIndentGuides',
+    'restoreProjectEditorSession', 'closeToTray', 'audioBell'
+  ]
+  for (const field of boolFields) {
+    if (obj[field] !== undefined && typeof obj[field] !== 'boolean') {
+      return `Nilai "${field}" harus berupa boolean (true/false).`
+    }
+  }
+
+  if (obj.keybindings !== undefined) {
+    if (!obj.keybindings || typeof obj.keybindings !== 'object' || Array.isArray(obj.keybindings)) {
+      return 'Nilai "keybindings" harus berupa objek.'
+    }
+    for (const [k, v] of Object.entries(obj.keybindings as Record<string, unknown>)) {
+      if (typeof v !== 'string') {
+        return `Keybinding "${k}" harus berupa teks.`
+      }
+    }
+  }
+
+  if (obj.quickCommands !== undefined && !Array.isArray(obj.quickCommands)) {
+    return 'Nilai "quickCommands" harus berupa array.'
+  }
+
+  if (obj.notificationRules !== undefined && !Array.isArray(obj.notificationRules)) {
+    return 'Nilai "notificationRules" harus berupa array.'
+  }
+
+  if (obj.customTheme !== undefined && obj.customTheme !== null) {
+    if (typeof obj.customTheme !== 'object' || Array.isArray(obj.customTheme)) {
+      return 'Nilai "customTheme" harus berupa objek tema atau null.'
+    }
+    const ct = obj.customTheme as Record<string, unknown>
+    if (ct.theme && typeof ct.theme === 'object' && !Array.isArray(ct.theme)) {
+      const hexRe = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/
+      for (const [colorKey, colorVal] of Object.entries(ct.theme as Record<string, unknown>)) {
+        if (colorVal !== undefined && (typeof colorVal !== 'string' || !hexRe.test(colorVal))) {
+          return `Warna tema kustom "${colorKey}" tidak valid (gunakan format hex #RRGGBB).`
+        }
+      }
+    }
+  }
+
+  return null
+}
+
 const handleImportFile = async (e: Event) => {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
   try {
     const text = await file.text()
+    const parsed = JSON.parse(text)
+    const validationError = validateImportedSettings(parsed)
+    if (validationError) {
+      await showAppAlert(validationError, 'Import Gagal')
+      return
+    }
     importSettingsJson(text)
     await showAppAlert('Pengaturan berhasil diimpor dari file.', 'Import Berhasil')
   } catch (err) {
@@ -323,7 +433,7 @@ onMounted(async () => {
               max="32"
               class="h-8 text-xs"
               :model-value="settings.fontSize"
-              @update:model-value="updateSettings({ fontSize: Number($event) })"
+              @change="updateSettings({ fontSize: clampNumber(($event.target as HTMLInputElement).value, 8, 32, settings.fontSize) })"
             />
           </UiSettingRow>
 
@@ -363,7 +473,7 @@ onMounted(async () => {
               max="24"
               class="h-8 text-xs"
               :model-value="settings.editorFontSize || 13"
-              @update:model-value="updateSettings({ editorFontSize: Number($event) })"
+              @change="updateSettings({ editorFontSize: clampNumber(($event.target as HTMLInputElement).value, 10, 24, settings.editorFontSize || 13) })"
             />
           </UiSettingRow>
 
@@ -407,7 +517,7 @@ onMounted(async () => {
               step="250"
               class="h-8 text-xs"
               :model-value="settings.editorAutoSaveDelay || 1500"
-              @update:model-value="updateSettings({ editorAutoSaveDelay: Number($event) })"
+              @change="updateSettings({ editorAutoSaveDelay: clampNumber(($event.target as HTMLInputElement).value, 500, 5000, settings.editorAutoSaveDelay || 1500) })"
             />
           </UiSettingRow>
 
@@ -512,7 +622,7 @@ onMounted(async () => {
                 :step="1000"
                 class="h-8 font-mono text-xs"
                 :model-value="scrollback"
-                @update:model-value="scrollback = Number($event)"
+                @change="scrollback = clampNumber(($event.target as HTMLInputElement).value, 1000, 50000, settings.scrollback || 5000)"
               />
               <span class="shrink-0 text-[11px] text-muted-foreground">lines</span>
             </div>
@@ -790,19 +900,19 @@ onMounted(async () => {
                 :model-value="entry.key"
                 class="h-7 w-40 shrink-0 font-mono text-[11px]"
                 placeholder="KEY"
-                @update:model-value="envEntries[idx] = { ...entry, key: $event as string }"
+                @update:model-value="updateEnvKeyAt(idx, $event as string)"
               />
               <UiInput
                 :model-value="entry.value"
                 class="h-7 flex-1 font-mono text-[11px]"
                 :type="entry.isSecret ? 'password' : 'text'"
                 placeholder="value"
-                @update:model-value="setEnvValue(entry.key, $event as string)"
+                @update:model-value="updateEnvValueAt(idx, $event as string)"
               />
               <button
                 type="button"
                 class="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                @click="removeEnvValue(entry.key)"
+                @click="removeEnvRowAt(idx)"
               >
                 <Trash2 class="h-3 w-3" />
               </button>
@@ -871,8 +981,8 @@ onMounted(async () => {
               </div>
               <div class="w-40 shrink-0">
                 <KeybindingInput
-                  :model-value="settings.keybindings?.[item.key] || DEFAULT_KEYBINDINGS[item.key]"
-                  :conflict="isConflict(settings.keybindings?.[item.key] || DEFAULT_KEYBINDINGS[item.key])"
+                  :model-value="settings.keybindings?.[item.key] ?? DEFAULT_KEYBINDINGS[item.key]"
+                  :conflict="isConflict(settings.keybindings?.[item.key] ?? DEFAULT_KEYBINDINGS[item.key])"
                   @update:model-value="updateKeybinding(item.key, $event)"
                 />
               </div>

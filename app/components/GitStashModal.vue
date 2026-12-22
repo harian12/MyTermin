@@ -11,13 +11,14 @@ const emit = defineEmits<{
 }>()
 
 const { stashList, isBusy, refreshStashList, stashSave, stashApply, stashDrop, stashShow, createTag, refreshTags, tagList } = useGitExtras()
-const { showAppPrompt } = useAppDialog()
+const { showAppPrompt, showAppConfirm } = useAppDialog()
 const { copyToClipboard } = useTauriPty()
 
 const activeTab = ref<'stash' | 'tag'>('stash')
 const preview = ref<{ selector: string; patch: string } | null>(null)
 const selectedDiffFile = ref<string | null>(null)
 const newTag = ref('')
+const MAX_DIFF_LINES = 1000
 
 interface StashDiffFile {
   name: string
@@ -34,8 +35,8 @@ const parsedDiffFiles = computed<StashDiffFile[]>(() => {
   for (const block of rawFiles) {
     if (!block.trim()) continue
     const firstLine = block.split('\n')[0] || ''
-    const match = firstLine.match(/b\/(.*)$/)
-    const name = match ? match[1] : firstLine.trim()
+    const match = firstLine.match(/^a\/.+? b\/(.+)$/)
+    const name = match?.[1]?.trim() || firstLine.trim()
 
     let adds = 0
     let dels = 0
@@ -57,12 +58,18 @@ const parsedDiffFiles = computed<StashDiffFile[]>(() => {
 const totalAdditions = computed(() => parsedDiffFiles.value.reduce((acc, f) => acc + f.additions, 0))
 const totalDeletions = computed(() => parsedDiffFiles.value.reduce((acc, f) => acc + f.deletions, 0))
 
-const displayedDiffLines = computed(() => {
+const rawDiffLines = computed(() => {
   const targetPatch = selectedDiffFile.value
     ? parsedDiffFiles.value.find(f => f.name === selectedDiffFile.value)?.patch || ''
     : preview.value?.patch || ''
 
-  return targetPatch.split('\n').map((line, idx) => {
+  return targetPatch.split('\n')
+})
+
+const isDiffTruncated = computed(() => rawDiffLines.value.length > MAX_DIFF_LINES)
+
+const displayedDiffLines = computed(() => {
+  return rawDiffLines.value.slice(0, MAX_DIFF_LINES).map((line, idx) => {
     let type: 'add' | 'del' | 'hunk' | 'header' | 'normal' = 'normal'
     if (line.startsWith('+') && !line.startsWith('+++')) type = 'add'
     else if (line.startsWith('-') && !line.startsWith('---')) type = 'del'
@@ -86,9 +93,30 @@ watch(
 )
 
 const handleStashSave = async () => {
-  const message = await showAppPrompt('Pesan untuk stash (opsional):', 'Simpan Perubahan')
+  const message = await showAppPrompt(
+    'Pesan untuk stash (opsional):',
+    '',
+    'mis. wip: refactor sidebar',
+    'Simpan Perubahan',
+    'Stash'
+  )
   if (message === null) return
   await stashSave(message || undefined)
+}
+
+const handleStashDrop = async (selector: string, message: string) => {
+  const confirmed = await showAppConfirm(
+    `Apakah Anda yakin ingin menghapus stash "${selector}" (${message}) secara permanen?`,
+    'Hapus Stash',
+    'destructive',
+    'Hapus'
+  )
+  if (!confirmed) return
+  if (preview.value?.selector === selector) {
+    preview.value = null
+    selectedDiffFile.value = null
+  }
+  await stashDrop(selector)
 }
 
 const handlePreview = async (selector: string) => {
@@ -197,7 +225,7 @@ const handleCreateTag = async () => {
                   <button
                     class="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                     :disabled="isBusy"
-                    @click="stashDrop(entry.selector)"
+                    @click="handleStashDrop(entry.selector, entry.message)"
                   >
                     <Trash2 class="h-3.5 w-3.5" />
                   </button>
@@ -262,6 +290,12 @@ const handleCreateTag = async () => {
                     item.type === 'header' ? 'text-muted-foreground/60 text-[10px] italic' : 'text-foreground/80'
                   ]"
                 >{{ item.line }}</div>
+                <div
+                  v-if="isDiffTruncated"
+                  class="mt-1 px-2 py-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-sans"
+                >
+                  Diff terlalu besar ({{ rawDiffLines.length.toLocaleString() }} baris). Menampilkan {{ MAX_DIFF_LINES.toLocaleString() }} baris pertama — gunakan "Salin Patch" untuk melihat seluruh isi.
+                </div>
               </div>
             </div>
           </div>

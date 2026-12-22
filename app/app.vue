@@ -31,10 +31,10 @@ const {
   reopenClosedTerminal,
   toggleBroadcastInput,
   initFromStorage,
+  loadCustomPresets,
   saveSession,
   sessionReady,
-  presets,
-  applyPreset
+  applyStartupPreset
 } = useWorkspaceStore()
 const {
   isEditorVisible,
@@ -63,7 +63,7 @@ const { aheadBehind, fetchAll } = useGitExtras()
 const { runningCount: actionsRunningCount, detectRepo, fetchRuns: fetchCiRuns } = useGitHubActions()
 const sidebarActiveTab = useState<'explorer' | 'git' | 'terminals'>('sidebar-active-tab', () => 'explorer')
 const { isTauri, writePty, pasteFromClipboard, copyToClipboard } = useTauriPty()
-const { isShortcut, requestDesktopNotification, settings, updateSettings } = useSettingsStore()
+const { isShortcut, requestDesktopNotification, settings, updateSettings, initSettings } = useSettingsStore()
 const { showAppConfirm, showAppPrompt } = useAppDialog()
 const { backgroundAlerts } = useWorkspaceStore()
 const { loadConfig, loadEnvFile, envEntries } = useProjectConfig()
@@ -199,6 +199,7 @@ const WINDOW_STATE_KEY = 'mytermin_window_state_v1'
 let windowStateTimer: any = null
 let unlistenResize: (() => void) | null = null
 let unlistenMove: (() => void) | null = null
+let unlistenClose: (() => void) | null = null
 let allowWindowClose = false
 let onWindowFocus: (() => void) | null = null
 let onBeforeUnload: (() => void) | null = null
@@ -250,11 +251,20 @@ const restoreWindowState = async () => {
       if (state.maximized) {
         await w.maximize()
       } else {
-        if (state.width >= 800 && state.height >= 600) {
+        const wVal = typeof state.width === 'number' && state.width >= 800 ? state.width : 1200
+        const hVal = typeof state.height === 'number' && state.height >= 600 ? state.height : 800
+        if (typeof state.width === 'number' && typeof state.height === 'number' && state.width >= 800 && state.height >= 600) {
           await w.setSize(new PhysicalSize(state.width, state.height))
         }
-        // Validasi posisi: jangan restore jika posisi aneh atau di luar batas wajar
-        if (typeof state.x === 'number' && typeof state.y === 'number' && state.x > -5000 && state.y > -5000) {
+        // Validasi posisi agar monitor yang terputus tidak menyembunyikan window di luar layar
+        if (
+          typeof state.x === 'number' &&
+          typeof state.y === 'number' &&
+          state.x >= -wVal + 100 &&
+          state.y >= 0 &&
+          state.x < 10000 &&
+          state.y < 10000
+        ) {
           await w.setPosition(new PhysicalPosition(state.x, state.y))
         }
       }
@@ -282,7 +292,7 @@ const setupWindowStatePersistence = async () => {
     unlistenMove = await w.onMoved(debounced)
 
     // Confirm before closing app while terminal processes are running
-    await w.onCloseRequested(async (event) => {
+    unlistenClose = await w.onCloseRequested(async (event) => {
       if (allowWindowClose) return
 
       if (hasRunningProcesses()) {
@@ -299,7 +309,7 @@ const setupWindowStatePersistence = async () => {
       }
 
       allowWindowClose = true
-      saveSession(false)
+      saveSession(false, true)
       saveEditorSession()
 
       try {
@@ -322,33 +332,62 @@ const hasRunningProcesses = () => {
 // Resizable Split
 const editorSplitPercent = ref(50)
 const isDraggingSplit = ref(false)
+let splitDragRafId: number | null = null
+let activeSplitMove: ((e: MouseEvent) => void) | null = null
+let activeSplitUp: (() => void) | null = null
+
+const cleanupSplitDrag = () => {
+  if (splitDragRafId !== null) {
+    cancelAnimationFrame(splitDragRafId)
+    splitDragRafId = null
+  }
+  if (activeSplitMove) {
+    window.removeEventListener('mousemove', activeSplitMove)
+    activeSplitMove = null
+  }
+  if (activeSplitUp) {
+    window.removeEventListener('mouseup', activeSplitUp)
+    activeSplitUp = null
+  }
+  isDraggingSplit.value = false
+}
 
 const startSplitDrag = (e: MouseEvent) => {
   e.preventDefault()
+  cleanupSplitDrag()
   isDraggingSplit.value = true
+
+  let lastClientX = e.clientX
+  let lastClientY = e.clientY
 
   const onMouseMove = (moveEvent: MouseEvent) => {
     if (!isDraggingSplit.value) return
-    const container = document.getElementById('editor-terminal-container')
-    if (!container) return
-    const rect = container.getBoundingClientRect()
-    if (splitOrientation.value === 'horizontal') {
-      const relX = moveEvent.clientX - rect.left
-      const newPercent = Math.min(Math.max((relX / rect.width) * 100, 15), 85)
-      editorSplitPercent.value = Math.round(newPercent)
-    } else {
-      const relY = moveEvent.clientY - rect.top
-      const newPercent = Math.min(Math.max((relY / rect.height) * 100, 15), 85)
-      editorSplitPercent.value = Math.round(newPercent)
-    }
+    lastClientX = moveEvent.clientX
+    lastClientY = moveEvent.clientY
+    if (splitDragRafId !== null) return
+    splitDragRafId = requestAnimationFrame(() => {
+      splitDragRafId = null
+      const container = document.getElementById('editor-terminal-container')
+      if (!container) return
+      const rect = container.getBoundingClientRect()
+      if (splitOrientation.value === 'horizontal' && rect.width > 0) {
+        const relX = lastClientX - rect.left
+        const newPercent = Math.min(Math.max((relX / rect.width) * 100, 15), 85)
+        editorSplitPercent.value = Math.round(newPercent)
+      } else if (rect.height > 0) {
+        const relY = lastClientY - rect.top
+        const newPercent = Math.min(Math.max((relY / rect.height) * 100, 15), 85)
+        editorSplitPercent.value = Math.round(newPercent)
+      }
+    })
   }
 
   const onMouseUp = () => {
-    isDraggingSplit.value = false
-    window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
+    cleanupSplitDrag()
   }
 
+  activeSplitMove = onMouseMove
+  activeSplitUp = onMouseUp
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
 }
@@ -462,10 +501,27 @@ const openSettingsToKeybindings = () => {
   openSettings('shortcuts')
 }
 
+const hasOpenModal = () => (
+  isPresetModalOpen.value ||
+  isSettingsModalOpen.value ||
+  isQuickPickerOpen.value ||
+  isGlobalSearchOpen.value ||
+  isShortcutsOpen.value ||
+  isUpdateModalOpen.value ||
+  isBranchModalOpen.value ||
+  isGitGraphModalOpen.value ||
+  isBranchCompareModalOpen.value ||
+  isGitActionsModalOpen.value ||
+  isPortManagerModalOpen.value ||
+  isAiPanelOpen.value ||
+  isOnboardingOpen.value ||
+  isCommandPaletteOpen.value
+)
+
 // Global Keybindings
 const handleKeydown = (e: KeyboardEvent) => {
   // Keyboard Shortcuts Cheatsheet: F1 or Ctrl+/ (hanya di luar editor kode)
-  if (e.key === 'F1' || ((e.ctrlKey || e.metaKey) && e.key === '/')) {
+  if (e.key === 'F1' || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === '/')) {
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null
     const isDirectlyInEditor = Boolean(
       activeEl?.closest('.monaco-editor') ||
@@ -482,8 +538,16 @@ const handleKeydown = (e: KeyboardEvent) => {
     return
   }
 
-  // Quick Open File: Ctrl+P / Cmd+P (Hanya di Editor, bukan saat terminal fokus)
-  if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
+  // Command Palette tetap bisa dibuka kapan saja
+  if (isShortcut(e, 'commandPalette')) {
+    e.preventDefault()
+    togglePalette()
+    return
+  }
+
+  // Quick Open File: Ctrl+P / Cmd+P (Hanya di Editor, bukan saat terminal fokus atau modal lain terbuka)
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'p' || e.key === 'P')) {
+    if (hasOpenModal() && !isQuickPickerOpen.value) return
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null
     const isDirectlyInTerminal = Boolean(activeEl?.closest('.xterm') || activeEl?.closest('#terminal-grid-container'))
     if (!isDirectlyInTerminal) {
@@ -494,7 +558,7 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 
   // Global Search in Files: Ctrl+Shift+F / Cmd+Shift+F (Buka tab Search di Sidebar persis VS Code)
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'f' || e.key === 'F')) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
     e.preventDefault()
     if (!isSidebarOpen.value) {
       isSidebarOpen.value = true
@@ -507,6 +571,9 @@ const handleKeydown = (e: KeyboardEvent) => {
     return
   }
 
+  // Saat modal terbuka, jangan jalankan shortcut non-global workspace
+  if (hasOpenModal()) return
+
   // Reopen Closed Editor Tab: default Ctrl+Shift+T ( customizable via keybindings)
   if (isShortcut(e, 'reopenClosedTab')) {
     e.preventDefault()
@@ -515,7 +582,7 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 
   // New Draft / Scratchpad File: Ctrl+N / Cmd+N (Hanya saat bukan di terminal)
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'n' || e.key === 'N')) {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'n' || e.key === 'N')) {
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null
     const isDirectlyInTerminal = Boolean(activeEl?.closest('.xterm') || activeEl?.closest('#terminal-grid-container'))
     if (!isDirectlyInTerminal) {
@@ -526,7 +593,7 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 
   // Open New Blank Window: Ctrl+Shift+N / Cmd+Shift+N
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'n' || e.key === 'N')) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'n' || e.key === 'N')) {
     e.preventDefault()
     if (isTauri.value) {
       import('@tauri-apps/api/core').then(({ invoke }) => {
@@ -539,7 +606,7 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 
   // Close Workstation: Ctrl+Shift+W / Cmd+Shift+W
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'w' || e.key === 'W')) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'w' || e.key === 'W')) {
     e.preventDefault()
     if (activeWorkstationId.value) {
       removeWorkstation(activeWorkstationId.value)
@@ -548,21 +615,21 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 
   // Save All: Ctrl+Shift+S / Cmd+Shift+S
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 's' || e.key === 'S')) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 's' || e.key === 'S')) {
     e.preventDefault()
     saveAll()
     return
   }
 
-  // Toggle Sidebar: Ctrl+B
-  if (e.ctrlKey && (e.key === 'b' || e.key === 'B')) {
+  // Toggle Sidebar (gunakan isShortcut agar Ctrl+Alt+B / Ctrl+Shift+B tidak tertelan)
+  if (isShortcut(e, 'toggleSidebar')) {
     e.preventDefault()
     toggleSidebar()
     return
   }
 
   // Cyclic navigation: Context-aware Ctrl+Tab & Ctrl+Shift+Tab
-  if (e.ctrlKey && (e.key === 'Tab' || e.code === 'Tab')) {
+  if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'Tab' || e.code === 'Tab')) {
     e.preventDefault()
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null
     const isDirectlyInTerminal = Boolean(activeEl?.closest('.xterm') || activeEl?.closest('#terminal-grid-container'))
@@ -590,12 +657,6 @@ const handleKeydown = (e: KeyboardEvent) => {
   if (isShortcut(e, 'newTab')) {
     e.preventDefault()
     addTerminal()
-    return
-  }
-
-  if (isShortcut(e, 'commandPalette')) {
-    e.preventDefault()
-    togglePalette()
     return
   }
 
@@ -714,14 +775,8 @@ const handleKeydown = (e: KeyboardEvent) => {
     return
   }
 
-  // Sidebar punya shortcut sendiri di luar blok ctrl+shift, jadi cukup
-  // cegah agar tidak ikut memicu aksi lain.
-  if (isShortcut(e, 'toggleSidebar')) {
-    return
-  }
-
   // Tab Reorder Shortcuts
-  if (e.ctrlKey && e.shiftKey) {
+  if (e.ctrlKey && e.shiftKey && !e.altKey) {
     if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
       e.preventDefault()
       const curIdx = terminals.value.findIndex(t => t.id === activeTerminalId.value)
@@ -757,6 +812,11 @@ watch(
 )
 
 onMounted(async () => {
+  // Muat settings & custom presets tanpa syarat agar jendela blank tidak boot
+  // dengan default lalu berisiko menimpa localStorage saat user mengubah pengaturan.
+  initSettings()
+  loadCustomPresets()
+
   let isBlank = false
   if (isTauri.value) {
     try {
@@ -771,6 +831,12 @@ onMounted(async () => {
     if (!isBlank) {
       initFromStorage()
       await initEditorSession()
+
+      // Apply startup presets BEFORE sessionReady so initial PTYs spawn with preset cwd/command
+      const startupIds = settings.value.startupPresetIds || []
+      if (startupIds.length > 0) {
+        await applyStartupPreset(settings.value)
+      }
     }
   } catch (err) {
     logError('startup', `Gagal memulihkan sesi: ${err instanceof Error ? err.message : String(err)}`)
@@ -795,24 +861,6 @@ onMounted(async () => {
     isOnboardingOpen.value = true
   }
 
-  // Apply startup presets after session init (if configured in Settings and not blank)
-  const startupIds = settings.value.startupPresetIds || []
-  if (!isBlank && startupIds.length > 0) {
-    const preset = presets.value.filter(p => startupIds.includes(p.id))
-    const firstPreset = preset[0]
-    if (firstPreset) {
-      applyPreset({
-        ...firstPreset,
-        id: `startup-${Date.now()}`,
-        terminals: preset.flatMap(p => p.terminals.map(t => ({
-          title: t.title,
-          command: t.command,
-          shell: t.shell,
-          cwd: t.cwd
-        })))
-      })
-    }
-  }
   window.addEventListener('keydown', handleKeydown, true)
   requestDesktopNotification()
   setupWindowStatePersistence()
@@ -829,7 +877,7 @@ onMounted(async () => {
   }
 
   // Background poller santai untuk hemat CPU/baterai di spek rendah (4GB RAM)
-  startPortPolling(15000)
+  startPortPolling(10000, 'app')
   startGitPolling(8000)
 
   // Saat window kembali aktif (alt-tab), sinkronisasi instan tanpa tunggu interval
@@ -862,10 +910,14 @@ onMounted(async () => {
     saveSession(false, true)
     saveEditorSession()
     persistWindowState()
-    stopPortPolling()
+    if (windowStateTimer) { clearTimeout(windowStateTimer); windowStateTimer = null }
+    if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = null }
+    if (startupCicdTimer) { clearTimeout(startupCicdTimer); startupCicdTimer = null }
+    if (cicdTimer) { clearInterval(cicdTimer); cicdTimer = null }
+    cleanupSplitDrag()
+    stopPortPolling('app')
     stopGitPolling()
     if (onWindowFocus) window.removeEventListener('focus', onWindowFocus)
-    if (cicdTimer) clearInterval(cicdTimer)
   }
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('error', handleGlobalError)
@@ -875,13 +927,18 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   saveSession(false, true)
   saveEditorSession()
-  if (windowStateTimer) clearTimeout(windowStateTimer)
-  if (startupUpdateTimer) clearTimeout(startupUpdateTimer)
-  if (startupCicdTimer) clearTimeout(startupCicdTimer)
-  if (cicdTimer) clearInterval(cicdTimer)
+  if (windowStateTimer) { clearTimeout(windowStateTimer); windowStateTimer = null }
+  if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = null }
+  if (startupCicdTimer) { clearTimeout(startupCicdTimer); startupCicdTimer = null }
+  if (cicdTimer) { clearInterval(cicdTimer); cicdTimer = null }
+  cleanupSplitDrag()
   unlistenResize?.()
+  unlistenResize = null
   unlistenMove?.()
-  stopPortPolling()
+  unlistenMove = null
+  unlistenClose?.()
+  unlistenClose = null
+  stopPortPolling('app')
   stopGitPolling()
   window.removeEventListener('keydown', handleKeydown, true)
   if (onWindowFocus) window.removeEventListener('focus', onWindowFocus)

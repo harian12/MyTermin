@@ -36,26 +36,36 @@ const { isTauri } = useTauriPty()
 
 const totalHits = computed(() => terminalHits.value.length + fileHits.value.length)
 
+let searchSeq = 0
+
 const runSearch = async () => {
+  const seq = ++searchSeq
   const q = query.value.trim()
   if (!q) {
     terminalHits.value = []
     fileHits.value = []
     hasSearched.value = false
+    isSearching.value = false
     return
   }
 
   isSearching.value = true
   try {
-    terminalHits.value = props.searcher ? props.searcher(q, matchCase.value) : []
-    if (includeFiles.value && activeWorkstation.value.folderPath) {
-      fileHits.value = await searchInFiles(q, matchCase.value, 120)
+    const tHits = props.searcher ? props.searcher(q, matchCase.value) : []
+    if (seq !== searchSeq) return
+    terminalHits.value = tHits
+    if (includeFiles.value && activeWorkstation.value?.folderPath) {
+      const fHits = await searchInFiles(q, matchCase.value, 120)
+      if (seq !== searchSeq) return
+      fileHits.value = fHits
     } else {
       fileHits.value = []
     }
     hasSearched.value = true
   } finally {
-    isSearching.value = false
+    if (seq === searchSeq) {
+      isSearching.value = false
+    }
   }
 }
 

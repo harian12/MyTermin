@@ -22,13 +22,22 @@ const {
 } = useCommandHistory()
 
 const { activeWorkstation, activeTerminalId } = useWorkspaceStore()
-const { writePty } = useTauriPty()
+const { writePty, copyToClipboard } = useTauriPty()
+const { showAppConfirm, dialog: appDialog } = useAppDialog()
 
 const searchQuery = ref('')
 const selectedIndex = ref(0)
 const scope = ref<'project' | 'all'>('project')
 const inputRef = ref<HTMLInputElement | null>(null)
 const listContainerRef = ref<HTMLElement | null>(null)
+let focusTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearFocusTimer = () => {
+  if (focusTimer) {
+    clearTimeout(focusTimer)
+    focusTimer = null
+  }
+}
 
 const projectFolder = computed(() => activeWorkstation.value.folderPath || '')
 
@@ -37,44 +46,38 @@ const filteredEntries = computed(() => {
 
   const q = searchQuery.value.trim().toLowerCase()
   if (q) {
-    list = list.filter(e => 
-      e.cmd.toLowerCase().includes(q) || 
+    list = list.filter(e =>
+      e.cmd.toLowerCase().includes(q) ||
       (e.cwd && e.cwd.toLowerCase().includes(q))
     )
   }
   return list
 })
 
-watch(
-  () => isPaletteOpen.value,
-  (val) => {
-    if (val) {
-      searchQuery.value = ''
-      selectedIndex.value = 0
-      nextTick(() => {
-        setTimeout(() => {
-          inputRef.value?.focus()
-        }, 50)
-      })
-    }
+const handleClearHistory = async () => {
+  if (entries.value.length === 0) return
+  const confirmed = await showAppConfirm(
+    `Hapus seluruh ${entries.value.length} entri histori perintah secara permanen?`,
+    'Bersihkan Histori',
+    'destructive',
+    'Hapus Semua'
+  )
+  if (!confirmed) return
+  clearHistory()
+}
+
+const hasActiveTextSelection = (): boolean => {
+  const input = inputRef.value
+  if (input && document.activeElement === input) {
+    return (input.selectionStart ?? 0) !== (input.selectionEnd ?? 0)
   }
-)
-
-watch(searchQuery, () => {
-  selectedIndex.value = 0
-})
-
-watch(scope, () => {
-  selectedIndex.value = 0
-})
-
-watch(filteredEntries, (newList) => {
-  if (selectedIndex.value >= newList.length) {
-    selectedIndex.value = Math.max(0, newList.length - 1)
-  }
-})
+  const winSel = window.getSelection?.()?.toString() || ''
+  return winSel.length > 0
+}
 
 const handleKeyDown = async (e: KeyboardEvent) => {
+  if (!isPaletteOpen.value || appDialog.value.isOpen) return
+
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     if (selectedIndex.value < filteredEntries.value.length - 1) {
@@ -94,7 +97,7 @@ const handleKeyDown = async (e: KeyboardEvent) => {
     e.preventDefault()
     const item = filteredEntries.value[selectedIndex.value]
     if (!item) return
-    if (e.ctrlKey) {
+    if (e.ctrlKey || e.metaKey) {
       pasteSelected(item)
     } else {
       executeSelected(item)
@@ -103,16 +106,18 @@ const handleKeyDown = async (e: KeyboardEvent) => {
     e.preventDefault()
     closePalette()
   } else if (e.key === 'Delete') {
+    const isEditingInput = document.activeElement === inputRef.value
+    if (isEditingInput && !e.shiftKey) return
     e.preventDefault()
     const item = filteredEntries.value[selectedIndex.value]
     if (item) {
       removeEntry(item.id)
-      // Adjust selectedIndex if it goes out of bounds
       if (selectedIndex.value >= filteredEntries.value.length && selectedIndex.value > 0) {
         selectedIndex.value--
       }
     }
-  } else if (e.key === 'c' && e.ctrlKey) {
+  } else if ((e.key === 'c' || e.key === 'C') && (e.ctrlKey || e.metaKey)) {
+    if (hasActiveTextSelection()) return
     e.preventDefault()
     const item = filteredEntries.value[selectedIndex.value]
     if (item) {
@@ -120,6 +125,49 @@ const handleKeyDown = async (e: KeyboardEvent) => {
     }
   }
 }
+
+watch(
+  () => isPaletteOpen.value,
+  (val) => {
+    clearFocusTimer()
+    if (val) {
+      searchQuery.value = ''
+      selectedIndex.value = 0
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleKeyDown)
+      }
+      nextTick(() => {
+        focusTimer = setTimeout(() => {
+          focusTimer = null
+          inputRef.value?.focus()
+        }, 50)
+      })
+    } else if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }
+)
+
+onBeforeUnmount(() => {
+  clearFocusTimer()
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleKeyDown)
+  }
+})
+
+watch(searchQuery, () => {
+  selectedIndex.value = 0
+})
+
+watch(scope, () => {
+  selectedIndex.value = 0
+})
+
+watch(filteredEntries, (newList) => {
+  if (selectedIndex.value >= newList.length) {
+    selectedIndex.value = Math.max(0, newList.length - 1)
+  }
+})
 
 const scrollToSelected = () => {
   nextTick(() => {
@@ -134,7 +182,6 @@ const scrollToSelected = () => {
 const executeSelected = (item: CommandHistoryEntry) => {
   if (item && activeTerminalId.value) {
     const termId = activeTerminalId.value
-    // Write command and enter
     writePty(termId, item.cmd + '\r')
     recordCommand(item.cmd, item.cwd, item.shell)
   }
@@ -155,9 +202,7 @@ const pasteSelected = (item: CommandHistoryEntry) => {
 }
 
 const copyItem = async (item: CommandHistoryEntry) => {
-  const { copyToClipboard } = useTauriPty()
   await copyToClipboard(item.cmd)
-  // Optionally show a toast, but keeping it simple for now
 }
 </script>
 
@@ -170,7 +215,6 @@ const copyItem = async (item: CommandHistoryEntry) => {
     <div
       class="w-full max-w-2xl bg-[#14151f] border border-border/80 rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-150"
       @click.stop
-      @keydown="handleKeyDown"
     >
       <!-- Search Input Header -->
       <div class="flex items-center gap-3 px-4 py-3 border-b border-border/60 bg-[#181926]">
@@ -184,7 +228,7 @@ const copyItem = async (item: CommandHistoryEntry) => {
         />
         <div class="flex items-center gap-1.5 ml-auto">
           <button
-            @click="clearHistory"
+            @click="handleClearHistory"
             class="mr-2 px-2 py-1 text-[10px] flex items-center gap-1 text-red-400 hover:text-red-300 hover:bg-red-400/10 rounded transition-colors"
             title="Bersihkan Histori"
           >
