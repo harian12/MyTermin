@@ -176,6 +176,37 @@ let fitAddon: FitAddon | null = null
 let searchAddon: SearchAddon | null = null
 let webglAddon: WebglAddon | null = null
 let ligaturesAddon: LigaturesAddon | null = null
+
+function ensureNoLocalFontPrompt() {
+  if (typeof window === 'undefined') return
+  const w = window as any
+  if (w.__myterminLocalFontPromptDisabled) return
+  w.__myterminLocalFontPromptDisabled = true
+  // Hindari popup izin WebView2 "Use the fonts on your computer" dari @xterm/addon-ligatures.
+  // Addon tetap aktif menggunakan fontFeatureSettings ("calt" on) dan daftar fallbackLigatures.
+  if ('queryLocalFonts' in w) {
+    try {
+      Object.defineProperty(w, 'queryLocalFonts', {
+        value: async () => [],
+        configurable: true,
+        writable: true,
+      })
+    } catch {
+      w.queryLocalFonts = async () => []
+    }
+  }
+}
+
+function attachLigatures(t: Terminal) {
+  ensureNoLocalFontPrompt()
+  try {
+    ligaturesAddon = new LigaturesAddon()
+    t.loadAddon(ligaturesAddon)
+  } catch (e) {
+    console.warn('Ligatures addon skipped:', e)
+    ligaturesAddon = null
+  }
+}
 let unlistenData: (() => void) | null = null
 let unlistenExit: (() => void) | null = null
 let resizeObserver: ResizeObserver | null = null
@@ -861,13 +892,7 @@ const initTerminal = async () => {
 
   // Muat addon renderer (ligatures & WebGL) setelah term.open agar konteks canvas/DOM sudah siap
   if (settings.value.fontLigatures !== false) {
-    try {
-      ligaturesAddon = new LigaturesAddon()
-      term.loadAddon(ligaturesAddon)
-    } catch (e) {
-      console.warn('Ligatures addon skipped:', e)
-      ligaturesAddon = null
-    }
+    attachLigatures(term)
   }
   attachWebgl()
   safeFit()
@@ -1320,12 +1345,7 @@ watch(
   (enabled) => {
     if (enabled) {
       if (!ligaturesAddon && term) {
-        try {
-          ligaturesAddon = new LigaturesAddon()
-          term.loadAddon(ligaturesAddon)
-        } catch {
-          ligaturesAddon = null
-        }
+        attachLigatures(term)
       }
     } else if (ligaturesAddon) {
       ligaturesAddon.dispose()
