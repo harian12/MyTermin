@@ -62,14 +62,27 @@ const registerStatsConsumer = (
 
 const exitedPaneIds = new Set<string>()
 let gitRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let lastGitRefreshAt = 0
+const GIT_REFRESH_DEBOUNCE_MS = 1000
+const GIT_REFRESH_COOLDOWN_MS = 2500
+
+const ANSI_STRIP_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\].*?(?:\x07|\x1B\\))/g
+const PS_PROMPT_RE = /(?:^|[\r\n])\s*PS\s+([A-Za-z]:[\\/][^>\r\n]+)>/g
+const CMD_PROMPT_RE = /(?:^|[\r\n])\s*([A-Za-z]:[\\/][^>\r\n]+)>/g
+const FILE_LINK_RE = /(?:(?:[a-zA-Z]:[\\/]|(?:\.{1,2}[\\/])|[a-zA-Z0-9_.-]+[\\/])[a-zA-Z0-9_.\-\\/]+\.[a-zA-Z0-9]+)(?::(\d+)(?::(\d+))?)?/g
 
 const triggerGitRefresh = (onRefresh: () => void, onReload: () => void) => {
   if (gitRefreshTimer) clearTimeout(gitRefreshTimer)
+  const elapsed = Date.now() - lastGitRefreshAt
+  const delay = elapsed < GIT_REFRESH_COOLDOWN_MS
+    ? Math.max(GIT_REFRESH_DEBOUNCE_MS, GIT_REFRESH_COOLDOWN_MS - elapsed)
+    : GIT_REFRESH_DEBOUNCE_MS
   gitRefreshTimer = setTimeout(() => {
     gitRefreshTimer = null
+    lastGitRefreshAt = Date.now()
     onRefresh()
     onReload()
-  }, 1000)
+  }, delay)
 }
 
 const unregisterStatsConsumer = (paneId: string) => {
@@ -88,6 +101,7 @@ const unregisterStatsConsumer = (paneId: string) => {
 </script>
 
 <script setup lang="ts">
+import { shallowRef } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
@@ -161,7 +175,7 @@ const {
   copyToClipboard,
   openUrl
 } = useTauriPty()
-const { settings, isShortcut, updateSettings } = useSettingsStore()
+const { settings, isShortcut, updateSettings, hasActiveOutputRules } = useSettingsStore()
 const { openFileAtPosition, reloadOpenFilesFromDisk } = useEditorStore()
 const {
   terminals,
@@ -173,7 +187,7 @@ const {
   clearTerminalAlert,
   setTerminalRunning,
   clearTerminalInitialCommand,
-  sessionReady,
+  waitForSessionReady,
   isBroadcastInput,
   backgroundAlerts
 } = useWorkspaceStore()
@@ -308,7 +322,8 @@ const isPtyExited = ref(false)
 const showQuickCommands = ref(false)
 const isEditingTitle = ref(false)
 const newPaneTitle = ref(props.title)
-const paneStats = ref<PtyStats | null>(null)
+const paneStats = shallowRef<PtyStats | null>(null)
+let lastStatsSig = ''
 const isFileDraggingOver = ref(false)
 const isBellRinging = ref(false)
 
@@ -414,8 +429,10 @@ let revealRafId: number | null = null
 let restoreScrollRafId: number | null = null
 let restoreScrollTimer: ReturnType<typeof setTimeout> | null = null
 
+let viewportEl: HTMLElement | null = null
+
 const getViewportElement = (): HTMLElement | null => {
-  return (term?.element?.querySelector('.xterm-viewport') as HTMLElement | null) ?? null
+  return viewportEl
 }
 
 const isViewportVisible = (): boolean => {
@@ -435,7 +452,6 @@ const captureScrollState = (): ScrollSnapshot | null => {
 
 const updateLastScrollState = () => {
   if (isUnmounted || !props.isTabActive || isRevealGuardActive || !term) return
-  if (!isViewportVisible()) return
   lastScrollState = captureScrollState()
 }
 
@@ -692,7 +708,10 @@ const applyMsysCwd = (msysPath: string | null) => {
   if (!winPath) return
   updateTerminalCwd(props.paneId, winPath)
   lastPromptCwdAt = Date.now()
-  if (paneStats.value) paneStats.value.cwd = ''
+  if (paneStats.value && paneStats.value.cwd !== '') {
+    lastStatsSig = ''
+    paneStats.value = { ...paneStats.value, cwd: '' }
+  }
 }
 
 const handleCommandCompletion = (exactDurationMs?: number) => {
@@ -713,11 +732,7 @@ const handleCommandCompletion = (exactDurationMs?: number) => {
 // untuk notification rule, lalu tangkap metadata shell integration & cwd.
 const handleIncomingData = (data: string) => {
   term?.write(data)
-  const rules = settings.value.notificationRules || []
-  const needsOutputBuffer =
-    settings.value.enableNotifications !== false &&
-    rules.some(r => r.enabled && (r.kind === 'keyword' || r.kind === 'regex'))
-  if (needsOutputBuffer) {
+  if (hasActiveOutputRules.value) {
     trackOutput(props.paneId, data)
   }
 
@@ -738,7 +753,7 @@ const handleIncomingData = (data: string) => {
         props.paneId,
         props.title,
         status,
-        rules,
+        settings.value.notificationRules || [],
         settings.value.enableNotifications !== false
       )
       if (reason) {
@@ -750,9 +765,21 @@ const handleIncomingData = (data: string) => {
   parseStreamForCwd(data)
 }
 
+const findLastMatchGroup = (re: RegExp, text: string): string | null => {
+  re.lastIndex = 0
+  let last: string | null = null
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text)) !== null) {
+    if (match[1]) last = match[1]
+  }
+  return last
+}
+
 const performPromptCwdParse = () => {
-  const psMatches = [...ptyStreamBuffer.matchAll(/(?:^|[\r\n])\s*PS\s+([A-Za-z]:[\\/][^>\r\n]+)>/g)]
-  const lastPsMatch = psMatches[psMatches.length - 1]?.[1]
+  if (!ptyStreamBuffer) return
+  const clean = ptyStreamBuffer.replace(ANSI_STRIP_RE, '')
+
+  const lastPsMatch = findLastMatchGroup(PS_PROMPT_RE, clean)
   if (lastPsMatch) {
     const matched = lastPsMatch.trim()
     if (matched.length >= 2) {
@@ -763,8 +790,7 @@ const performPromptCwdParse = () => {
     }
   }
 
-  const cmdMatches = [...ptyStreamBuffer.matchAll(/(?:^|[\r\n])\s*([A-Za-z]:[\\/][^>\r\n]+)>/g)]
-  const lastCmdMatch = cmdMatches[cmdMatches.length - 1]?.[1]
+  const lastCmdMatch = findLastMatchGroup(CMD_PROMPT_RE, clean)
   if (lastCmdMatch) {
     const matched = lastCmdMatch.trim()
     if (matched.length >= 2) {
@@ -775,11 +801,14 @@ const performPromptCwdParse = () => {
     return
   }
 
-  const msysPrompt = matchMsysPrompt(ptyStreamBuffer)
+  const msysPrompt = matchMsysPrompt(clean)
   if (msysPrompt) {
     applyMsysCwd(msysPrompt)
     ptyStreamBuffer = ''
+    return
   }
+
+  ptyStreamBuffer = clean.length > 1024 ? clean.slice(-1024) : clean
 }
 
 const parseStreamForCwd = (rawChunk: string) => {
@@ -825,25 +854,13 @@ const parseStreamForCwd = (rawChunk: string) => {
     return
   }
 
-  // Potong tail chunk mentah sebelum regex ANSI agar burst output besar tetap ringan
+  // Append raw 4,096-char tail; ANSI strip runs lazily inside the debounced parse
   const tail = rawChunk.length > 4096 ? rawChunk.slice(-4096) : rawChunk
-  const clean = tail.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\].*?(?:\x07|\x1B\\))/g, '')
-  ptyStreamBuffer = (ptyStreamBuffer + clean).slice(-1024)
+  const combined = ptyStreamBuffer + tail
+  ptyStreamBuffer = combined.length > 4096 ? combined.slice(-4096) : combined
 
   if (cwdDebounceTimer) clearTimeout(cwdDebounceTimer)
   cwdDebounceTimer = setTimeout(performPromptCwdParse, 120)
-}
-
-// Tunggu sesi dipulihkan dari storage agar cwd spawn tidak kosong (state default
-// saat boot tidak punya folder project -> Rust fallback ke cwd proses = home user).
-// false = restore belum selesai saat timeout -> spawn bisa jatuh ke home.
-const waitForSessionReady = async (timeoutMs = 3000): Promise<boolean> => {
-  if (sessionReady.value) return true
-  const started = Date.now()
-  while (!sessionReady.value && Date.now() - started < timeoutMs) {
-    await new Promise(resolve => setTimeout(resolve, 50))
-  }
-  return sessionReady.value
 }
 
 const initTerminal = async () => {
@@ -895,9 +912,9 @@ const initTerminal = async () => {
       if (!line || line.length > 2000) return callback([])
 
       const links: any[] = []
-      const regex = /(?:(?:[a-zA-Z]:[\\/]|(?:\.{1,2}[\\/])|[a-zA-Z0-9_.-]+[\\/])[a-zA-Z0-9_.\-\\/]+\.[a-zA-Z0-9]+)(?::(\d+)(?::(\d+))?)?/g
+      FILE_LINK_RE.lastIndex = 0
       let match
-      while ((match = regex.exec(line)) !== null) {
+      while ((match = FILE_LINK_RE.exec(line)) !== null) {
         const text = match[0]
         if (text.startsWith('http://') || text.startsWith('https://')) continue
         // Skip path segments belonging to URLs (scan back to whitespace start instead of fixed 8 chars)
@@ -941,13 +958,17 @@ const initTerminal = async () => {
 
   // Forward critical shortcuts (Ctrl+C selection copy, Ctrl+Tab, Custom Keybindings, etc.)
   term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+    // Fast-exit on keyup and plain typing keys without modifiers or function keys
+    if (event.type === 'keyup') return true
+    const hasModifier = event.ctrlKey || event.altKey || event.metaKey
+    const isFuncKey = event.key.length >= 2 && event.key.charCodeAt(0) === 70 && /^F\d{1,2}$/.test(event.key)
+    if (!hasModifier && !isFuncKey) return true
+
     // Search Buffer
     if (isShortcut(event, 'searchBuffer')) {
-      if (event.type === 'keydown') {
-        event.preventDefault()
-        event.stopPropagation()
-        openSearch()
-      }
+      event.preventDefault()
+      event.stopPropagation()
+      openSearch()
       return false
     }
 
@@ -956,11 +977,9 @@ const initTerminal = async () => {
     if (isCopyKey) {
       const selection = term?.getSelection()
       if (selection && selection.length > 0) {
-        if (event.type === 'keydown') {
-          event.preventDefault()
-          event.stopPropagation()
-          copySelection()
-        }
+        event.preventDefault()
+        event.stopPropagation()
+        copySelection()
         return false
       }
       if (event.shiftKey) {
@@ -970,49 +989,39 @@ const initTerminal = async () => {
 
     // Ctrl+V or Ctrl+Shift+V: Paste text / image / file path from native OS clipboard directly to PTY session
     if (event.ctrlKey && (event.key === 'v' || event.key === 'V' || event.code === 'KeyV')) {
-      if (event.type === 'keydown') {
-        event.preventDefault()
-        event.stopPropagation()
-        pasteClipboard()
-      }
+      event.preventDefault()
+      event.stopPropagation()
+      pasteClipboard()
       return false
     }
 
     // Terminal Font Zoom: Ctrl + = / Ctrl + + / Ctrl + - / Ctrl + 0 (also Numpad)
     if (event.ctrlKey && !event.altKey && (event.key === '=' || event.key === '+' || event.code === 'NumpadAdd')) {
-      if (event.type === 'keydown') {
-        event.preventDefault()
-        event.stopPropagation()
-        zoomIn()
-      }
+      event.preventDefault()
+      event.stopPropagation()
+      zoomIn()
       return false
     }
 
     if (event.ctrlKey && !event.altKey && (event.key === '-' || event.code === 'NumpadSubtract')) {
-      if (event.type === 'keydown') {
-        event.preventDefault()
-        event.stopPropagation()
-        zoomOut()
-      }
+      event.preventDefault()
+      event.stopPropagation()
+      zoomOut()
       return false
     }
 
     if (event.ctrlKey && !event.altKey && (event.key === '0' || event.code === 'Numpad0')) {
-      if (event.type === 'keydown') {
-        event.preventDefault()
-        event.stopPropagation()
-        zoomReset()
-      }
+      event.preventDefault()
+      event.stopPropagation()
+      zoomReset()
       return false
     }
 
     // Command Palette
     if (isShortcut(event, 'commandPalette')) {
-      if (event.type === 'keydown') {
-        event.preventDefault()
-        event.stopPropagation()
-        openPalette()
-      }
+      event.preventDefault()
+      event.stopPropagation()
+      openPalette()
       return false
     }
 
@@ -1081,6 +1090,7 @@ const initTerminal = async () => {
   })
 
   term.open(terminalContainer.value)
+  viewportEl = (term.element?.querySelector('.xterm-viewport') as HTMLElement | null) ?? null
 
   term.onScroll(() => {
     updateLastScrollState()
@@ -1250,6 +1260,7 @@ const restartTerminalSession = async (silent = false) => {
   isPtyExited.value = false
   exitedPaneIds.delete(props.paneId)
   paneStats.value = null
+  lastStatsSig = ''
   commandStartTime = 0
   wasProcessBusy = false
   ptyStreamBuffer = ''
@@ -1670,7 +1681,7 @@ watch(
 watch(
   () => settings.value.fontSize,
   (newSize) => {
-    if (term) {
+    if (term && term.options.fontSize !== newSize) {
       term.options.fontSize = newSize
       safeFit()
     }
@@ -1730,9 +1741,14 @@ const handleStatsUpdate = (stats: PtyStats | undefined, startedAt: number) => {
   // Snapshot yang dimulai sebelum prompt terakhir terdeteksi sudah basi —
   // jangan timpa cwd yang baru saja dibaca dari prompt.
   const promptCwdIsNewer = lastPromptCwdAt > startedAt
-  paneStats.value = promptCwdIsNewer
-    ? { ...stats, cwd: paneStats.value?.cwd ?? '' }
-    : stats
+  const nextCwd = promptCwdIsNewer ? (paneStats.value?.cwd ?? '') : (stats.cwd ?? '')
+  const nextSig = `${stats.process_name}|${nextCwd}|${stats.child_count}|${Math.round(stats.cpu_usage)}`
+  if (nextSig !== lastStatsSig) {
+    lastStatsSig = nextSig
+    paneStats.value = promptCwdIsNewer
+      ? { ...stats, cwd: nextCwd }
+      : stats
+  }
   const isBusy = stats.child_count > 0 || stats.cpu_usage > 5.0
 
   setTerminalRunning(props.paneId, isBusy)
@@ -1781,6 +1797,9 @@ const handleTerminalAction = (e: any) => {
 // Terminal Font Zoom (Ctrl + Wheel / Ctrl + = / Ctrl + - / Ctrl + 0)
 const MIN_FONT_SIZE = 8
 const MAX_FONT_SIZE = 32
+let pendingZoomSize: number | null = null
+let zoomRafId: number | null = null
+let zoomSaveTimer: ReturnType<typeof setTimeout> | null = null
 
 const applyFontSize = (size: number) => {
   const clamped = Math.min(Math.max(Math.round(size), MIN_FONT_SIZE), MAX_FONT_SIZE)
@@ -1796,11 +1815,32 @@ const handleWheelZoom = (e: WheelEvent) => {
   if (!e.ctrlKey) return
   e.preventDefault()
   e.stopPropagation()
-  if (e.deltaY < 0) {
-    zoomIn()
-  } else if (e.deltaY > 0) {
-    zoomOut()
+  const base = pendingZoomSize ?? settings.value.fontSize ?? 14
+  const delta = e.deltaY < 0 ? 1 : e.deltaY > 0 ? -1 : 0
+  if (delta === 0) return
+  const next = Math.min(Math.max(Math.round(base + delta), MIN_FONT_SIZE), MAX_FONT_SIZE)
+  if (next === pendingZoomSize) return
+  pendingZoomSize = next
+
+  if (zoomRafId === null) {
+    zoomRafId = requestAnimationFrame(() => {
+      zoomRafId = null
+      if (term && pendingZoomSize !== null && term.options.fontSize !== pendingZoomSize) {
+        term.options.fontSize = pendingZoomSize
+        safeFit()
+      }
+    })
   }
+
+  if (zoomSaveTimer) clearTimeout(zoomSaveTimer)
+  zoomSaveTimer = setTimeout(() => {
+    zoomSaveTimer = null
+    const finalSize = pendingZoomSize
+    pendingZoomSize = null
+    if (finalSize !== null && finalSize !== settings.value.fontSize) {
+      updateSettings({ fontSize: finalSize })
+    }
+  }, 150)
 }
 
 onMounted(() => {
@@ -1845,6 +1885,15 @@ onBeforeUnmount(() => {
     cancelAnimationFrame(fitRafId)
     fitRafId = null
   }
+  if (zoomRafId !== null) {
+    cancelAnimationFrame(zoomRafId)
+    zoomRafId = null
+  }
+  if (zoomSaveTimer) {
+    clearTimeout(zoomSaveTimer)
+    zoomSaveTimer = null
+  }
+  pendingZoomSize = null
   detachQuickCommandsListeners()
   if (typeof window !== 'undefined') {
     window.removeEventListener(`terminal-action-${props.paneId}`, handleTerminalAction)
@@ -1866,6 +1915,7 @@ onBeforeUnmount(() => {
   ligaturesAddon = null
   try { webglAddon?.dispose() } catch {}
   webglAddon = null
+  viewportEl = null
   try { term?.dispose() } catch {}
   term = null
   killPty(props.paneId).catch(() => {})

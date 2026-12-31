@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { defineAsyncComponent, shallowRef } from 'vue'
 import {
   Plus,
   Sparkles,
@@ -58,11 +59,23 @@ const { isOpen: isCommandPaletteOpen } = useCommandPalette()
 const { isPaletteOpen: isHistoryPaletteOpen } = useCommandHistory()
 const appAnyModalOpen = useState<boolean>('app-any-modal-open', () => false)
 
+// Lazy-load secondary panels/modals so initial startup stays light
+const TaskPanel = defineAsyncComponent(() => import('~/components/TaskPanel.vue'))
+const UnifiedSearchModal = defineAsyncComponent(() => import('~/components/UnifiedSearchModal.vue'))
+
 // Panel Tasks & Unified Search memakai state global supaya tombol toolbar,
 // shortcut keyboard, dan modal selalu sinkron.
 const isTaskPanelOpen = useState<boolean>('layout-task-panel-open', () => false)
 const isUnifiedSearchOpen = useState<boolean>('layout-unified-search-open', () => false)
 const paneRefs = new Map<string, any>()
+
+const focusUnifiedSearchInput = () => {
+  nextTick(() => {
+    const input = document.querySelector<HTMLInputElement>('[aria-label="Unified Search"] input[type="text"]')
+    input?.focus()
+    input?.select()
+  })
+}
 
 const getTermStatus = (termId: string) => statuses.value[termId] || null
 
@@ -276,9 +289,44 @@ const finishRenameTab = (termId: string) => {
   }
 }
 
+// Lazy mount: active workstation mounts immediately, background workstations mount on first visit
+// and remain mounted afterward so their PTYs stay alive across switches.
+const visitedWorkstationIds = shallowRef<Set<string>>(new Set([activeWorkstationId.value]))
+
+watch(
+  activeWorkstationId,
+  (wsId) => {
+    if (!wsId || visitedWorkstationIds.value.has(wsId)) return
+    const next = new Set(visitedWorkstationIds.value)
+    next.add(wsId)
+    visitedWorkstationIds.value = next
+  },
+  { immediate: true }
+)
+
+watch(
+  () => workstations.value.map(w => w.id).join(','),
+  () => {
+    const liveIds = new Set(workstations.value.map(w => w.id))
+    let changed = false
+    const next = new Set<string>()
+    for (const id of visitedWorkstationIds.value) {
+      if (liveIds.has(id)) next.add(id)
+      else changed = true
+    }
+    if (activeWorkstationId.value && liveIds.has(activeWorkstationId.value) && !next.has(activeWorkstationId.value)) {
+      next.add(activeWorkstationId.value)
+      changed = true
+    }
+    if (changed) visitedWorkstationIds.value = next
+  }
+)
+
 const allWorkstationTerminals = computed(() => {
   const list: { wsId: string; folderPath: string; term: TerminalTab }[] = []
+  const visited = visitedWorkstationIds.value
   for (const ws of workstations.value) {
+    if (ws.id !== activeWorkstationId.value && !visited.has(ws.id)) continue
     for (const term of ws.terminals) {
       list.push({ wsId: ws.id, folderPath: ws.folderPath || '', term })
     }
@@ -903,15 +951,18 @@ const gridClass = computed(() => {
 
       <!-- Panel Tasks -->
       <TaskPanel
+        v-if="isTaskPanelOpen"
         v-model:open="isTaskPanelOpen"
         :project-folder="activeWorkstation.folderPath"
       />
     </div>
 
     <UnifiedSearchModal
+      v-if="isUnifiedSearchOpen"
       v-model:open="isUnifiedSearchOpen"
       :searcher="searchTerminalBuffers"
       :on-jump="jumpToBufferLine"
+      @vue:mounted="focusUnifiedSearchInput"
     />
   </div>
 </template>

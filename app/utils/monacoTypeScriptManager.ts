@@ -4,11 +4,13 @@ import { toMonacoUri } from '~/utils/monacoModelManager'
 
 const MAX_EXTRA_LIBS = 150
 const MAX_MISSING_CACHE = 2000
+const MAX_RESOLVED_IMPORT_CACHE = 1000
 const MAX_TSCONFIG_EXTENDS_DEPTH = 5
 
 const registeredExtraLibs = new Map<string, monaco.IDisposable>()
 const registeredJsExtraLibs = new Map<string, monaco.IDisposable>()
 const missingImportCache = new Set<string>()
+const resolvedImportCache = new Map<string, string | null>()
 const failedConfigRoots = new Set<string>()
 const syncTsConfigInFlight = new Map<string, Promise<{ found: boolean; info: string }>>()
 
@@ -57,6 +59,29 @@ const disposeExtraLibEntry = (key: string) => {
   }
 }
 
+const getResolvedImportCacheKey = (currentDir: string, specifier: string): string =>
+  `${normalizeKeyPath(currentDir)}|${specifier}`
+
+const getResolvedImportCached = (key: string): string | null | undefined => {
+  if (!resolvedImportCache.has(key)) return undefined
+  const val = resolvedImportCache.get(key) ?? null
+  resolvedImportCache.delete(key)
+  resolvedImportCache.set(key, val)
+  return val
+}
+
+const setResolvedImportCached = (key: string, value: string | null) => {
+  if (resolvedImportCache.has(key)) {
+    resolvedImportCache.delete(key)
+  } else if (resolvedImportCache.size >= MAX_RESOLVED_IMPORT_CACHE) {
+    const oldest = resolvedImportCache.keys().next().value
+    if (oldest !== undefined) {
+      resolvedImportCache.delete(oldest)
+    }
+  }
+  resolvedImportCache.set(key, value)
+}
+
 export function clearExtraLibs() {
   projectGeneration++
   for (const d of registeredExtraLibs.values()) {
@@ -68,11 +93,13 @@ export function clearExtraLibs() {
   }
   registeredJsExtraLibs.clear()
   missingImportCache.clear()
+  resolvedImportCache.clear()
 }
 
 export function invalidateMissingImport(filePath?: string) {
   if (!filePath) {
     missingImportCache.clear()
+    resolvedImportCache.clear()
     return
   }
   const targetNorm = normalizeKeyPath(filePath)
@@ -86,6 +113,21 @@ export function invalidateMissingImport(filePath?: string) {
       cachedNorm === stemNorm
     ) {
       missingImportCache.delete(cached)
+    }
+  }
+  for (const [cacheKey, resolved] of Array.from(resolvedImportCache.entries())) {
+    if (resolved === null) {
+      resolvedImportCache.delete(cacheKey)
+      continue
+    }
+    const resNorm = normalizeKeyPath(resolved)
+    if (
+      resNorm === targetNorm ||
+      resNorm.startsWith(`${targetNorm}/`) ||
+      resNorm.startsWith(`${stemNorm}.`) ||
+      resNorm === stemNorm
+    ) {
+      resolvedImportCache.delete(cacheKey)
     }
   }
 }
@@ -706,26 +748,45 @@ export async function resolveFileImports(
     const tasks: Promise<number>[] = Array.from(matchedImports).map(async (specifier): Promise<number> => {
       if (gen !== projectGeneration) return 0
 
-      const candidateBases = resolveImportCandidateBases(specifier, currentDir, projectRoot)
-      if (candidateBases.length === 0) return 0
+      const cacheKey = getResolvedImportCacheKey(currentDir, specifier)
+      const cachedResolved = getResolvedImportCached(cacheKey)
+      let resolvedPath: string | null
 
-      // Filter base yang sudah diketahui tidak ada di cache negatif
-      const uncachedBases = candidateBases.filter((b) => !isImportBaseMissing(b))
-      if (uncachedBases.length === 0) return 0
-
-      // Fast existence check di Rust tanpa membaca isi file 5MB
-      const resolvedPath = await invoke<string | null>('resolve_import_path', {
-        basePaths: uncachedBases,
-        extensions: exts
-      })
-
-      if (gen !== projectGeneration) return 0
-
-      if (!resolvedPath) {
-        for (const b of uncachedBases) {
-          markImportBaseMissing(b)
+      if (cachedResolved !== undefined) {
+        if (cachedResolved === null) return 0
+        const cachedUri = toMonacoUri(cachedResolved)
+        if (monaco.editor.getModel(cachedUri) || registeredExtraLibs.has(cachedUri.toString())) {
+          return 1
         }
-        return 0
+        resolvedPath = cachedResolved
+      } else {
+        const candidateBases = resolveImportCandidateBases(specifier, currentDir, projectRoot)
+        if (candidateBases.length === 0) return 0
+
+        // Filter base yang sudah diketahui tidak ada di cache negatif
+        const uncachedBases = candidateBases.filter((b) => !isImportBaseMissing(b))
+        if (uncachedBases.length === 0) {
+          setResolvedImportCached(cacheKey, null)
+          return 0
+        }
+
+        // Fast existence check di Rust tanpa membaca isi file 5MB
+        resolvedPath = await invoke<string | null>('resolve_import_path', {
+          basePaths: uncachedBases,
+          extensions: exts
+        })
+
+        if (gen !== projectGeneration) return 0
+
+        if (!resolvedPath) {
+          for (const b of uncachedBases) {
+            markImportBaseMissing(b)
+          }
+          setResolvedImportCached(cacheKey, null)
+          return 0
+        }
+
+        setResolvedImportCached(cacheKey, resolvedPath)
       }
 
       const fileUri = toMonacoUri(resolvedPath)
@@ -759,6 +820,7 @@ export async function resolveFileImports(
           return 1
         }
       } catch {
+        resolvedImportCache.delete(cacheKey)
         markImportBaseMissing(resolvedPath)
       }
       return 0

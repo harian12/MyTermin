@@ -1,3 +1,4 @@
+import { computed, type ComputedRef } from 'vue'
 import {
   type TerminalSettings,
   type QuickCommand,
@@ -136,38 +137,85 @@ export const shortcutFromEvent = (e: KeyboardEvent): string | null => {
   return [...mods, main].join('+')
 }
 
-export const matchesShortcut = (e: KeyboardEvent, shortcut: string): boolean => {
-  if (!shortcut) return false
+interface ParsedShortcut {
+  ctrl: boolean
+  shift: boolean
+  alt: boolean
+  meta: boolean
+  rawKey: string
+  normKey: string
+  isSingleChar: boolean
+  isDigit: boolean
+}
+
+const MODIFIER_TOKENS = new Set(['ctrl', 'control', 'shift', 'alt', 'option', 'meta', 'win', 'command', 'os', 'cmd'])
+const parsedShortcutCache = new Map<string, ParsedShortcut | null>()
+
+const parseShortcut = (shortcut: string): ParsedShortcut | null => {
+  if (!shortcut) return null
+  if (parsedShortcutCache.has(shortcut)) {
+    return parsedShortcutCache.get(shortcut) ?? null
+  }
   const parts = shortcut.toLowerCase().split('+').map(s => s.trim()).filter(Boolean)
-  const hasCtrl = parts.includes('ctrl') || parts.includes('control')
-  const hasShift = parts.includes('shift')
-  const hasAlt = parts.includes('alt') || parts.includes('option')
-  const hasMeta = parts.includes('meta') || parts.includes('win') || parts.includes('command') || parts.includes('os') || parts.includes('cmd')
+  let ctrl = false
+  let shift = false
+  let alt = false
+  let meta = false
+  let rawKey = ''
+  for (const p of parts) {
+    if (p === 'ctrl' || p === 'control') ctrl = true
+    else if (p === 'shift') shift = true
+    else if (p === 'alt' || p === 'option') alt = true
+    else if (p === 'meta' || p === 'win' || p === 'command' || p === 'os' || p === 'cmd') meta = true
+    else if (!rawKey && !MODIFIER_TOKENS.has(p)) rawKey = p
+  }
+  if (!rawKey) {
+    if (parsedShortcutCache.size > 200) parsedShortcutCache.clear()
+    parsedShortcutCache.set(shortcut, null)
+    return null
+  }
+  const parsed: ParsedShortcut = {
+    ctrl,
+    shift,
+    alt,
+    meta,
+    rawKey,
+    normKey: (PRETTY_KEYS[rawKey] || rawKey).toLowerCase(),
+    isSingleChar: rawKey.length === 1,
+    isDigit: rawKey.length === 1 && rawKey >= '0' && rawKey <= '9'
+  }
+  if (parsedShortcutCache.size > 200) parsedShortcutCache.clear()
+  parsedShortcutCache.set(shortcut, parsed)
+  return parsed
+}
 
-  if (e.ctrlKey !== hasCtrl) return false
-  if (e.shiftKey !== hasShift) return false
-  if (e.altKey !== hasAlt) return false
-  if (e.metaKey !== hasMeta) return false
+const matchesParsedShortcut = (e: KeyboardEvent, parsed: ParsedShortcut): boolean => {
+  if (e.ctrlKey !== parsed.ctrl) return false
+  if (e.shiftKey !== parsed.shift) return false
+  if (e.altKey !== parsed.alt) return false
+  if (e.metaKey !== parsed.meta) return false
 
-  const rawKeyPart = parts.find(
-    p => !['ctrl', 'control', 'shift', 'alt', 'option', 'meta', 'win', 'command', 'os', 'cmd'].includes(p)
-  )
-  if (!rawKeyPart) return false
-
-  const normKeyPart = (PRETTY_KEYS[rawKeyPart] || rawKeyPart).toLowerCase()
   const rawEventKey = e.key.toLowerCase()
   const normEventKey = (PRETTY_KEYS[rawEventKey] || rawEventKey).toLowerCase()
-
-  if (normEventKey === normKeyPart || rawEventKey === rawKeyPart) return true
-  if (rawKeyPart.length === 1) {
+  if (normEventKey === parsed.normKey || rawEventKey === parsed.rawKey) return true
+  if (parsed.isSingleChar) {
     const code = e.code.toLowerCase()
-    if (code === `key${rawKeyPart}`) return true
-    if (/^\d$/.test(rawKeyPart) && (code === `digit${rawKeyPart}` || code === `numpad${rawKeyPart}`)) {
+    if (code === `key${parsed.rawKey}`) return true
+    if (parsed.isDigit && (code === `digit${parsed.rawKey}` || code === `numpad${parsed.rawKey}`)) {
       return true
     }
   }
-
   return false
+}
+
+const DEFAULT_PARSED_SHORTCUTS: Partial<Record<keyof KeybindingConfig, ParsedShortcut | null>> = {}
+for (const [k, v] of Object.entries(DEFAULT_KEYBINDINGS)) {
+  DEFAULT_PARSED_SHORTCUTS[k as keyof KeybindingConfig] = parseShortcut(v)
+}
+
+export const matchesShortcut = (e: KeyboardEvent, shortcut: string): boolean => {
+  const parsed = parseShortcut(shortcut)
+  return parsed ? matchesParsedShortcut(e, parsed) : false
 }
 
 export const requestDesktopNotification = async () => {
@@ -241,6 +289,29 @@ let settingsInitialized = false
 let saveSettingsTimer: ReturnType<typeof setTimeout> | null = null
 let latestSettingsRef: { value: TerminalSettings } | null = null
 let settingsDirty = false
+let cachedKbRef: KeybindingConfig | undefined
+let cachedParsedKb: Partial<Record<keyof KeybindingConfig, ParsedShortcut | null>> | null = null
+let singletonConflicts: ComputedRef<Record<string, string[]>> | null = null
+let singletonHasActiveOutputRules: ComputedRef<boolean> | null = null
+
+const getParsedActionShortcut = (
+  keybindings: KeybindingConfig | undefined,
+  action: keyof KeybindingConfig
+): ParsedShortcut | null => {
+  if (!keybindings) return DEFAULT_PARSED_SHORTCUTS[action] ?? null
+  if (keybindings !== cachedKbRef || !cachedParsedKb) {
+    cachedKbRef = keybindings
+    const next: Partial<Record<keyof KeybindingConfig, ParsedShortcut | null>> = {}
+    for (const [k, v] of Object.entries(keybindings)) {
+      if (typeof v === 'string') {
+        next[k as keyof KeybindingConfig] = parseShortcut(v)
+      }
+    }
+    cachedParsedKb = next
+  }
+  const cached = cachedParsedKb[action]
+  return cached !== undefined ? cached : (DEFAULT_PARSED_SHORTCUTS[action] ?? null)
+}
 
 const generateSettingsId = (prefix: string) =>
   `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -395,8 +466,8 @@ export const useSettingsStore = () => {
   }
 
   const isShortcut = (e: KeyboardEvent, action: keyof KeybindingConfig): boolean => {
-    const sc = settings.value.keybindings?.[action] ?? DEFAULT_KEYBINDINGS[action]
-    return sc ? matchesShortcut(e, sc) : false
+    const parsed = getParsedActionShortcut(settings.value.keybindings, action)
+    return parsed ? matchesParsedShortcut(e, parsed) : false
   }
 
   const updateSettings = (newSettings: Partial<TerminalSettings>) => {
@@ -463,7 +534,7 @@ export const useSettingsStore = () => {
   }
 
   // Aksi yang memakai binding sama persis (termasuk default) — ditampilkan sebagai peringatan di Pengaturan.
-  const findKeybindingConflicts = computed<Record<string, string[]>>(() => {
+  const computeConflicts = () => {
     const kb = { ...DEFAULT_KEYBINDINGS, ...(settings.value.keybindings || {}) }
     const map: Record<string, string[]> = {}
     for (const [action, combo] of Object.entries(kb)) {
@@ -478,7 +549,23 @@ export const useSettingsStore = () => {
       if (actions.length > 1) result[combo] = actions
     }
     return result
-  })
+  }
+
+  const computeHasActiveOutputRules = () =>
+    settings.value.enableNotifications !== false &&
+    (settings.value.notificationRules || []).some(
+      r => r.enabled && (r.kind === 'keyword' || r.kind === 'regex')
+    )
+
+  const findKeybindingConflicts =
+    typeof window !== 'undefined'
+      ? (singletonConflicts ||= computed<Record<string, string[]>>(computeConflicts))
+      : computed<Record<string, string[]>>(computeConflicts)
+
+  const hasActiveOutputRules =
+    typeof window !== 'undefined'
+      ? (singletonHasActiveOutputRules ||= computed<boolean>(computeHasActiveOutputRules))
+      : computed<boolean>(computeHasActiveOutputRules)
 
   const exportSettingsJson = (): string => {
     const sanitized: TerminalSettings = {
@@ -526,6 +613,7 @@ export const useSettingsStore = () => {
     updateNotificationRule,
     removeNotificationRule,
     findKeybindingConflicts,
+    hasActiveOutputRules,
     exportSettingsJson,
     importSettingsJson,
     isShortcut,

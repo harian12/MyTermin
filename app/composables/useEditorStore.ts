@@ -1,6 +1,31 @@
 import { invoke } from '@tauri-apps/api/core'
-import { disposeMonacoModel, unmarkPeekedModel, updateMonacoModelContent } from '~/utils/monacoModelManager'
-import { enqueueWorkspaceConfigUpdate } from '~/composables/useProjectExplorer'
+import { enqueueWorkspaceConfigUpdate, readWorkspaceConfigCached } from '~/composables/useProjectExplorer'
+
+// Lazy helpers so useEditorStore does not pull monaco-editor into the main startup bundle
+let cachedModelMgr: typeof import('~/utils/monacoModelManager') | null = null
+const runWithModelManager = (fn: (m: typeof import('~/utils/monacoModelManager')) => void) => {
+  if (typeof window === 'undefined') return
+  if (cachedModelMgr) {
+    fn(cachedModelMgr)
+    return
+  }
+  if (!(window as any).__MYTERMIN_MONACO_READY__) return
+  void import('~/utils/monacoModelManager')
+    .then((m) => {
+      cachedModelMgr = m
+      fn(m)
+    })
+    .catch(() => {})
+}
+const lazyDisposeMonacoModel = (filePath: string) => {
+  runWithModelManager((m) => m.disposeMonacoModel(filePath))
+}
+const lazyUnmarkPeekedModel = (filePath: string) => {
+  runWithModelManager((m) => m.unmarkPeekedModel(filePath))
+}
+const lazyUpdateMonacoModelContent = (filePath: string, content: string) => {
+  runWithModelManager((m) => m.updateMonacoModelContent(filePath, content))
+}
 
 export interface OpenFileItem {
   id: string
@@ -40,6 +65,7 @@ const inFlightOpenFiles = new Map<string, Promise<boolean>>()
 const inFlightLazyLoads = new Map<string, Promise<boolean>>()
 let blameTimer: ReturnType<typeof setTimeout> | null = null
 let blameRequestSeq = 0
+let lastBlameKey = ''
 let isBlameWatcherRegistered = false
 let isWsLoadWatcherRegistered = false
 
@@ -254,7 +280,7 @@ export const useEditorStore = () => {
           }
         }
         if (!stillOpen) {
-          disposeMonacoModel(path)
+          lazyDisposeMonacoModel(path)
         }
       }
     }, 50)
@@ -282,8 +308,8 @@ export const useEditorStore = () => {
           file.originalContent = content
           file.isDirty = false
           file.needsLoad = false
-          unmarkPeekedModel(file.path)
-          updateMonacoModelContent(file.path, content)
+          lazyUnmarkPeekedModel(file.path)
+          lazyUpdateMonacoModelContent(file.path, content)
         } else {
           file.needsLoad = false
         }
@@ -360,9 +386,7 @@ export const useEditorStore = () => {
 
     try {
       const sep = root.includes('\\') ? '\\' : '/'
-      const configPath = `${root.replace(/[\\/]+$/, '')}${sep}.mytermin${sep}workspace.json`
-      const raw = await invoke<string>('read_file_content', { path: configPath })
-      const parsed = JSON.parse(raw)
+      const parsed = await readWorkspaceConfigCached(root)
       const editorData = parsed?.editor
       if (!editorData || !Array.isArray(editorData.openFiles) || editorData.openFiles.length === 0) {
         return false
@@ -377,7 +401,7 @@ export const useEditorStore = () => {
           const filename = fullPath.split(/[\\/]/).pop() || fullPath
           try {
             const content = await invoke<string>('read_file_content', { path: fullPath })
-            unmarkPeekedModel(fullPath)
+            lazyUnmarkPeekedModel(fullPath)
             return {
               id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               name: filename,
@@ -835,7 +859,7 @@ export const useEditorStore = () => {
         isDirty: false
       }
 
-      unmarkPeekedModel(filePath)
+      lazyUnmarkPeekedModel(filePath)
       latestState.openFiles.push(newItem)
       if (activeWorkstationId.value === wsId) {
         latestState.activeFileId = newItem.id
@@ -913,7 +937,7 @@ export const useEditorStore = () => {
             if (!file.isDirty && file.content === prevContent && diskContent !== file.content) {
               file.content = diskContent
               file.originalContent = diskContent
-              updateMonacoModelContent(file.path, diskContent)
+              lazyUpdateMonacoModelContent(file.path, diskContent)
               anyUpdated = true
             }
           } catch {
@@ -943,7 +967,7 @@ export const useEditorStore = () => {
         if (!file.isDirty && diskContent !== file.content) {
           file.content = diskContent
           file.originalContent = diskContent
-          updateMonacoModelContent(file.path, diskContent)
+          lazyUpdateMonacoModelContent(file.path, diskContent)
           updated = true
         }
       }
@@ -951,6 +975,15 @@ export const useEditorStore = () => {
     } catch {
       return false
     }
+  }
+
+  // Reload hanya file yang sedang aktif jika bersih (dipakai saat pindah tab)
+  const reloadActiveFileFromDisk = async (): Promise<boolean> => {
+    const file = activeFile.value
+    if (!file || file.isDirty || file.isDiff || file.isScratchpad || file.needsLoad || !file.path) {
+      return false
+    }
+    return reloadFileIfClean(file.path)
   }
 
   // Muat ulang file tertentu dari disk (dengan opsi konfirmasi jika isDirty)
@@ -984,7 +1017,7 @@ export const useEditorStore = () => {
       file.content = diskContent
       file.originalContent = diskContent
       file.isDirty = false
-      updateMonacoModelContent(file.path, diskContent)
+      lazyUpdateMonacoModelContent(file.path, diskContent)
       showNotification(`${file.name} dimuat ulang dari disk`, 2000)
     } catch (e: any) {
       showNotification(`Gagal memuat ulang: ${e?.message || e}`, 2500)
@@ -999,7 +1032,7 @@ export const useEditorStore = () => {
           other.content = savedContent
           other.originalContent = savedContent
           other.isDirty = false
-          updateMonacoModelContent(other.path, savedContent)
+          lazyUpdateMonacoModelContent(other.path, savedContent)
         }
       } else if (!savedFile.isDiff && other.isDiff) {
         if (!other.isDirty || other.content === savedContent) {
@@ -1059,9 +1092,9 @@ export const useEditorStore = () => {
       file.isScratchpad = false
       file.originalContent = savedContent
       file.isDirty = file.content !== savedContent
-      unmarkPeekedModel(targetPath)
+      lazyUnmarkPeekedModel(targetPath)
       if (oldScratchPath && oldScratchPath !== targetPath) {
-        disposeMonacoModel(oldScratchPath)
+        lazyDisposeMonacoModel(oldScratchPath)
       }
       showNotification(`${file.name} disimpan ke disk!`, 2000)
       saveEditorSession()
@@ -1084,10 +1117,9 @@ export const useEditorStore = () => {
           showNotification(`${file.name} disimpan!`, 2000)
           const { refreshGitStatus } = useProjectExplorer()
           await refreshGitStatus()
-        }
-
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('mytermin-file-saved', { detail: { path: file.path } }))
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('mytermin-file-saved', { detail: { path: file.path, gitRefreshed: true } }))
+          }
         }
         saveEditorSession()
         return true
@@ -1430,9 +1462,13 @@ export const useEditorStore = () => {
         !isSameOrSubpath(filePath, repoPath) ||
         line < 1
       ) {
+        lastBlameKey = ''
         activeLineBlame.value = null
         return
       }
+      const blameKey = `${normalizeWinPathLower(repoPath)}|${normalizeWinPathLower(filePath)}|${line}`
+      if (blameKey === lastBlameKey) return
+      lastBlameKey = blameKey
       try {
         const blame = await invoke<{ commit: string; author: string; date: string; summary: string } | null>(
           'git_blame_line',
@@ -1443,10 +1479,11 @@ export const useEditorStore = () => {
         }
       } catch {
         if (seq === blameRequestSeq) {
+          lastBlameKey = ''
           activeLineBlame.value = null
         }
       }
-    }, 250)
+    }, 400)
   }
 
   if (!isBlameWatcherRegistered) {
@@ -1516,7 +1553,7 @@ export const useEditorStore = () => {
     }
 
     for (const p of oldPathsToDispose) {
-      disposeMonacoModel(p)
+      lazyDisposeMonacoModel(p)
     }
     if (anyChanged) {
       saveEditorSession()
@@ -1570,6 +1607,7 @@ export const useEditorStore = () => {
     removeWorkstationEditor,
     isPathDirtyInAnyWorkstation,
     reloadOpenFilesFromDisk,
+    reloadActiveFileFromDisk,
     reloadFileIfClean,
     reloadFile,
     openFile,

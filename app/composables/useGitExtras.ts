@@ -81,7 +81,6 @@ export const useGitExtras = () => {
       () => invoke<string>('git_fetch', { repoPath: repo }),
       'Fetch selesai',
       async () => {
-        await refreshAheadBehind()
         await refreshGitStatus()
       }
     )
@@ -187,7 +186,6 @@ export const useGitExtras = () => {
       () => invoke<string>('git_amend', { repoPath: repo, message: message || null }),
       'Commit terakhir di-amend',
       async () => {
-        await refreshAheadBehind()
         await refreshGitStatus()
       }
     )
@@ -210,7 +208,6 @@ export const useGitExtras = () => {
       },
       'Commit terakhir dibatalkan (perubahan tersimpan di staging)',
       async () => {
-        await refreshAheadBehind()
         await refreshGitStatus()
       }
     )
@@ -224,7 +221,6 @@ export const useGitExtras = () => {
       () => invoke<string>('git_cherry_pick', { repoPath: repo, commitHash }),
       'Cherry-pick selesai',
       async () => {
-        await refreshAheadBehind()
         await refreshGitStatus()
       }
     )

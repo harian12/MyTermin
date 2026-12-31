@@ -45,30 +45,7 @@ const setViewportMode = (mode: 'terminal-full' | 'split' | 'editor-full') => {
   else if (mode === 'editor-full') lastFocusedPane.value = 'editor'
 }
 
-const isMaximized = ref(false)
-let isUnmounted = false
-let unlistenMaximizeResize: (() => void) | null = null
-let maximizeSyncTimer: ReturnType<typeof setTimeout> | null = null
-
-const syncMaximizedState = async () => {
-  if (!isTauri.value || isUnmounted) return
-  try {
-    const val = await getCurrentWindow().isMaximized()
-    if (!isUnmounted) {
-      isMaximized.value = val
-    }
-  } catch {
-    // Silent
-  }
-}
-
-const scheduleSyncMaximizedState = () => {
-  if (maximizeSyncTimer) clearTimeout(maximizeSyncTimer)
-  maximizeSyncTimer = setTimeout(() => {
-    maximizeSyncTimer = null
-    syncMaximizedState()
-  }, 120)
-}
+const isMaximized = useState<boolean>('window-is-maximized', () => false)
 
 const wsTabsRef = ref<HTMLElement | null>(null)
 const handleWsTabsWheel = (e: WheelEvent) => {
@@ -193,38 +170,12 @@ const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
   window.addEventListener('pointercancel', handlePointerUp)
 }
 
-onMounted(async () => {
-  if (isTauri.value) {
-    await syncMaximizedState()
-    if (isUnmounted) return
-    try {
-      const unlisten = await getCurrentWindow().onResized(() => {
-        scheduleSyncMaximizedState()
-      })
-      if (isUnmounted) {
-        unlisten()
-      } else {
-        unlistenMaximizeResize = unlisten
-      }
-    } catch {
-      // Silent
-    }
-  }
-})
-
 onBeforeUnmount(() => {
-  isUnmounted = true
   cleanupTabDragListeners()
   if (dragResetTimer) {
     clearTimeout(dragResetTimer)
     dragResetTimer = null
   }
-  if (maximizeSyncTimer) {
-    clearTimeout(maximizeSyncTimer)
-    maximizeSyncTimer = null
-  }
-  unlistenMaximizeResize?.()
-  unlistenMaximizeResize = null
 })
 
 const handleTabClick = (wsId: string) => {

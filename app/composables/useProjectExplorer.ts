@@ -1,6 +1,12 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { FileEntry, GitAheadBehind } from '~/types/terminal'
-import { invalidateMissingImport } from '~/utils/monacoTypeScriptManager'
+
+const lazyInvalidateMissingImport = (filePath: string) => {
+  if (typeof window === 'undefined' || !(window as any).__MYTERMIN_MONACO_READY__) return
+  void import('~/utils/monacoTypeScriptManager')
+    .then((m) => m.invalidateMissingImport(filePath))
+    .catch(() => {})
+}
 
 export interface SearchResultItem {
   file_path: string
@@ -76,8 +82,11 @@ let loadExpandedSeq = 0
 let scanFilesSeq = 0
 let setFolderSeq = 0
 
-// Shared per-project write queue agar .mytermin/workspace.json tidak saling menimpa
+// Shared per-project write queue & deduplicated reader agar .mytermin/workspace.json tidak saling menimpa atau dibaca ganda
 const workspaceConfigQueues = new Map<string, Promise<void>>()
+const workspaceConfigCache = new Map<string, { data: Record<string, any> | null; ts: number }>()
+const workspaceConfigInFlight = new Map<string, Promise<Record<string, any> | null>>()
+const WORKSPACE_CONFIG_CACHE_TTL_MS = 3000
 
 const normalizeFolderPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
 const normalizePathLower = (p: string) => normalizeFolderPath(p).toLowerCase()
@@ -117,12 +126,45 @@ const buildGitStatusSignature = (overview: GitStatusOverview): string => {
   return `${overview.branch || ''}#${fmt(overview.staged)}#${fmt(overview.unstaged)}#${fmt(overview.untracked)}`
 }
 
+export const readWorkspaceConfigCached = async (
+  rootPath: string
+): Promise<Record<string, any> | null> => {
+  if (!rootPath) return null
+  const key = normalizePathLower(rootPath)
+  const cached = workspaceConfigCache.get(key)
+  if (cached && Date.now() - cached.ts < WORKSPACE_CONFIG_CACHE_TTL_MS) {
+    return cached.data
+  }
+  const inflight = workspaceConfigInFlight.get(key)
+  if (inflight) return inflight
+
+  const sep = getPathSep(rootPath)
+  const configPath = `${rootPath.replace(/[\\/]+$/, '')}${sep}.mytermin${sep}workspace.json`
+  const task = (async (): Promise<Record<string, any> | null> => {
+    try {
+      const raw = await invoke<string>('read_file_content', { path: configPath })
+      const parsed = JSON.parse(raw)
+      const data = parsed && typeof parsed === 'object' ? (parsed as Record<string, any>) : null
+      workspaceConfigCache.set(key, { data, ts: Date.now() })
+      return data
+    } catch {
+      workspaceConfigCache.set(key, { data: null, ts: Date.now() })
+      return null
+    }
+  })().finally(() => {
+    workspaceConfigInFlight.delete(key)
+  })
+  workspaceConfigInFlight.set(key, task)
+  return task
+}
+
 export const enqueueWorkspaceConfigUpdate = (
   rootPath: string,
   updater: (existing: Record<string, any>) => Record<string, any>
 ): Promise<void> => {
   if (!rootPath) return Promise.resolve()
   const key = normalizePathLower(rootPath)
+  workspaceConfigCache.delete(key)
   const prev = workspaceConfigQueues.get(key) || Promise.resolve()
 
   const next = prev
@@ -154,8 +196,10 @@ export const enqueueWorkspaceConfigUpdate = (
         path: configPath,
         content: `${JSON.stringify(updatedData, null, 2)}\n`
       })
+      workspaceConfigCache.set(key, { data: updatedData, ts: Date.now() })
     })
     .catch((e) => {
+      workspaceConfigCache.delete(key)
       console.warn('Gagal menyimpan .mytermin/workspace.json:', e)
     })
 
@@ -218,10 +262,18 @@ export const useProjectExplorer = () => {
 
   // Expanded folders persistence & targeted refresh state
   const expandedFoldersMap = useState<Record<string, string[]>>('project-expanded-folders-map', () => ({}))
+  const expandedFoldersSets = computed<Record<string, Set<string>>>(() => {
+    const sets: Record<string, Set<string>> = {}
+    for (const [rootKey, list] of Object.entries(expandedFoldersMap.value)) {
+      sets[rootKey] = new Set(list.map(item => item.toLowerCase()))
+    }
+    return sets
+  })
   const explorerRefreshVersion = useState<number>('explorer-refresh-version', () => 0)
   const explorerDirtyFolders = useState<Record<string, number>>('explorer-dirty-folders', () => ({}))
   const filterOnlyGitChanges = useState<boolean>('explorer-filter-git-only', () => false)
   const fileClipboard = useState<FileClipboardItem | null>('file-explorer-clipboard', () => null)
+  const isSettingWorkstationFolder = useState<boolean>('project-is-setting-folder', () => false)
 
   const getRelativeFolderPath = (fullPath: string, rootPath: string): string => {
     const normFull = normalizeFolderPath(fullPath)
@@ -293,25 +345,18 @@ export const useProjectExplorer = () => {
       }
     }
 
-    // 2. Baca dari .mytermin/workspace.json jika aplikasi berjalan di desktop Tauri
+    // 2. Baca dari .mytermin/workspace.json (deduplicated & short-TTL cached)
     if (isTauri.value) {
-      try {
-        const sep = getPathSep(rootPath)
-        const configPath = `${rootPath.replace(/[\\/]+$/, '')}${sep}.mytermin${sep}workspace.json`
-        const raw = await invoke<string>('read_file_content', { path: configPath })
-        if (seq !== loadExpandedSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== normRoot) {
-          return
+      const parsed = await readWorkspaceConfigCached(rootPath)
+      if (seq !== loadExpandedSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== normRoot) {
+        return
+      }
+      if (Array.isArray(parsed?.expandedFolders)) {
+        expandedFoldersMap.value = {
+          ...expandedFoldersMap.value,
+          [normRoot]: parsed.expandedFolders
         }
-        const parsed = JSON.parse(raw)
-        if (Array.isArray(parsed?.expandedFolders)) {
-          expandedFoldersMap.value = {
-            ...expandedFoldersMap.value,
-            [normRoot]: parsed.expandedFolders
-          }
-          saveToLocalStorage(normRoot, parsed.expandedFolders)
-        }
-      } catch {
-        // Berkas konfigurasi belum ada, fallback ke localStorage
+        saveToLocalStorage(normRoot, parsed.expandedFolders)
       }
     }
   }
@@ -321,8 +366,8 @@ export const useProjectExplorer = () => {
     const normRoot = normalizePathLower(rootPath)
     const rel = getRelativeFolderPath(fullPath, rootPath)
     if (!rel) return false
-    const list = expandedFoldersMap.value[normRoot] || []
-    return list.some(item => item.toLowerCase() === rel.toLowerCase())
+    const set = expandedFoldersSets.value[normRoot]
+    return set ? set.has(rel.toLowerCase()) : false
   }
 
   const setFolderExpanded = (fullPath: string, expand: boolean, rootPath: string) => {
@@ -1036,7 +1081,7 @@ export const useProjectExplorer = () => {
     if (!isTauri.value) return false
     try {
       await invoke('create_file', { path: filePath })
-      invalidateMissingImport(filePath)
+      lazyInvalidateMissingImport(filePath)
       refreshFolder(getParentDirPath(filePath))
       await refreshGitStatus()
       scanProjectFiles(true).catch(() => {})
@@ -1065,8 +1110,8 @@ export const useProjectExplorer = () => {
     if (!isTauri.value) return false
     try {
       await invoke('rename_path', { oldPath, newPath })
-      invalidateMissingImport(oldPath)
-      invalidateMissingImport(newPath)
+      lazyInvalidateMissingImport(oldPath)
+      lazyInvalidateMissingImport(newPath)
       try {
         const { updateFilePath } = useEditorStore()
         updateFilePath(oldPath, newPath)
@@ -1304,49 +1349,56 @@ export const useProjectExplorer = () => {
     const prevKey = normalizePathLower(activeWorkstation.value?.folderPath || '')
     const folderName = folderPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folderPath
 
-    activeWorkstation.value.folderPath = folderPath
-    activeWorkstation.value.name = folderName
+    isSettingWorkstationFolder.value = true
+    try {
+      activeWorkstation.value.folderPath = folderPath
+      activeWorkstation.value.name = folderName
 
-    // Segera batalkan pencarian & bersihkan indeks lama agar tidak tampil hasil stale
-    void cancelSearch()
-    projectFileList.value = []
-    lastScannedFolder.value = ''
-    if (prevKey !== targetKey) {
-      clearGitState()
-      gitBranchesList.value = []
-      gitCommitLogs.value = []
-    }
+      // Segera batalkan pencarian & bersihkan indeks lama agar tidak tampil hasil stale
+      void cancelSearch()
+      projectFileList.value = []
+      lastScannedFolder.value = ''
+      if (prevKey !== targetKey) {
+        clearGitState()
+        gitBranchesList.value = []
+        gitCommitLogs.value = []
+      }
 
-    const { settings } = useSettingsStore()
-    for (const term of activeWorkstation.value.terminals) {
-      term.cwd = folderPath
-      updateTerminalCwd(term.id, folderPath)
-      if (term.lastCommand) continue
-      const shell = term.shell || settings.value.defaultShell
-      const cdCmd = buildSafeCdCommand(folderPath, shell)
-      if (cdCmd) {
-        writePty(term.id, cdCmd)
+      const { settings } = useSettingsStore()
+      for (const term of activeWorkstation.value.terminals) {
+        term.cwd = folderPath
+        updateTerminalCwd(term.id, folderPath)
+        if (term.lastCommand) continue
+        const shell = term.shell || settings.value.defaultShell
+        const cdCmd = buildSafeCdCommand(folderPath, shell)
+        if (cdCmd) {
+          writePty(term.id, cdCmd)
+        }
+      }
+
+      saveSession(false)
+      saveRecentProject(folderPath)
+      await loadExpandedFolders(folderPath)
+      if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
+
+      try {
+        const { restoreProjectEditorSession } = useEditorStore()
+        await restoreProjectEditorSession(folderPath)
+      } catch {
+        // Abaikan jika store belum siap
+      }
+      if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
+
+      await refreshGitStatus()
+      if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
+      await fetchBranches()
+      if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
+      await fetchCommitLogs()
+    } finally {
+      if (seq === setFolderSeq) {
+        isSettingWorkstationFolder.value = false
       }
     }
-
-    saveSession(false)
-    saveRecentProject(folderPath)
-    await loadExpandedFolders(folderPath)
-    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
-
-    try {
-      const { restoreProjectEditorSession } = useEditorStore()
-      await restoreProjectEditorSession(folderPath)
-    } catch {
-      // Abaikan jika store belum siap
-    }
-    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
-
-    await refreshGitStatus()
-    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
-    await fetchBranches()
-    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
-    await fetchCommitLogs()
   }
 
   return {
@@ -1417,6 +1469,7 @@ export const useProjectExplorer = () => {
     duplicateEntry,
     moveEntryToFolder,
     gitCommit,
-    setWorkstationFolder
+    setWorkstationFolder,
+    isSettingWorkstationFolder
   }
 }

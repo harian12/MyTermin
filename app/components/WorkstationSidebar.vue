@@ -114,7 +114,8 @@ const {
   collapseAllFolders: collapseAllFoldersAction,
   refreshExplorerTree,
   refreshFolder,
-  explorerDirtyFolders
+  explorerDirtyFolders,
+  isSettingWorkstationFolder
 } = useProjectExplorer()
 
 const { openFile, openGitDiffTab, reloadFileIfClean, closeFilesMatching } = useEditorStore()
@@ -484,7 +485,9 @@ const handleTreeKeydown = async (e: KeyboardEvent) => {
   }
 }
 
-const onFileSaved = () => {
+const onFileSaved = (e: Event) => {
+  const detail = (e as CustomEvent<{ path?: string; gitRefreshed?: boolean }>)?.detail
+  if (detail?.gitRefreshed) return
   refreshGitStatus()
 }
 
@@ -635,6 +638,12 @@ watch(
     stagedListLimit.value = GIT_LIST_PAGE_SIZE
     unstagedListLimit.value = GIT_LIST_PAGE_SIZE
     untrackedListLimit.value = GIT_LIST_PAGE_SIZE
+    // setWorkstationFolder already handles loadExpandedFolders & refreshGitStatus for this switch
+    if (isSettingWorkstationFolder.value) {
+      await loadRootEntriesOnly()
+      refreshExplorerTree()
+      return
+    }
     if (newPath) {
       await loadExpandedFolders(newPath)
     }
@@ -754,14 +763,13 @@ const openWorktreesModal = async () => {
 const isFetchingGit = ref(false)
 const isAmending = ref(false)
 const isUndoing = ref(false)
-const { fetchAll, refreshAheadBehind, aheadBehind, amendCommit, undoLastCommit } = useGitExtras()
+const { fetchAll, aheadBehind, amendCommit, undoLastCommit } = useGitExtras()
 
 const handleFetch = async () => {
   if (isFetchingGit.value) return
   isFetchingGit.value = true
   try {
     await fetchAll()
-    await refreshAheadBehind()
   } finally {
     isFetchingGit.value = false
   }

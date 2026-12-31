@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { defineAsyncComponent, watchEffect, type Ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { PhysicalSize, PhysicalPosition } from '@tauri-apps/api/dpi'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { GitBranch, GitCommit, FolderOpen, Rows2, Columns2, ArrowLeftRight, Sparkles, ArrowDown, ArrowUp, FileEdit, RefreshCw, Loader2 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
@@ -12,7 +13,10 @@ import { useUpdater } from '~/composables/useUpdater'
 import { useGitModals } from '~/composables/useGitModals'
 import { useModalStack } from '~/composables/useModalStack'
 
-// Lazy-load heavy modals so closed dialogs do not bloat startup or mount eagerly
+// Lazy-load heavy modals and editor pane so startup does not pull Monaco or closed dialogs
+const CodeEditorPane = defineAsyncComponent(() => import('~/components/CodeEditorPane.vue'))
+const CommandPalette = defineAsyncComponent(() => import('~/components/CommandPalette.vue'))
+const CommandHistoryPalette = defineAsyncComponent(() => import('~/components/CommandHistoryPalette.vue'))
 const QuickFilePickerModal = defineAsyncComponent(() => import('~/components/QuickFilePickerModal.vue'))
 const GlobalSearchModal = defineAsyncComponent(() => import('~/components/GlobalSearchModal.vue'))
 const ShortcutsCheatsheetModal = defineAsyncComponent(() => import('~/components/ShortcutsCheatsheetModal.vue'))
@@ -55,7 +59,9 @@ const {
   loadCustomPresets,
   saveSession,
   sessionReady,
-  applyStartupPreset
+  applyStartupPreset,
+  backgroundAlerts,
+  runningPanes
 } = useWorkspaceStore()
 const {
   isEditorVisible,
@@ -98,7 +104,6 @@ const sidebarActiveTab = useState<'explorer' | 'search' | 'git' | 'terminals'>('
 const { isTauri, pasteFromClipboard, copyToClipboard } = useTauriPty()
 const { isShortcut, requestDesktopNotification, settings, updateSettings, initSettings, flushSettingsSave } = useSettingsStore()
 const { showAppConfirm, showAppPrompt, dialog: appDialog } = useAppDialog()
-const { backgroundAlerts, runningPanes } = useWorkspaceStore()
 const { flushHistorySave, isPaletteOpen: isHistoryPaletteOpen } = useCommandHistory()
 const { loadConfig, loadEnvFile, envEntries, reset: resetProjectConfig } = useProjectConfig()
 const { error: logError } = useDiagnostics()
@@ -239,13 +244,18 @@ const handleFooterPush = async () => {
   }
 }
 
+const isWindowMaximized = useState<boolean>('window-is-maximized', () => false)
+const hasOpenedEditor = ref(false)
+watch(isEditorVisible, (visible) => {
+  if (visible) hasOpenedEditor.value = true
+}, { immediate: true })
+
 const isFetchingFooter = ref(false)
 const handleFooterFetch = async () => {
   if (isFetchingFooter.value) return
   isFetchingFooter.value = true
   try {
     await fetchAll()
-    await refreshGitStatus()
   } finally {
     isFetchingFooter.value = false
   }
@@ -268,9 +278,11 @@ let isConfirmingClose = false
 let onWindowFocus: (() => void) | null = null
 let onBeforeUnload: (() => void) | null = null
 let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null
+let startupPortTimer: ReturnType<typeof setTimeout> | null = null
 let startupCicdTimer: ReturnType<typeof setTimeout> | null = null
 let cicdTimer: ReturnType<typeof setInterval> | null = null
 let lastFocusPortFetchAt = 0
+let lastFocusGitRefreshAt = 0
 let projectConfigLoadSeq = 0
 
 const persistWindowState = async () => {
@@ -306,7 +318,6 @@ const persistWindowState = async () => {
 const restoreWindowState = async () => {
   if (!isTauri.value) return
   try {
-    const { PhysicalSize, PhysicalPosition } = await import('@tauri-apps/api/dpi')
     const w = getCurrentWindow()
 
     const raw = localStorage.getItem(WINDOW_STATE_KEY)
@@ -347,11 +358,23 @@ const setupWindowStatePersistence = async () => {
   await restoreWindowState()
   try {
     const w = getCurrentWindow()
+    try {
+      isWindowMaximized.value = await w.isMaximized()
+    } catch {
+      // Silent
+    }
     const debounced = () => {
       clearTimeout(windowStateTimer)
       windowStateTimer = setTimeout(persistWindowState, 500)
     }
-    unlistenResize = await w.onResized(debounced)
+    unlistenResize = await w.onResized(async () => {
+      debounced()
+      try {
+        isWindowMaximized.value = await w.isMaximized()
+      } catch {
+        // Silent
+      }
+    })
     unlistenMove = await w.onMoved(debounced)
 
     // Confirm before closing app while terminal processes are running
@@ -1010,15 +1033,20 @@ onMounted(async () => {
   }
 
   // Background poller santai untuk hemat CPU/baterai di spek rendah (4GB RAM)
-  startPortPolling(10000, 'app')
+  // Tunda port polling ~1.5s agar tidak berebut sumber daya dengan spawn PTY awal
+  startupPortTimer = setTimeout(() => {
+    startupPortTimer = null
+    startPortPolling(10000, 'app')
+  }, 1500)
   startGitPolling(8000)
 
-  // Saat window kembali aktif (alt-tab), sinkronisasi instan tanpa tunggu interval
+  // Saat window kembali aktif (alt-tab), sinkronisasi instan dengan cooldown ringan
   onWindowFocus = () => {
-    if (activeWorkstation.value?.folderPath) {
+    const now = Date.now()
+    if (activeWorkstation.value?.folderPath && now - lastFocusGitRefreshAt >= 2500) {
+      lastFocusGitRefreshAt = now
       refreshGitStatus()
     }
-    const now = Date.now()
     if (now - lastFocusPortFetchAt >= 5000) {
       lastFocusPortFetchAt = now
       fetchPorts()
@@ -1054,6 +1082,7 @@ onMounted(async () => {
     persistWindowState()
     if (windowStateTimer) { clearTimeout(windowStateTimer); windowStateTimer = null }
     if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = null }
+    if (startupPortTimer) { clearTimeout(startupPortTimer); startupPortTimer = null }
     if (startupCicdTimer) { clearTimeout(startupCicdTimer); startupCicdTimer = null }
     if (cicdTimer) { clearInterval(cicdTimer); cicdTimer = null }
     cleanupSplitDrag()
@@ -1073,6 +1102,7 @@ onBeforeUnmount(() => {
   flushSettingsSave()
   if (windowStateTimer) { clearTimeout(windowStateTimer); windowStateTimer = null }
   if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = null }
+  if (startupPortTimer) { clearTimeout(startupPortTimer); startupPortTimer = null }
   if (startupCicdTimer) { clearTimeout(startupCicdTimer); startupCicdTimer = null }
   if (cicdTimer) { clearInterval(cicdTimer); cicdTimer = null }
   cleanupSplitDrag()
@@ -1142,7 +1172,7 @@ onBeforeUnmount(() => {
               lastFocusedPane === 'editor' ? 'bg-primary' : 'bg-transparent'
             ]"
           />
-          <CodeEditorPane />
+          <CodeEditorPane v-if="hasOpenedEditor" />
         </div>
 
         <!-- Draggable Resizer Bar -->
@@ -1446,12 +1476,13 @@ onBeforeUnmount(() => {
       @open-keybindings="openSettingsToKeybindings"
     />
     <CommandPalette
+      v-if="isCommandPaletteOpen"
       @open-presets="isPresetModalOpen = true"
       @open-settings="isSettingsModalOpen = true"
       @open-git-actions="showGitActionsModal = true"
       @open-updater="handleOpenUpdater"
     />
-    <CommandHistoryPalette />
+    <CommandHistoryPalette v-if="isHistoryPaletteOpen" />
     <PresetModal v-if="isPresetModalOpen" v-model:open="isPresetModalOpen" />
     <SettingsModal v-if="isSettingsModalOpen" v-model:open="isSettingsModalOpen" :initial-tab="settingsInitialTab" />
     <UpdateNotificationModal v-if="isUpdateModalOpen" v-model:open="isUpdateModalOpen" />

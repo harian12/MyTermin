@@ -1,11 +1,28 @@
+import { computed, watch, type ComputedRef, type WritableComputedRef } from 'vue'
 import type { TerminalTab, WorkspacePreset, LayoutType, TerminalSettings, Workstation, PresetWorkstationConfig } from '~/types/terminal'
 import { isRecordable } from '~/utils/commandHistory'
 import { isCwdInsideProject } from '~/utils/msysPath'
+import { normalizePath } from '~/utils/pathContainment'
 
 const STORAGE_KEY = 'mytermin_session_v5'
 const CUSTOM_PRESETS_KEY = 'mytermin_custom_presets_v1'
 let saveSessionTimer: ReturnType<typeof setTimeout> | null = null
 let saveNotificationTimer: ReturnType<typeof setTimeout> | null = null
+
+let sessionReadyPromise: Promise<void> | null = null
+let resolveSessionReady: (() => void) | null = null
+let sessionReadyWatcherStop: (() => void) | null = null
+
+interface WorkspaceComputedSingletons {
+  activeWorkstation: ComputedRef<Workstation>
+  terminals: WritableComputedRef<TerminalTab[]>
+  activeTerminalId: WritableComputedRef<string>
+  currentLayout: WritableComputedRef<LayoutType>
+  terminalSplitPercent: WritableComputedRef<number>
+  allPresets: ComputedRef<WorkspacePreset[]>
+  activeTerminal: ComputedRef<TerminalTab | undefined>
+}
+let singletonComputeds: WorkspaceComputedSingletons | null = null
 
 const generateUid = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
@@ -78,61 +95,121 @@ export const useWorkspaceStore = () => {
     }, durationMs)
   }
 
-  // Computed Active Workstation
-  const activeWorkstation = computed<Workstation>(() => {
-    return workstations.value.find(w => w.id === activeWorkstationId.value) || workstations.value[0] || createDefaultWorkstation()
-  })
+  const createWorkspaceComputeds = (): WorkspaceComputedSingletons => {
+    const activeWorkstation = computed<Workstation>(() => {
+      return workstations.value.find(w => w.id === activeWorkstationId.value) || workstations.value[0] || createDefaultWorkstation()
+    })
 
-  // Proxy getters & setters for active workstation
-  const terminals = computed<TerminalTab[]>({
-    get: () => activeWorkstation.value.terminals,
-    set: (val) => {
-      const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-      if (ws) {
-        ws.terminals = val
+    const terminals = computed<TerminalTab[]>({
+      get: () => activeWorkstation.value.terminals,
+      set: (val) => {
+        const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
+        if (ws) {
+          ws.terminals = val
+        }
+      }
+    })
+
+    const activeTerminalId = computed<string>({
+      get: () => activeWorkstation.value.activeTerminalId,
+      set: (val) => {
+        const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
+        if (ws) {
+          ws.activeTerminalId = val
+        }
+      }
+    })
+
+    const currentLayout = computed<LayoutType>({
+      get: () => activeWorkstation.value.layout,
+      set: (val) => {
+        const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
+        if (ws) {
+          ws.layout = val
+        }
+      }
+    })
+
+    // Posisi garis split (split-h/split-v) per-workstation; session lama tanpa field ini tetap default 50
+    const terminalSplitPercent = computed<number>({
+      get: () => activeWorkstation.value.terminalSplitPercent ?? 50,
+      set: (val) => {
+        const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
+        if (ws) {
+          ws.terminalSplitPercent = val
+        }
+      }
+    })
+
+    const allPresets = computed<WorkspacePreset[]>(() => {
+      const builtins = defaultBuiltInPresets.filter(p => !hiddenBuiltinPresets.value.includes(p.id))
+      return [...customPresets.value, ...builtins]
+    })
+
+    const activeTerminal = computed(() => {
+      return terminals.value.find(t => t.id === activeTerminalId.value) || terminals.value[0]
+    })
+
+    return {
+      activeWorkstation,
+      terminals,
+      activeTerminalId,
+      currentLayout,
+      terminalSplitPercent,
+      allPresets,
+      activeTerminal
+    }
+  }
+
+  const {
+    activeWorkstation,
+    terminals,
+    activeTerminalId,
+    currentLayout,
+    terminalSplitPercent,
+    allPresets,
+    activeTerminal
+  } = typeof window !== 'undefined'
+    ? (singletonComputeds ||= createWorkspaceComputeds())
+    : createWorkspaceComputeds()
+
+  const waitForSessionReady = async (timeoutMs = 3000): Promise<boolean> => {
+    if (sessionReady.value) return true
+    if (!sessionReadyPromise || !resolveSessionReady) {
+      sessionReadyWatcherStop?.()
+      sessionReadyWatcherStop = null
+      sessionReadyPromise = new Promise<void>((resolve) => {
+        resolveSessionReady = resolve
+      })
+      sessionReadyWatcherStop = watch(
+        sessionReady,
+        (ready) => {
+          if (ready) {
+            resolveSessionReady?.()
+            resolveSessionReady = null
+            sessionReadyWatcherStop?.()
+            sessionReadyWatcherStop = null
+          }
+        },
+        { immediate: true }
+      )
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      await Promise.race([
+        sessionReadyPromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+        })
+      ])
+    } finally {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
       }
     }
-  })
-
-  const activeTerminalId = computed<string>({
-    get: () => activeWorkstation.value.activeTerminalId,
-    set: (val) => {
-      const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-      if (ws) {
-        ws.activeTerminalId = val
-      }
-    }
-  })
-
-  const currentLayout = computed<LayoutType>({
-    get: () => activeWorkstation.value.layout,
-    set: (val) => {
-      const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-      if (ws) {
-        ws.layout = val
-      }
-    }
-  })
-
-  // Posisi garis split (split-h/split-v) per-workstation; session lama tanpa field ini tetap default 50
-  const terminalSplitPercent = computed<number>({
-    get: () => activeWorkstation.value.terminalSplitPercent ?? 50,
-    set: (val) => {
-      const ws = workstations.value.find(w => w.id === activeWorkstationId.value)
-      if (ws) {
-        ws.terminalSplitPercent = val
-      }
-    }
-  })
-
-  const allPresets = computed<WorkspacePreset[]>(() => {
-    const builtins = defaultBuiltInPresets.filter(p => !hiddenBuiltinPresets.value.includes(p.id))
-    return [...customPresets.value, ...builtins]
-  })
-
-  const activeTerminal = computed(() => {
-    return terminals.value.find(t => t.id === activeTerminalId.value) || terminals.value[0]
-  })
+    return sessionReady.value
+  }
 
   // Save session (debounced secara global agar UI tidak lag saat switch workstation)
 
@@ -763,15 +840,17 @@ export const useWorkspaceStore = () => {
   }
 
   const updateTerminalCwd = (termId: string, cwd: string) => {
-    if (!cwd) return
+    const normNext = normalizePath(cwd)
+    if (!normNext) return
     // Semua terminal semua workstation ikut dirender (dan di-poll), jadi cari lintas
     // workstation — bukan hanya yang aktif, agar cwd terminal background tetap tersimpan.
     const found = findWorkstationByTerminalId(termId)
-    if (found && cwd !== found.term.cwd) {
-      found.term.cwd = cwd
+    if (found && normNext !== normalizePath(found.term.cwd)) {
+      const cleanCwd = cwd.trim()
+      found.term.cwd = cleanCwd
       saveSession(false)
       const { setPtyCwd } = useTauriPty()
-      setPtyCwd(termId, cwd)
+      setPtyCwd(termId, cleanCwd)
     }
   }
 
@@ -1006,6 +1085,7 @@ export const useWorkspaceStore = () => {
     saveNotification,
     showSaveNotification,
     sessionReady,
+    waitForSessionReady,
     initFromStorage,
     loadCustomPresets,
     saveSession,

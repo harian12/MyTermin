@@ -15,8 +15,11 @@ const internalOutputBuffers: Record<string, string> = {}
 const oscCarryBuffers: Record<string, string> = {}
 const compiledRegexCache = new Map<string, RegExp | null>()
 const OSC_PREFIX = '\x1B]1337;MyTermin='
+const ANSI_ESCAPE_RE = /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
 const MAX_REGEX_PATTERN_LEN = 200
 const MAX_OSC_CARRY_LEN = 2048
+const MAX_RAW_OUTPUT_BUFFER_LEN = 12000
+const MAX_CLEAN_OUTPUT_BUFFER_LEN = 4000
 
 // Basic heuristic check to avoid catastrophic backtracking on user-supplied regex rules
 const isSafeRegexPattern = (pattern: string): boolean => {
@@ -69,16 +72,22 @@ export const useShellIntegration = () => {
     }
   }
 
-  // Kumpulkan output terakhir per terminal supaya rule keyword/regex punya bahan (non-reaktif).
+  // Kumpulkan tail output mentah per terminal (non-reaktif, tanpa regex ANSI per chunk).
+  // ANSI baru di-strip secara lazy saat evaluateRules()/getOutputBuffer() dijalankan.
   const trackOutput = (termId: string, chunk: string) => {
     const tail = chunk.length > 16000 ? chunk.slice(-16000) : chunk
-    // Strip OSC sequences, CSI sequences, and single-char ESC sequences
-    const clean = tail.replace(/\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g, '')
     const prev = internalOutputBuffers[termId] || ''
-    internalOutputBuffers[termId] = (prev + clean).slice(-4000)
+    const combined = prev + tail
+    internalOutputBuffers[termId] = combined.length > MAX_RAW_OUTPUT_BUFFER_LEN
+      ? combined.slice(-MAX_RAW_OUTPUT_BUFFER_LEN)
+      : combined
   }
 
-  const getOutputBuffer = (termId: string): string => internalOutputBuffers[termId] || ''
+  const getOutputBuffer = (termId: string): string => {
+    const raw = internalOutputBuffers[termId]
+    if (!raw) return ''
+    return raw.replace(ANSI_ESCAPE_RE, '').slice(-MAX_CLEAN_OUTPUT_BUFFER_LEN)
+  }
 
   const evaluateRules = (
     termId: string,
@@ -90,7 +99,8 @@ export const useShellIntegration = () => {
     if (!enabledGlobally) return null
 
     const now = Date.now()
-    const output = getOutputBuffer(termId)
+    let output: string | null = null
+    let outputLower: string | null = null
     const reasons: string[] = []
     let nextNotifyMap: Record<string, number> | null = null
 
@@ -117,6 +127,9 @@ export const useShellIntegration = () => {
         matched = status.durationMs >= threshold * 1000
         reason = `durasi ${(status.durationMs / 1000).toFixed(1)}s`
       } else if (rule.pattern) {
+        if (output === null) {
+          output = getOutputBuffer(termId)
+        }
         if (rule.kind === 'regex') {
           const re = getCompiledRegex(rule.pattern)
           if (re) {
@@ -130,7 +143,10 @@ export const useShellIntegration = () => {
             matched = false
           }
         } else {
-          matched = output.toLowerCase().includes(rule.pattern.toLowerCase())
+          if (outputLower === null) {
+            outputLower = output.toLowerCase()
+          }
+          matched = outputLower.includes(rule.pattern.toLowerCase())
           reason = `"${rule.pattern}"`
         }
       }
@@ -158,13 +174,16 @@ export const useShellIntegration = () => {
   }
 
   const findPartialOscPrefixTail = (str: string): string => {
-    const maxCheck = Math.min(str.length, OSC_PREFIX.length - 1)
-    for (let len = maxCheck; len >= 1; len--) {
-      if (str.endsWith(OSC_PREFIX.slice(0, len))) {
-        return str.slice(-len)
-      }
+    const minStart = Math.max(0, str.length - (OSC_PREFIX.length - 1))
+    let escIdx = str.indexOf('\x1B', minStart)
+    if (escIdx === -1) return ''
+    let next = str.indexOf('\x1B', escIdx + 1)
+    while (next !== -1) {
+      escIdx = next
+      next = str.indexOf('\x1B', escIdx + 1)
     }
-    return ''
+    const tail = str.slice(escIdx)
+    return OSC_PREFIX.startsWith(tail) ? tail : ''
   }
 
   const parsePayload = (raw: string, termId?: string): ShellIntegrationPayload | null => {

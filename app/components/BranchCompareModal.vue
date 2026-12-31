@@ -13,7 +13,6 @@ import {
   Rows2
 } from 'lucide-vue-next'
 import { useBranchCompare } from '~/composables/useBranchCompare'
-import { useGitExtras } from '~/composables/useGitExtras'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
@@ -52,7 +51,6 @@ const {
 } = useBranchCompare()
 
 const { gitBranch, gitBranchesList, fetchBranches, refreshGitStatus } = useProjectExplorer()
-const { refreshAheadBehind } = useGitExtras()
 const { activeWorkstation, activeTerminal } = useWorkspaceStore()
 const { showAppConfirm, showAppAlert, dialog: appDialog } = useAppDialog()
 const { pushModal, removeModal, isTopModal } = useModalStack()
@@ -138,7 +136,7 @@ const handleMerge = async () => {
   try {
     res = await mergeCompareBranch(capturedRepo)
   } finally {
-    await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
+    await Promise.all([refreshGitStatus(), fetchBranches()])
   }
 
   if (res.success) {

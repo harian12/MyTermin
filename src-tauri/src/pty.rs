@@ -44,8 +44,30 @@ if (-not $global:MyTerminOrigPrompt -and (Test-Path Function:\Prompt)) {
 
 function global:MyTermin-GetBranch {
   try {
-    $b = (& git rev-parse --abbrev-ref HEAD 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $b) { return $b.Trim() } else { return '' }
+    $loc = $executionContext.SessionState.Path.CurrentLocation
+    if (-not $loc -or $loc.Provider.Name -ne 'FileSystem') { return '' }
+    $dir = $loc.ProviderPath
+    while ($dir) {
+      $gitPath = [System.IO.Path]::Combine($dir, '.git')
+      $headPath = [System.IO.Path]::Combine($gitPath, 'HEAD')
+      if ([System.IO.File]::Exists($headPath)) {
+        foreach ($raw in [System.IO.File]::ReadLines($headPath)) {
+          $line = $raw.Trim()
+          if ($line.StartsWith('ref: refs/heads/')) { return $line.Substring(16) }
+          if ($line.StartsWith('ref: ')) { return $line.Substring(5) }
+          if ($line.Length -gt 7) { return $line.Substring(0, 7) }
+          return $line
+        }
+        return ''
+      } elseif ([System.IO.File]::Exists($gitPath)) {
+        $b = (& git rev-parse --abbrev-ref HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $b) { return $b.Trim() } else { return '' }
+      }
+      $parent = [System.IO.Path]::GetDirectoryName($dir)
+      if (-not $parent -or $parent -eq $dir) { break }
+      $dir = $parent
+    }
+    return ''
   } catch { return '' }
 }
 
@@ -271,7 +293,7 @@ fn parse_shell_command(target_shell: &str) -> (String, Vec<String>) {
     // Jika path lengkap shell langsung ada di disk (mis. "C:\Program Files\PowerShell\7\pwsh.exe"),
     // jangan pernah di-split berdasarkan spasi.
     let unquoted = trimmed.trim_matches('"');
-    if Path::new(trimmed).exists() || Path::new(unquoted).exists() {
+    if Path::new(unquoted).exists() || (trimmed != unquoted && Path::new(trimmed).exists()) {
         return (unquoted.to_string(), Vec::new());
     }
 
@@ -332,6 +354,16 @@ fn default_home_dir() -> Option<String> {
             .ok()
             .filter(|s| !s.trim().is_empty() && Path::new(s.trim()).is_dir())
     }
+}
+
+fn spawn_compact_thread<F>(name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(256 * 1024)
+        .spawn(f)
 }
 
 fn is_conhost_name(name: &str) -> bool {
@@ -531,7 +563,7 @@ impl PtyManager {
         let resize_seq = Arc::new(AtomicU64::new(0));
         // Channel FIFO per-sesi agar write_pty tidak pernah memblokir thread UI ketika pipe stdin penuh
         let (write_tx, write_rx) = crossbeam_channel::bounded::<Vec<u8>>(512);
-        std::thread::spawn(move || {
+        spawn_compact_thread("pty-writer", move || {
             let mut w = writer;
             while let Ok(bytes) = write_rx.recv() {
                 let mut batch = bytes;
@@ -553,7 +585,12 @@ impl PtyManager {
                     }
                 }
             }
-        });
+        })
+        .map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("Failed to spawn pty writer thread: {}", e)
+        })?;
 
         // Masukkan sesi ke map sebelum thread reader/emitter berjalan agar emitter exit cleanup
         // tidak pernah mengalami race condition.
@@ -585,7 +622,7 @@ impl PtyManager {
         let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(128);
 
         // Reader thread membaca raw bytes dari PTY dengan backpressure channel
-        std::thread::spawn(move || {
+        spawn_compact_thread("pty-reader", move || {
             let mut buf = [0u8; 32768];
             loop {
                 match reader.read(&mut buf) {
@@ -597,11 +634,12 @@ impl PtyManager {
                     _ => break,
                 }
             }
-        });
+        })
+        .map_err(|e| format!("Failed to spawn pty reader thread: {}", e))?;
 
         // Emitter thread menggabungkan burst dengan batas ~16ms / 64KB agar WebView2 IPC tidak flood
         // (echo kecil tetap responsif <= 4ms, burst berkelanjutan dibatasi per frame 16ms)
-        std::thread::spawn(move || {
+        spawn_compact_thread("pty-emitter", move || {
             let mut leftover = Vec::new();
             let event_name = format!("pty-data-{}", session_id);
             let mut last_emit = Instant::now()
@@ -718,12 +756,13 @@ impl PtyManager {
 
             let exit_event = format!("pty-exit-{}", session_id);
             let _ = app_handle.emit(&exit_event, ());
-        });
+        })
+        .map_err(|e| format!("Failed to spawn pty emitter thread: {}", e))?;
 
         Ok(())
     }
 
-    pub fn write_pty(&self, id: &str, data: &str) -> Result<(), String> {
+    pub fn write_pty(&self, id: &str, data: String) -> Result<(), String> {
         let tx = {
             let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
             match sessions.get(id) {
@@ -736,18 +775,11 @@ impl PtyManager {
             return Ok(());
         }
 
-        // Non-blocking send menjaga thread UI tetap responsif saat proses child berhenti membaca stdin
-        match tx.try_send(data.as_bytes().to_vec()) {
-            Ok(()) => Ok(()),
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => Ok(()),
-            Err(crossbeam_channel::TrySendError::Full(bytes)) => {
-                // Coba tunggu singkat tanpa mengunci selamanya; reuse buffer agar tidak realokasi
-                match tx.send_timeout(bytes, Duration::from_millis(100)) {
-                    Ok(()) | Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => Ok(()),
-                    Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
-                        Err("Buffer input terminal penuh (proses sibuk/tidak merespons)".into())
-                    }
-                }
+        // Zero-copy & non-blocking send menjaga thread UI tetap responsif saat proses child berhenti membaca stdin
+        match tx.try_send(data.into_bytes()) {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Disconnected(_)) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Err("Buffer input terminal penuh (proses sibuk/tidak merespons)".into())
             }
         }
     }
@@ -813,6 +845,8 @@ impl PtyManager {
                     const CREATE_NO_WINDOW: u32 = 0x08000000;
                     let _ = std::process::Command::new("taskkill")
                         .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn();
                 }
@@ -847,6 +881,8 @@ impl PtyManager {
                             const CREATE_NO_WINDOW: u32 = 0x08000000;
                             let _ = std::process::Command::new("taskkill")
                                 .args(["/F", "/T", "/PID", &pid.to_string()])
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
                                 .creation_flags(CREATE_NO_WINDOW)
                                 .spawn();
                         }
@@ -882,6 +918,8 @@ impl PtyManager {
                     const CREATE_NO_WINDOW: u32 = 0x08000000;
                     let _ = std::process::Command::new("taskkill")
                         .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn();
                 }
@@ -931,6 +969,21 @@ impl PtyManager {
             return fallback_cwd;
         }
 
+        // Cek cache stats yang masih segar (<2 detik) sebelum memindai semua proses OS
+        if let Ok(cache) = self.stats_cache.lock() {
+            if let Some((at, map)) = cache.as_ref() {
+                if at.elapsed().as_millis() < 2000 {
+                    if let Some(stats) = map.get(id) {
+                        if let Some(ref c) = stats.cwd {
+                            if !c.is_empty() {
+                                return Some(c.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut detected: Option<String> = None;
 
         if let Some(pid) = raw_pid {
@@ -953,14 +1006,19 @@ impl PtyManager {
                 let mut relevant_pids = Vec::new();
                 let mut visited = HashSet::new();
                 collect_descendants(parent_sys_pid, &children_map, &mut relevant_pids, &mut visited);
+                relevant_pids.retain(|p| {
+                    *p == parent_sys_pid
+                        || sys
+                            .process(*p)
+                            .map(|info| !is_conhost_name(&info.name().to_string_lossy()))
+                            .unwrap_or(false)
+                });
 
                 if !relevant_pids.is_empty() {
                     sys.refresh_processes_specifics(
                         ProcessesToUpdate::Some(&relevant_pids),
                         true,
-                        ProcessRefreshKind::nothing()
-                            .with_cwd(UpdateKind::Always)
-                            .with_exe(UpdateKind::OnlyIfNotSet),
+                        ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
                     );
                 }
 
@@ -1061,6 +1119,10 @@ impl PtyManager {
         let mut visited: HashSet<Pid> = HashSet::new();
         let mut per_session_descendants: HashMap<String, Vec<Pid>> = HashMap::new();
 
+        let all_have_osc_cwd = session_targets
+            .iter()
+            .all(|(_, raw_pid, _, has_osc)| raw_pid.is_none() || *has_osc);
+
         for (id, raw_pid, _, _) in &session_targets {
             if let Some(pid) = raw_pid {
                 let parent_sys_pid = Pid::from_u32(*pid);
@@ -1068,6 +1130,13 @@ impl PtyManager {
                 let mut local_visited = HashSet::new();
                 collect_descendants(parent_sys_pid, &children_map, &mut desc, &mut local_visited);
                 for p in &desc {
+                    if *p != parent_sys_pid {
+                        if let Some(p_info) = sys.process(*p) {
+                            if is_conhost_name(&p_info.name().to_string_lossy()) {
+                                continue;
+                            }
+                        }
+                    }
                     if visited.insert(*p) {
                         relevant_pids.push(*p);
                     }
@@ -1076,16 +1145,16 @@ impl PtyManager {
             }
         }
 
-        // 3. Refresh CPU, Memory, CWD, dan exe HANYA untuk target yang relevan
+        // 3. Refresh CPU, Memory, dan CWD (bila perlu) HANYA untuk target non-conhost yang relevan
         if !relevant_pids.is_empty() {
+            let mut kind = ProcessRefreshKind::nothing().with_memory().with_cpu();
+            if !all_have_osc_cwd {
+                kind = kind.with_cwd(UpdateKind::Always);
+            }
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&relevant_pids),
                 true,
-                ProcessRefreshKind::nothing()
-                    .with_memory()
-                    .with_cpu()
-                    .with_cwd(UpdateKind::Always)
-                    .with_exe(UpdateKind::OnlyIfNotSet),
+                kind,
             );
         }
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { invoke } from '@tauri-apps/api/core'
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, shallowRef, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
   Search,
   Replace,
@@ -46,6 +46,7 @@ const isSearching = ref(false)
 const isReplacing = ref(false)
 const searchError = ref<string | null>(null)
 const rawResults = ref<SearchResultItem[]>([])
+const committedHighlightRegex = shallowRef<RegExp | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const collapsedFiles = ref<Record<string, boolean>>({})
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -137,6 +138,7 @@ const performSearch = async () => {
   if (!q || (!useRegex.value && !q.trim())) {
     void cancelSearch()
     rawResults.value = []
+    committedHighlightRegex.value = null
     isSearching.value = false
     return
   }
@@ -152,6 +154,7 @@ const performSearch = async () => {
         if (seq === searchSeq) {
           searchError.value = useRegex.value ? 'Pola regex tidak valid' : null
           rawResults.value = []
+          committedHighlightRegex.value = null
         }
         return
       }
@@ -178,6 +181,7 @@ const performSearch = async () => {
         }
       }
       if (seq === searchSeq) {
+        committedHighlightRegex.value = buildSearchRegex(q, matchCase.value ? 'g' : 'gi')
         rawResults.value = matches
       }
       return
@@ -191,6 +195,7 @@ const performSearch = async () => {
       searchId: seq
     })
     if (seq === searchSeq) {
+      committedHighlightRegex.value = buildSearchRegex(q, matchCase.value ? 'g' : 'gi')
       rawResults.value = res || []
       searchError.value = lastSearchError.value
     }
@@ -226,11 +231,21 @@ watch(
     void cancelSearch()
     searchQuery.value = ''
     rawResults.value = []
+    committedHighlightRegex.value = null
     collapsedFiles.value = {}
     searchError.value = null
     isSearching.value = false
   }
 )
+
+interface HighlightSegment {
+  text: string
+  isMatch: boolean
+}
+
+interface DecoratedSearchResultItem extends SearchResultItem {
+  segments: HighlightSegment[]
+}
 
 interface FileGroup {
   filePath: string
@@ -238,50 +253,15 @@ interface FileGroup {
   fileName: string
   dirPath: string
   iconMeta: FileIconMeta
-  items: SearchResultItem[]
+  items: DecoratedSearchResultItem[]
 }
 
-// Rust sudah memfilter regex, whole word, dan include/exclude — tampilkan langsung tanpa double-filter client-side
-const fileGroups = computed<FileGroup[]>(() => {
-  const map = new Map<string, FileGroup>()
-  for (const item of rawResults.value) {
-    let group = map.get(item.file_path)
-    if (!group) {
-      const norm = item.rel_path.replace(/\\/g, '/')
-      const slashIdx = norm.lastIndexOf('/')
-      const fileName = slashIdx >= 0 ? norm.substring(slashIdx + 1) : norm
-      const dirPath = slashIdx >= 0 ? norm.substring(0, slashIdx) : ''
-
-      group = {
-        filePath: item.file_path,
-        relPath: item.rel_path,
-        fileName,
-        dirPath,
-        iconMeta: getFileIcon(fileName),
-        items: []
-      }
-      map.set(item.file_path, group)
-    }
-    group.items.push(item)
-  }
-  return Array.from(map.values())
-})
-
-const totalMatches = computed(() => rawResults.value.length)
-const totalFiles = computed(() => fileGroups.value.length)
-const isTruncated = computed(() => rawResults.value.length >= MAX_RESULTS)
-
-const highlightRegex = computed<RegExp | null>(() => {
-  return buildSearchRegex(searchQuery.value, matchCase.value ? 'g' : 'gi')
-})
-
-const getHighlightedSegments = (line: string) => {
-  const reg = highlightRegex.value
+const getHighlightedSegments = (line: string, reg: RegExp | null): HighlightSegment[] => {
   if (!reg || line.length > MAX_HIGHLIGHT_LINE_LEN) {
     return [{ text: line, isMatch: false }]
   }
 
-  const segments: Array<{ text: string; isMatch: boolean }> = []
+  const segments: HighlightSegment[] = []
   try {
     reg.lastIndex = 0
     let lastIdx = 0
@@ -308,6 +288,40 @@ const getHighlightedSegments = (line: string) => {
   }
 }
 
+// Rust sudah memfilter regex, whole word, dan include/exclude — tampilkan langsung tanpa double-filter client-side
+const fileGroups = computed<FileGroup[]>(() => {
+  const reg = committedHighlightRegex.value
+  const map = new Map<string, FileGroup>()
+  for (const item of rawResults.value) {
+    let group = map.get(item.file_path)
+    if (!group) {
+      const norm = item.rel_path.replace(/\\/g, '/')
+      const slashIdx = norm.lastIndexOf('/')
+      const fileName = slashIdx >= 0 ? norm.substring(slashIdx + 1) : norm
+      const dirPath = slashIdx >= 0 ? norm.substring(0, slashIdx) : ''
+
+      group = {
+        filePath: item.file_path,
+        relPath: item.rel_path,
+        fileName,
+        dirPath,
+        iconMeta: getFileIcon(fileName),
+        items: []
+      }
+      map.set(item.file_path, group)
+    }
+    group.items.push({
+      ...item,
+      segments: getHighlightedSegments(item.line_content, reg)
+    })
+  }
+  return Array.from(map.values())
+})
+
+const totalMatches = computed(() => rawResults.value.length)
+const totalFiles = computed(() => fileGroups.value.length)
+const isTruncated = computed(() => rawResults.value.length >= MAX_RESULTS)
+
 const toggleFileCollapse = (filePath: string) => {
   collapsedFiles.value[filePath] = !collapsedFiles.value[filePath]
 }
@@ -333,6 +347,7 @@ const clearSearch = () => {
   void cancelSearch()
   searchQuery.value = ''
   rawResults.value = []
+  committedHighlightRegex.value = null
   collapsedFiles.value = {}
   searchError.value = null
   isSearching.value = false
@@ -830,7 +845,7 @@ onBeforeUnmount(() => {
               <div class="flex items-baseline gap-2 min-w-0 flex-1 overflow-hidden">
                 <span class="text-muted-foreground/60 text-[10px] flex-shrink-0 select-none">{{ item.line_number }}:</span>
                 <span class="truncate text-foreground/90 leading-tight">
-                  <template v-for="(seg, sIdx) in getHighlightedSegments(item.line_content)" :key="sIdx">
+                  <template v-for="(seg, sIdx) in item.segments" :key="sIdx">
                     <mark
                       v-if="seg.isMatch"
                       class="bg-amber-500/30 text-amber-200 font-bold px-0.5 rounded-xs"

@@ -1,20 +1,16 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue'
 import {
   X,
   Save,
   Copy,
   FileCode,
-  FileText,
-  FileJson,
-  FileSpreadsheet,
-  File,
-  Image,
   Columns2,
   Rows2,
   Maximize2,
   Minimize2,
   Check,
-  CheckCheck,
+  ArrowRight,
   Sparkles,
   AlertTriangle,
   GitBranch,
@@ -42,14 +38,14 @@ import { useEditorStore, type OpenFileItem } from '~/composables/useEditorStore'
 import { useSettingsStore } from '~/composables/useSettingsStore'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useModalStack } from '~/composables/useModalStack'
-import { formatCode } from '~/utils/formatter'
+import { getFileIcon as getBaseFileIcon } from '~/utils/fileIcons'
 import { detectConflicts, resolveAllConflicts } from '~/utils/mergeConflict'
 import { parseMarkdown } from '~/utils/markdownParser'
 import { type DetailedLineRangeMapping } from '~/utils/diffComputer'
 import { applyChangeToOriginal, discardChangeFromModified, type HunkItem } from '~/utils/diffHunkManager'
-import { restartTypeScriptServer } from '~/utils/monacoTypeScriptManager'
-import MonacoEditor from './MonacoEditor.vue'
-import MonacoDiffEditor from './MonacoDiffEditor.vue'
+
+const MonacoEditor = defineAsyncComponent(() => import('./MonacoEditor.vue'))
+const MonacoDiffEditor = defineAsyncComponent(() => import('./MonacoDiffEditor.vue'))
 
 const {
   openFiles,
@@ -84,7 +80,7 @@ const {
   createScratchpadFile,
   moveFileTab,
   copyRelativePath,
-  reloadOpenFilesFromDisk,
+  reloadActiveFileFromDisk,
   reloadFile,
   handleFocusLoss,
   openGitDiffTab
@@ -98,7 +94,6 @@ const {
   stageFile,
   unstageFile,
   discardFile,
-  refreshGitStatus,
   getFileHead,
   getFileIndex,
   stageContent
@@ -118,17 +113,7 @@ const breadcrumbPopover = ref<{
 
 const getFileIcon = (filename: string) => {
   if (filename.startsWith('Draft-')) return { icon: FileEdit, color: 'text-purple-400' }
-  const ext = filename.split('.').pop()?.toLowerCase() || ''
-  if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) return { icon: FileCode, color: 'text-amber-400' }
-  if (['vue', 'svelte'].includes(ext)) return { icon: FileCode, color: 'text-emerald-400' }
-  if (['rs'].includes(ext)) return { icon: FileCode, color: 'text-orange-400' }
-  if (['py'].includes(ext)) return { icon: FileCode, color: 'text-yellow-300' }
-  if (['go'].includes(ext)) return { icon: FileCode, color: 'text-cyan-400' }
-  if (['json', 'yaml', 'yml', 'toml'].includes(ext)) return { icon: FileJson, color: 'text-yellow-400' }
-  if (['md', 'txt', 'log'].includes(ext)) return { icon: FileText, color: 'text-sky-400' }
-  if (['png', 'jpg', 'jpeg', 'svg', 'ico', 'webp'].includes(ext)) return { icon: Image, color: 'text-pink-400' }
-  if (['css', 'scss', 'less'].includes(ext)) return { icon: FileSpreadsheet, color: 'text-blue-400' }
-  return { icon: File, color: 'text-muted-foreground' }
+  return getBaseFileIcon(filename)
 }
 
 const tabItems = computed(() =>
@@ -414,7 +399,7 @@ const onTabStripWheel = (e: WheelEvent) => {
 // scrollIntoView dengan inline:'nearest' hanya menggeser seperlunya.
 watch(activeFileId, async (newId) => {
   if (newId) {
-    reloadOpenFilesFromDisk()
+    reloadActiveFileFromDisk()
   }
   await nextTick()
   const strip = tabStripRef.value
@@ -657,6 +642,25 @@ const activeDiffStatus = computed(() => {
   return { type: 'modified', status: 'M' }
 })
 
+const activeDiffFileName = computed(() => {
+  const rel = activeDiffRelPath.value
+  if (!rel) return ''
+  const norm = rel.replace(/\\/g, '/')
+  return norm.slice(norm.lastIndexOf('/') + 1) || rel
+})
+
+const activeDiffStatusLabel = computed(() => {
+  const st = activeDiffStatus.value
+  if (!st) return ''
+  if (st.type === 'staged') return 'Staged'
+  if (st.type === 'untracked') return 'Untracked'
+  const code = (st.status || 'M').toUpperCase()
+  if (code === 'D') return 'Deleted'
+  if (code === 'A') return 'Added'
+  if (code === 'R') return 'Renamed'
+  return 'Modified'
+})
+
 const diffFileIndex = computed(() => {
   const relKey = normalizeRelPath(activeDiffRelPath.value)
   const all = allDiffFiles.value
@@ -754,7 +758,6 @@ const handleApproveDiff = async () => {
     const success = await stageFile(rel)
     if (success) {
       showNotification(`Perubahan disetujui (Staged): ${rel}`, 2500)
-      await refreshGitStatus()
     }
   } finally {
     isReviewProcessing.value = false
@@ -788,8 +791,6 @@ const handleApproveAndNext = async () => {
       } else {
         showNotification(`Semua perubahan telah disetujui (All Staged)!`, 2500)
       }
-
-      await refreshGitStatus()
     }
   } finally {
     isReviewProcessing.value = false
@@ -814,7 +815,6 @@ const handleRejectDiff = async () => {
       if (currentTabId) {
         closeFile(currentTabId, true)
       }
-      await refreshGitStatus()
     }
   } finally {
     isReviewProcessing.value = false
@@ -829,7 +829,6 @@ const handleUnstageDiff = async () => {
     const success = await unstageFile(rel)
     if (success) {
       showNotification(`Approval dibatalkan (Unstaged): ${rel}`, 2500)
-      await refreshGitStatus()
     }
   } finally {
     isReviewProcessing.value = false
@@ -887,7 +886,6 @@ const handleStageHunk = async (change: DetailedLineRangeMapping) => {
     if (success) {
       targetFile.diffOriginalContent = newOrig
       showNotification(`Hunk disetujui (Staged): ${rel}`, 2000)
-      await refreshGitStatus()
     }
   } finally {
     isReviewProcessing.value = false
@@ -908,7 +906,6 @@ const handleDiscardHunk = async (change: DetailedLineRangeMapping) => {
     const saved = await saveFile(targetFile.id)
     if (!saved) return
     showNotification(`Hunk dibatalkan (Reverted): ${rel}`, 2000)
-    await refreshGitStatus()
   } finally {
     isReviewProcessing.value = false
   }
@@ -1103,6 +1100,7 @@ const handleFormat = async (pane: 'primary' | 'secondary' = 'primary') => {
   isFormatting.value = true
 
   try {
+    const { formatCode } = await import('~/utils/formatter')
     const res = await formatCode(contentBefore, targetPath)
     const latest = openFiles.value.find(f => f.id === targetId)
     if (!latest || latest.content !== contentBefore) {
@@ -1143,6 +1141,7 @@ const handleRestartTs = async () => {
   monacoRef.value?.flushContent?.()
   isTsRestarting.value = true
   try {
+    const { restartTypeScriptServer } = await import('~/utils/monacoTypeScriptManager')
     const res = await restartTypeScriptServer(
       activeWorkstation.value?.folderPath,
       activeFile.value?.path,
@@ -1654,171 +1653,184 @@ const handleEditorPaneFocusIn = () => {
         </div>
       </div>
 
-      <!-- Git Diff Review Header Banner -->
+      <!-- Git Diff Review Header Banner (VS Code flat minimal style) -->
       <div
         v-if="activeFile && activeFile.isDiff"
-        class="bg-[#10121a] border-b border-border/80 px-3 py-1.5 flex items-center justify-between text-xs select-none backdrop-blur-md animate-in fade-in z-20 flex-shrink-0"
+        class="h-9 bg-[#11121a] border-b border-border/70 px-2.5 flex items-center justify-between gap-2 text-xs select-none overflow-hidden z-20 flex-shrink-0"
       >
-        <div class="flex items-center gap-2 min-w-0">
-          <GitCompare class="w-4 h-4 text-emerald-400 flex-shrink-0" />
-          <span class="font-medium text-foreground text-xs truncate">
-            Review Perubahan: <span class="font-mono text-emerald-300 font-semibold">{{ activeDiffRelPath }}</span>
+        <!-- Left: Filename, stats & status -->
+        <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+          <GitCompare
+            :class="[
+              'w-3.5 h-3.5 flex-shrink-0',
+              activeDiffStatus?.type === 'staged' ? 'text-emerald-400' : 'text-muted-foreground'
+            ]"
+          />
+          <span
+            class="font-mono text-[12px] font-medium text-foreground truncate"
+            :title="activeDiffRelPath"
+          >
+            {{ activeDiffFileName }}
           </span>
+
+          <!-- Compact Line Stats (+X -Y) -->
+          <span
+            v-if="diffStats.added > 0 || diffStats.deleted > 0"
+            class="flex items-center gap-1 font-mono text-[11px] tabular-nums shrink-0"
+            title="Baris ditambah (+) dan dihapus (-)"
+          >
+            <span v-if="diffStats.added > 0" class="text-emerald-400">+{{ diffStats.added }}</span>
+            <span v-if="diffStats.deleted > 0" class="text-rose-400">-{{ diffStats.deleted }}</span>
+          </span>
+
+          <!-- Minimal Status Pill -->
           <span
             v-if="activeDiffStatus"
             :class="[
-              'text-[10px] px-1.5 py-0.5 rounded font-mono font-semibold uppercase shrink-0',
-              activeDiffStatus.type === 'staged' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+              'text-[10px] px-1.5 py-px rounded-sm font-medium shrink-0',
+              activeDiffStatus.type === 'staged'
+                ? 'bg-emerald-500/15 text-emerald-400'
+                : activeDiffStatusLabel === 'Deleted'
+                  ? 'bg-rose-500/15 text-rose-400'
+                  : 'bg-amber-500/15 text-amber-400'
             ]"
           >
-            {{ activeDiffStatus.type === 'staged' ? 'Approved (Staged)' : (activeDiffStatus.status || 'Modified') }}
+            {{ activeDiffStatusLabel }}
           </span>
-
-          <!-- File Counter (e.g. 1/3) -->
-          <span v-if="allDiffFiles.length > 0" class="text-[10px] font-mono text-muted-foreground/80 shrink-0">
-            ({{ diffFileIndex.current }}/{{ diffFileIndex.total }})
-          </span>
-
-          <!-- Line Changes Stats (+X -Y) -->
-          <div
-            v-if="diffStats.added > 0 || diffStats.deleted > 0"
-            class="flex items-center gap-1.5 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#181924] border border-border/50 shrink-0"
-            title="Baris ditambah (+) dan dihapus (-)"
-          >
-            <span v-if="diffStats.added > 0" class="text-emerald-400 font-semibold">+{{ diffStats.added }}</span>
-            <span v-if="diffStats.deleted > 0" class="text-rose-400 font-semibold">-{{ diffStats.deleted }}</span>
-          </div>
-
-          <!-- Hunk Navigation & Action Controls -->
-          <div
-            v-if="fileHunks.length > 0 && activeDiffStatus?.type !== 'staged'"
-            class="flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#181924] border border-border/60 shrink-0 select-none"
-            title="Navigasi dan aksi per-blok perubahan (hunk)"
-          >
-            <span class="text-muted-foreground font-medium mr-0.5">
-              Hunk {{ focusedHunkIndex + 1 }}/{{ fileHunks.length }}
-            </span>
-            <div class="flex items-center gap-0.5">
-              <button
-                :disabled="focusedHunkIndex <= 0"
-                class="p-0.5 rounded hover:bg-white/10 text-muted-foreground hover:text-foreground disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                title="Hunk Sebelumnya (Alt+[)"
-                @click="goToPrevHunk"
-              >
-                <ChevronUp class="w-3 h-3" />
-              </button>
-              <button
-                :disabled="focusedHunkIndex >= fileHunks.length - 1"
-                class="p-0.5 rounded hover:bg-white/10 text-muted-foreground hover:text-foreground disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                title="Hunk Berikutnya (Alt+])"
-                @click="goToNextHunk"
-              >
-                <ChevronDown class="w-3 h-3" />
-              </button>
-            </div>
-            <div class="h-3 w-px bg-border/60 mx-0.5" />
-            <button
-              class="flex items-center gap-0.5 px-1 py-0.5 rounded hover:bg-emerald-500/20 text-emerald-400 font-semibold cursor-pointer transition-colors"
-              title="Stage Hunk ini saja ke index git (Alt+S)"
-              @click="handleStageFocusedHunk"
-            >
-              <span>Stage Hunk</span>
-            </button>
-            <button
-              class="flex items-center gap-0.5 px-1 py-0.5 rounded hover:bg-rose-500/20 text-rose-400 font-semibold cursor-pointer transition-colors ml-0.5"
-              title="Batalkan (Discard) perubahan pada Hunk ini (Alt+D)"
-              @click="handleDiscardFocusedHunk"
-            >
-              <span>Discard Hunk</span>
-            </button>
-          </div>
         </div>
 
+        <!-- Right: Compact navigation & Approve / Reject controls -->
         <div class="flex items-center gap-1.5 font-sans flex-shrink-0">
-          <!-- Prev / Next file navigation -->
-          <div v-if="allDiffFiles.length > 1" class="flex items-center bg-[#181924] border border-border/60 rounded p-0.5 mr-1">
+          <!-- Hunk Navigation & Micro Actions -->
+          <div
+            v-if="fileHunks.length > 0 && activeDiffStatus?.type !== 'staged'"
+            class="flex items-center h-6 rounded border border-border/50 bg-[#161722] overflow-hidden shrink-0"
+          >
             <button
-              :disabled="!prevDiffFile"
-              class="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
-              title="File perubahan sebelumnya (Alt+←)"
-              @click="handlePrevDiff"
+              :disabled="focusedHunkIndex <= 0"
+              class="h-full px-1 text-muted-foreground hover:text-foreground hover:bg-white/5 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors cursor-pointer"
+              title="Hunk sebelumnya (Alt+[)"
+              @click="goToPrevHunk"
             >
-              <ChevronLeft class="w-3.5 h-3.5" />
+              <ChevronUp class="w-3 h-3" />
+            </button>
+            <span class="font-mono text-[10px] tabular-nums text-muted-foreground px-0.5 select-none">
+              {{ focusedHunkIndex + 1 }}/{{ fileHunks.length }}
+            </span>
+            <button
+              :disabled="focusedHunkIndex >= fileHunks.length - 1"
+              class="h-full px-1 text-muted-foreground hover:text-foreground hover:bg-white/5 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors cursor-pointer"
+              title="Hunk berikutnya (Alt+])"
+              @click="goToNextHunk"
+            >
+              <ChevronDown class="w-3 h-3" />
+            </button>
+            <div class="h-3.5 w-px bg-border/50" />
+            <button
+              class="h-full px-1.5 text-emerald-400 hover:bg-emerald-500/15 hover:text-emerald-300 transition-colors cursor-pointer disabled:opacity-40"
+              :disabled="isReviewProcessing"
+              title="Approve hunk ini (Stage • Alt+S)"
+              @click="handleStageFocusedHunk"
+            >
+              <Check class="w-3 h-3" />
             </button>
             <button
-              :disabled="!nextDiffFile"
-              class="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
-              title="File perubahan berikutnya (Alt+→)"
-              @click="handleNextDiff"
+              class="h-full px-1.5 text-rose-400 hover:bg-rose-500/15 hover:text-rose-300 transition-colors cursor-pointer disabled:opacity-40"
+              :disabled="isReviewProcessing"
+              title="Reject hunk ini (Discard • Alt+D)"
+              @click="handleDiscardFocusedHunk"
             >
-              <ChevronRight class="w-3.5 h-3.5" />
+              <RotateCcw class="w-3 h-3" />
             </button>
           </div>
 
-          <!-- Reject Button (Discard) -->
-          <button
-            v-if="activeDiffStatus?.type !== 'staged'"
-            class="flex items-center gap-1 px-2.5 py-1 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-700/60 text-rose-200 hover:text-white font-medium text-[11px] transition-all cursor-pointer shadow-xs disabled:opacity-50"
-            :disabled="isReviewProcessing"
-            title="Tolak / batalkan perubahan file ini (Alt+R)"
-            @click="handleRejectDiff"
+          <!-- Compact File Prev / Next -->
+          <div
+            v-if="allDiffFiles.length > 1"
+            class="flex items-center h-6 rounded border border-border/50 bg-[#161722] overflow-hidden shrink-0"
           >
-            <RotateCcw class="w-3 h-3 text-rose-400" />
-            <span>Reject</span>
-            <kbd class="text-[9px] px-1 py-0.2 rounded bg-rose-900/80 font-mono text-rose-300">Alt+R</kbd>
-          </button>
+            <button
+              :disabled="!prevDiffFile"
+              class="h-full px-1 text-muted-foreground hover:text-foreground hover:bg-white/5 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors cursor-pointer"
+              title="File sebelumnya (Alt+←)"
+              @click="handlePrevDiff"
+            >
+              <ChevronLeft class="w-3 h-3" />
+            </button>
+            <span class="font-mono text-[10px] tabular-nums text-muted-foreground px-0.5 select-none">
+              {{ diffFileIndex.current }}/{{ diffFileIndex.total }}
+            </span>
+            <button
+              :disabled="!nextDiffFile"
+              class="h-full px-1 text-muted-foreground hover:text-foreground hover:bg-white/5 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors cursor-pointer"
+              title="File berikutnya (Alt+→)"
+              @click="handleNextDiff"
+            >
+              <ChevronRight class="w-3 h-3" />
+            </button>
+          </div>
 
-          <!-- Approve Button (Stage) -->
-          <button
-            v-if="activeDiffStatus?.type !== 'staged'"
-            class="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-600/60 text-emerald-300 hover:text-white font-medium text-[11px] transition-all cursor-pointer shadow-xs disabled:opacity-50"
-            :disabled="isReviewProcessing"
-            title="Setujui perubahan file ini (Alt+A)"
-            @click="handleApproveDiff"
-          >
-            <Check class="w-3.5 h-3.5 text-emerald-400" />
-            <span>Approve</span>
-            <kbd class="text-[9px] px-1 py-0.2 rounded bg-emerald-900/80 font-mono text-emerald-300">Alt+A</kbd>
-          </button>
+          <div
+            v-if="(fileHunks.length > 0 && activeDiffStatus?.type !== 'staged') || allDiffFiles.length > 1"
+            class="h-4 w-px bg-border/60"
+          />
 
-          <!-- Approve & Next Button (Stage & Jump to Next) -->
-          <button
-            v-if="activeDiffStatus?.type !== 'staged' && (nextDiffFile || unreviewedDiffFiles.length > 1)"
-            class="flex items-center gap-1.5 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-[11px] transition-all cursor-pointer shadow-xs disabled:opacity-50"
-            :disabled="isReviewProcessing"
-            title="Setujui dan otomatis buka file perubahan berikutnya (Ctrl+Enter)"
-            @click="handleApproveAndNext"
-          >
-            <CheckCheck class="w-3.5 h-3.5" />
-            <span>Approve & Next</span>
-            <kbd class="text-[9px] px-1 py-0.2 rounded bg-emerald-700 font-mono text-emerald-100 font-semibold">Ctrl+↵</kbd>
-          </button>
+          <!-- File-Level Actions -->
+          <template v-if="activeDiffStatus?.type !== 'staged'">
+            <!-- Reject (subtle flat ghost/outline) -->
+            <button
+              class="flex items-center gap-1 h-6 px-2 rounded text-[11px] font-medium text-rose-400 hover:bg-rose-500/15 hover:text-rose-300 border border-transparent hover:border-rose-500/30 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              :disabled="isReviewProcessing"
+              title="Reject / batalkan semua perubahan di file ini (Alt+R)"
+              @click="handleRejectDiff"
+            >
+              <RotateCcw class="w-3 h-3" />
+              <span>Reject</span>
+            </button>
 
-          <!-- Unstage Button if already staged -->
+            <!-- Approve (split button when next file exists) -->
+            <div class="flex items-center h-6 rounded overflow-hidden bg-emerald-600 text-white shrink-0">
+              <button
+                class="flex items-center gap-1 h-full px-2 text-[11px] font-medium hover:bg-emerald-500 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                :disabled="isReviewProcessing"
+                title="Approve / stage file ini (Alt+A)"
+                @click="handleApproveDiff"
+              >
+                <Check class="w-3 h-3" />
+                <span>Approve</span>
+              </button>
+              <template v-if="nextDiffFile || unreviewedDiffFiles.length > 1">
+                <div class="w-px h-3.5 bg-white/25" />
+                <button
+                  class="flex items-center justify-center h-full px-1.5 hover:bg-emerald-500 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  :disabled="isReviewProcessing"
+                  title="Approve & buka file berikutnya (Ctrl+Enter)"
+                  aria-label="Approve and next file"
+                  @click="handleApproveAndNext"
+                >
+                  <ArrowRight class="w-3 h-3" />
+                </button>
+              </template>
+            </div>
+          </template>
+
+          <!-- Unstage Button when already staged -->
           <button
-            v-else-if="activeDiffStatus?.type === 'staged'"
-            class="flex items-center gap-1 px-2.5 py-1 rounded bg-amber-950/70 hover:bg-amber-900 border border-amber-700/60 text-amber-200 hover:text-white font-medium text-[11px] transition-all cursor-pointer shadow-xs disabled:opacity-50"
+            v-else
+            class="flex items-center gap-1 h-6 px-2 rounded text-[11px] font-medium text-amber-300 hover:bg-amber-500/15 border border-amber-500/30 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             :disabled="isReviewProcessing"
-            title="Batalkan approval (unstage file)"
+            title="Batalkan approval (Unstage file)"
             @click="handleUnstageDiff"
           >
-            <RotateCcw class="w-3 h-3 text-amber-400" />
+            <RotateCcw class="w-3 h-3" />
             <span>Unstage</span>
-          </button>
-
-          <!-- Diff Mode Toggle (Side-by-Side vs Inline) -->
-          <button
-            class="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-[#1e202e] hover:bg-[#282a3c] text-foreground border border-border/60 transition-colors ml-1"
-            title="Beralih antara Side-by-Side dan Inline Diff"
-            @click="renderDiffSideBySide = !renderDiffSideBySide"
-          >
-            <span>{{ renderDiffSideBySide ? 'Side-by-Side' : 'Inline' }}</span>
           </button>
 
           <!-- Close Diff Tab Button -->
           <button
-            class="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-accent transition-colors ml-0.5"
+            class="flex items-center justify-center h-6 w-6 rounded text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors cursor-pointer ml-0.5"
             title="Tutup Diff"
+            aria-label="Tutup diff"
             @click="closeFile(activeFile.id)"
           >
             <X class="w-3.5 h-3.5" />
@@ -1844,7 +1856,6 @@ const handleEditorPaneFocusIn = () => {
           <MonacoDiffEditor
             ref="monacoDiffRef"
             v-else-if="activeFile.isDiff"
-            :key="activeFile.id"
             :original-value="activeFile.diffOriginalContent || ''"
             :modified-value="activeFile.content"
             :filename="activeFile.name"

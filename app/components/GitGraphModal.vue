@@ -17,7 +17,6 @@ import {
 } from 'lucide-vue-next'
 import { invoke } from '@tauri-apps/api/core'
 import { useGitGraph } from '~/composables/useGitGraph'
-import { useGitExtras } from '~/composables/useGitExtras'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
@@ -58,7 +57,6 @@ const {
 } = useGitGraph()
 
 const { gitBranch, refreshGitStatus, fetchBranches } = useProjectExplorer()
-const { refreshAheadBehind } = useGitExtras()
 const { activeWorkstation, activeTerminal } = useWorkspaceStore()
 const { showAppConfirm, showAppAlert, dialog: appDialog } = useAppDialog()
 const { pushModal, removeModal, isTopModal } = useModalStack()
@@ -212,7 +210,7 @@ const handleCheckout = async (target: string) => {
 
   const res = await checkoutCommit(target, capturedRepo)
   if (res.success) {
-    await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
+    await Promise.all([refreshGitStatus(), fetchBranches()])
   } else {
     const detail = res.error ? `\n\nDetail: ${res.error}` : ''
     await showAppAlert(`Gagal melakukan checkout commit/branch.${detail}`, 'Git Error')
@@ -249,7 +247,7 @@ const executeRevertSafe = async () => {
     if (res.success) {
       showRollbackModal.value = false
       rollbackTarget.value = null
-      await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
+      await Promise.all([refreshGitStatus(), fetchBranches()])
       await showAppAlert('Rollback aman (Git Revert) berhasil! Commit pembalik baru telah dibuat.', 'Rollback Sukses')
     } else {
       await showAppAlert(`Gagal revert commit: ${res.error}`, 'Rollback Error')
@@ -277,7 +275,7 @@ const executeResetHard = async () => {
     if (res.success) {
       showRollbackModal.value = false
       rollbackTarget.value = null
-      await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
+      await Promise.all([refreshGitStatus(), fetchBranches()])
       await showAppAlert('Hard reset berhasil! Repositori telah kembali persis ke commit yang dipilih.', 'Reset Sukses')
     } else {
       await showAppAlert(`Gagal reset ke commit: ${res.error}`, 'Reset Error')

@@ -1,10 +1,10 @@
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import type { ListeningPortInfo } from '~/types/terminal'
 import { useTauriPty } from '~/composables/useTauriPty'
 
 // Modul-level singleton agar daftar port dan timer dibagi bersama oleh seluruh modal/footer
-const portsList = ref<ListeningPortInfo[]>([])
+const portsList = shallowRef<ListeningPortInfo[]>([])
 const isLoading = ref(false)
 const isKilling = ref(false)
 const errorMsg = ref<string | null>(null)
@@ -12,6 +12,25 @@ const activeConsumers = new Map<string, number>()
 let pollInterval: ReturnType<typeof setInterval> | null = null
 let activeIntervalMs: number | null = null
 let fetchSeq = 0
+let lastPortsSig = ''
+
+const computePortsSig = (list: ListeningPortInfo[]): string => {
+  if (list.length === 0) return ''
+  let sig = ''
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i]!
+    sig += `${p.port}:${p.pid}:${p.process_name}|`
+  }
+  return sig
+}
+
+const setPortsIfChanged = (next: ListeningPortInfo[]) => {
+  const sig = computePortsSig(next)
+  if (sig !== lastPortsSig) {
+    lastPortsSig = sig
+    portsList.value = next
+  }
+}
 
 export const usePortManager = () => {
   const { isTauri } = useTauriPty()
@@ -24,17 +43,17 @@ export const usePortManager = () => {
     if (!isTauri.value) {
       // Web fallback mock ports
       if (seq === fetchSeq) {
-        portsList.value = [
+        setPortsIfChanged([
           { protocol: 'TCP', local_address: '127.0.0.1:3000', port: 3000, pid: 14200, process_name: 'node.exe' },
           { protocol: 'TCP', local_address: '127.0.0.1:5173', port: 5173, pid: 9840, process_name: 'vite.exe' },
           { protocol: 'TCP', local_address: '127.0.0.1:8080', port: 8080, pid: 1120, process_name: 'python.exe' }
-        ]
+        ])
         isLoading.value = false
       }
       return
     }
 
-    if (!force && typeof document !== 'undefined' && document.hidden) {
+    if (!force && typeof document !== 'undefined' && (document.hidden || !document.hasFocus())) {
       if (seq === fetchSeq) {
         isLoading.value = false
       }
@@ -44,7 +63,7 @@ export const usePortManager = () => {
     try {
       const data = await invoke<ListeningPortInfo[]>('get_listening_ports')
       if (seq === fetchSeq) {
-        portsList.value = data || []
+        setPortsIfChanged(data || [])
         errorMsg.value = null
       }
     } catch (e: any) {
@@ -62,7 +81,7 @@ export const usePortManager = () => {
   // ikut mati. Tanpa ini port sering masih "bekas" karena parent sudah tapi child hidup.
   const killProcess = async (pid: number, tree = true): Promise<boolean> => {
     if (!isTauri.value) {
-      portsList.value = portsList.value.filter(p => p.pid !== pid)
+      setPortsIfChanged(portsList.value.filter(p => p.pid !== pid))
       return true
     }
 
@@ -88,12 +107,7 @@ export const usePortManager = () => {
         // Backend memakai cmd /C start supaya handler http:// tetap opened browser default.
         await invoke('open_url', { url })
       } catch {
-        try {
-          const { open } = await import('@tauri-apps/plugin-shell')
-          await open(url)
-        } catch {
-          window.open(url, '_blank', 'noopener,noreferrer')
-        }
+        window.open(url, '_blank', 'noopener,noreferrer')
       }
     } else {
       window.open(url, '_blank', 'noopener,noreferrer')

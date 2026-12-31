@@ -14,26 +14,47 @@ export function clipCommand(cmd: string, max = 500): string {
   return c
 }
 
+const STRIP_QUOTES_RE = /^["']+|["']+$/g
+const WIN_UNC_DEVICE_RE = /^[\\/]{2}[?.][\\/]UNC[\\/]/i
+const WIN_DEVICE_RE = /^[\\/]{2}[?.][\\/]/
+const UNC_PREFIX_RE = /^\\\\(?!\\)|^\/\/(?!\/)/
+const BACKSLASH_RE = /\\/g
+const MULTI_SLASH_RE = /\/+/g
+const WSL_MNT_RE = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/
+const TRAILING_SLASH_RE = /\/+$/
+const normCwdCache = new Map<string, string>()
+
 function normCwd(cwd?: string): string {
-  let s = (cwd || '').trim().replace(/^["']+|["']+$/g, '').trim()
-  if (!s) return ''
-  if (/^[\\/]{2}[?.][\\/]UNC[\\/]/i.test(s)) {
-    s = '//' + s.slice(8)
-  } else if (/^[\\/]{2}[?.][\\/]/.test(s)) {
-    s = s.slice(4)
+  if (!cwd) return ''
+  const cached = normCwdCache.get(cwd)
+  if (cached !== undefined) return cached
+
+  let s = cwd.trim().replace(STRIP_QUOTES_RE, '').trim()
+  let result = ''
+  if (s) {
+    if (WIN_UNC_DEVICE_RE.test(s)) {
+      s = '//' + s.slice(8)
+    } else if (WIN_DEVICE_RE.test(s)) {
+      s = s.slice(4)
+    }
+    const isUnc = UNC_PREFIX_RE.test(s)
+    s = s.replace(BACKSLASH_RE, '/').replace(MULTI_SLASH_RE, '/')
+    if (isUnc && !s.startsWith('//')) {
+      s = '/' + s
+    }
+    const wslMatch = WSL_MNT_RE.exec(s)
+    if (wslMatch && wslMatch[1]) {
+      const rest = (wslMatch[2] || '').replace(TRAILING_SLASH_RE, '')
+      s = rest ? `${wslMatch[1]}:/${rest}` : `${wslMatch[1]}:`
+    }
+    result = s === '/' ? '/' : s.replace(TRAILING_SLASH_RE, '').toLowerCase()
   }
-  const isUnc = /^\\\\(?!\\)/.test(s) || /^\/\/(?!\/)/.test(s)
-  s = s.replace(/\\/g, '/').replace(/\/+/g, '/')
-  if (isUnc && !s.startsWith('//')) {
-    s = '/' + s
+
+  if (normCwdCache.size > 500) {
+    normCwdCache.clear()
   }
-  const wslMatch = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(s)
-  if (wslMatch && wslMatch[1]) {
-    const rest = (wslMatch[2] || '').replace(/\/+$/, '')
-    s = rest ? `${wslMatch[1]}:/${rest}` : `${wslMatch[1]}:`
-  }
-  if (s === '/') return '/'
-  return s.replace(/\/+$/, '').toLowerCase()
+  normCwdCache.set(cwd, result)
+  return result
 }
 
 export function recordInto(

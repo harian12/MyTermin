@@ -46,6 +46,17 @@ const { activeWorkstation } = useWorkspaceStore()
 const collapseVersion = useState<number>('explorer-collapse-all-version', () => 0)
 
 const currentRoot = computed(() => props.rootPath || activeWorkstation.value?.folderPath || '')
+const rootNorm = computed(() => currentRoot.value.replace(/\\/g, '/').replace(/\/+$/, ''))
+const rootLower = computed(() => rootNorm.value.toLowerCase())
+const entryNorm = computed(() => props.entry.path.replace(/\\/g, '/'))
+const entryRel = computed(() => {
+  if (!rootLower.value) return null
+  if (!entryNorm.value.toLowerCase().startsWith(`${rootLower.value}/`)) return null
+  return entryNorm.value.slice(rootNorm.value.length + 1)
+})
+
+const PAGE_SIZE = 200
+const visibleLimit = ref(PAGE_SIZE)
 
 const isExpanded = ref(false)
 const isLoading = ref(false)
@@ -205,27 +216,17 @@ onBeforeUnmount(() => {
 })
 
 const currentGitStatus = computed(() => {
-  const root = currentRoot.value.replace(/\\/g, '/').replace(/\/+$/, '')
-  if (!root) return props.entry.gitStatus
-
-  const entryNorm = props.entry.path.replace(/\\/g, '/')
-  if (!entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
-    return undefined
-  }
-  const rel = entryNorm.substring(root.length + 1)
+  if (!rootLower.value) return props.entry.gitStatus
+  const rel = entryRel.value
+  if (!rel) return undefined
   return gitStatusMap.value[rel] ?? gitStatusMapLower.value[rel.toLowerCase()]
 })
 
 const folderHasGitChanges = computed(() => {
-  if (!props.entry.is_dir) return false
-  const root = currentRoot.value.replace(/\\/g, '/').replace(/\/+$/, '')
-  if (!root) return false
-  const entryNorm = props.entry.path.replace(/\\/g, '/')
-  if (!entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
-    return false
-  }
-  const relLower = entryNorm.substring(root.length + 1).toLowerCase()
-  return changedFoldersSet.value.has(relLower)
+  if (!props.entry.is_dir || !rootLower.value) return false
+  const rel = entryRel.value
+  if (!rel) return false
+  return changedFoldersSet.value.has(rel.toLowerCase())
 })
 
 const displayedChildren = computed(() => {
@@ -234,6 +235,12 @@ const displayedChildren = computed(() => {
   }
   return children.value.filter((child) => isEntryOrChildrenChanged(child, currentRoot.value))
 })
+
+const paginatedChildren = computed(() => displayedChildren.value.slice(0, visibleLimit.value))
+const remainingChildrenCount = computed(() => Math.max(0, displayedChildren.value.length - visibleLimit.value))
+const showMoreChildren = () => {
+  visibleLimit.value += PAGE_SIZE
+}
 
 // Hindari cascade readDirectory massal: hanya auto-expand dangkal saat perubahan sedikit
 watch(
@@ -399,7 +406,7 @@ const handleContextMenu = (e: MouseEvent) => {
         Folder kosong
       </div>
       <FileTreeNode
-        v-for="child in displayedChildren"
+        v-for="child in paginatedChildren"
         :key="child.path"
         :entry="child"
         :depth="depth + 1"
@@ -409,6 +416,14 @@ const handleContextMenu = (e: MouseEvent) => {
         @refresh-tree="emit('refresh-tree')"
         @action-context="(payload) => emit('action-context', payload)"
       />
+      <button
+        v-if="remainingChildrenCount > 0"
+        class="w-full text-left py-1 text-[10px] text-primary hover:underline cursor-pointer"
+        :style="{ paddingLeft: `${(depth + 1) * 14 + 20}px` }"
+        @click.stop="showMoreChildren"
+      >
+        Tampilkan lebih banyak... ({{ remainingChildrenCount }} lagi)
+      </button>
     </div>
   </div>
 </template>

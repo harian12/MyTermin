@@ -160,6 +160,8 @@ export function useUpdater() {
 
       let downloaded = 0;
       let total = 0;
+      let lastPct = -1;
+      let lastBytesEmitAt = 0;
 
       await update.downloadAndInstall((event) => {
         switch (event.event) {
@@ -167,14 +169,24 @@ export function useUpdater() {
             total = event.data.contentLength || 0;
             totalBytes.value = total;
             break;
-          case 'Progress':
+          case 'Progress': {
             downloaded += event.data.chunkLength;
-            downloadedBytes.value = downloaded;
+            const now = Date.now();
+            if (now - lastBytesEmitAt >= 100) {
+              lastBytesEmitAt = now;
+              downloadedBytes.value = downloaded;
+            }
             if (total > 0) {
-              downloadProgress.value = Math.min(100, Math.round((downloaded / total) * 100));
+              const pct = Math.min(100, Math.round((downloaded / total) * 100));
+              if (pct !== lastPct) {
+                lastPct = pct;
+                downloadProgress.value = pct;
+              }
             }
             break;
+          }
           case 'Finished':
+            downloadedBytes.value = downloaded;
             downloadProgress.value = 100;
             status.value = 'downloaded';
             statusMessage.value = 'Pembaruan siap dipasang.';

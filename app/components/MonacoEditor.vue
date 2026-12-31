@@ -159,6 +159,9 @@ const applyValueToModel = (model: monaco.editor.ITextModel, newVal: string) => {
 onMounted(() => {
   if (!containerRef.value) return
   ensureMonacoInitialized()
+  if (typeof window !== 'undefined') {
+    ;(window as any).__MYTERMIN_MONACO_READY__ = true
+  }
 
   setGlobalFileOpener((filePath, line, col) => {
     openFileAtPosition(filePath, line, col)
@@ -237,9 +240,12 @@ onMounted(() => {
 
   editor.onDidChangeCursorPosition((e) => {
     if (editorCursorPos) {
-      editorCursorPos.value = {
-        line: e.position.lineNumber,
-        column: e.position.column
+      const prev = editorCursorPos.value
+      if (prev.line !== e.position.lineNumber || prev.column !== e.position.column) {
+        editorCursorPos.value = {
+          line: e.position.lineNumber,
+          column: e.position.column
+        }
       }
     }
   })

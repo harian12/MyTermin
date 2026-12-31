@@ -27,7 +27,6 @@ import {
 } from 'lucide-vue-next'
 import { TERMINAL_THEMES } from '~/composables/useThemes'
 import { useEditorStore } from '~/composables/useEditorStore'
-import { restartTypeScriptServer } from '~/utils/monacoTypeScriptManager'
 
 const MODAL_ID = 'command-palette'
 
@@ -156,6 +155,7 @@ const allCommands = computed<CommandItem[]>(() => {
       category: 'Editor',
       icon: RotateCw,
       action: async () => {
+        const { restartTypeScriptServer } = await import('~/utils/monacoTypeScriptManager')
         const res = await restartTypeScriptServer(
           activeWorkstation.value?.folderPath,
           activeFile.value?.path,

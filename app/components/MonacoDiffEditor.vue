@@ -79,6 +79,7 @@ let oldOriginalDecorationIds: string[] = []
 let oldModifiedDecorationIds: string[] = []
 let activeHunkWidgets: monaco.editor.IContentWidget[] = []
 let currentHunks: HunkItem[] = []
+let lastHunkSignature = ''
 
 const getSideEditorOptions = () => {
   const large = isLargeFileMode
@@ -164,6 +165,7 @@ const clearHunkWidgets = () => {
 const resetHunkState = () => {
   clearHunkWidgets()
   currentHunks = []
+  lastHunkSignature = ''
   if (originalModel && !originalModel.isDisposed() && oldOriginalDecorationIds.length > 0) {
     oldOriginalDecorationIds = originalModel.deltaDecorations(oldOriginalDecorationIds, [])
   }
@@ -175,49 +177,79 @@ const resetHunkState = () => {
 
 const createHunkWidget = (hunk: HunkItem, lineNumber: number): monaco.editor.IContentWidget => {
   const domNode = document.createElement('div')
-  domNode.className = 'monaco-hunk-action-pill'
+  domNode.className = 'monaco-hunk-action-bar'
   domNode.style.cssText =
-    'display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:4px;background:#141522;border:1px solid rgba(75,85,99,0.5);box-shadow:0 4px 14px rgba(0,0,0,0.5);font-size:10px;font-family:system-ui,sans-serif;z-index:40;cursor:default;user-select:none;opacity:0.9;transition:opacity 0.15s ease;'
-  domNode.onmouseenter = () => {
-    domNode.style.opacity = '1'
-  }
-  domNode.onmouseleave = () => {
-    domNode.style.opacity = '0.9'
+    'display:inline-flex;align-items:center;gap:1px;padding:1px 2px;border-radius:4px;background:rgba(24,25,36,0.96);border:1px solid rgba(148,163,184,0.22);box-shadow:0 2px 8px rgba(0,0,0,0.35);font-size:11px;font-family:system-ui,-apple-system,sans-serif;line-height:1;z-index:40;cursor:default;user-select:none;backdrop-filter:blur(4px);'
+
+  const makeDivider = () => {
+    const div = document.createElement('span')
+    div.style.cssText = 'display:inline-block;width:1px;height:12px;background:rgba(148,163,184,0.2);margin:0 1px;flex-shrink:0;'
+    return div
   }
 
-  const label = document.createElement('span')
-  label.style.cssText = 'color:#a1a1aa;font-family:monospace;font-size:9px;font-weight:600;'
-  let stat = ''
-  if (hunk.addedCount > 0) stat += `+${hunk.addedCount} `
-  if (hunk.deletedCount > 0) stat += `-${hunk.deletedCount}`
-  label.textContent = `Hunk ${hunk.index + 1} (${stat.trim() || 'Mod'})`
-  domNode.appendChild(label)
+  if (hunk.addedCount > 0 || hunk.deletedCount > 0) {
+    const stats = document.createElement('span')
+    stats.style.cssText = 'display:inline-flex;align-items:center;gap:3px;padding:0 5px 0 4px;font-family:monospace;font-size:10px;opacity:0.75;font-variant-numeric:tabular-nums;'
+    if (hunk.addedCount > 0) {
+      const addSpan = document.createElement('span')
+      addSpan.style.color = '#34d399'
+      addSpan.textContent = `+${hunk.addedCount}`
+      stats.appendChild(addSpan)
+    }
+    if (hunk.deletedCount > 0) {
+      const delSpan = document.createElement('span')
+      delSpan.style.color = '#fb7185'
+      delSpan.textContent = `-${hunk.deletedCount}`
+      stats.appendChild(delSpan)
+    }
+    domNode.appendChild(stats)
+    domNode.appendChild(makeDivider())
+  }
 
-  const stageBtn = document.createElement('button')
-  stageBtn.style.cssText =
-    'display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:3px;background:rgba(16,185,129,0.2);color:#34d399;font-weight:600;font-size:10px;cursor:pointer;border:none;'
-  stageBtn.innerHTML = '<span>✓</span><span>Stage Hunk</span>'
-  stageBtn.title = 'Stage blok ini ke git index (Alt+S)'
-  stageBtn.onclick = (e) => {
+  const baseBtnStyle =
+    'display:inline-flex;align-items:center;gap:3px;padding:2px 6px;border-radius:3px;background:transparent;font-weight:500;font-size:10.5px;line-height:1.2;cursor:pointer;border:none;transition:background-color 0.12s ease;'
+
+  const approveBtn = document.createElement('button')
+  approveBtn.type = 'button'
+  approveBtn.style.cssText = `${baseBtnStyle}color:#34d399;`
+  approveBtn.innerHTML =
+    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Approve</span>'
+  approveBtn.title = 'Approve hunk ini (Stage • Alt+S)'
+  approveBtn.onmouseenter = () => {
+    approveBtn.style.backgroundColor = 'rgba(16,185,129,0.16)'
+  }
+  approveBtn.onmouseleave = () => {
+    approveBtn.style.backgroundColor = 'transparent'
+  }
+  approveBtn.onclick = (e) => {
     e.stopPropagation()
     e.preventDefault()
     if (props.readonly) return
     emit('stage-hunk', hunk.change)
   }
-  domNode.appendChild(stageBtn)
+  domNode.appendChild(approveBtn)
 
-  const discardBtn = document.createElement('button')
-  discardBtn.style.cssText =
-    'display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:3px;background:rgba(239,68,68,0.2);color:#f87171;font-weight:600;font-size:10px;cursor:pointer;border:none;'
-  discardBtn.innerHTML = '<span>↺</span><span>Discard</span>'
-  discardBtn.title = 'Batalkan perubahan di blok ini (Alt+D)'
-  discardBtn.onclick = (e) => {
+  domNode.appendChild(makeDivider())
+
+  const rejectBtn = document.createElement('button')
+  rejectBtn.type = 'button'
+  rejectBtn.style.cssText = `${baseBtnStyle}color:#fb7185;`
+  rejectBtn.innerHTML =
+    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg><span>Reject</span>'
+  rejectBtn.title = 'Reject hunk ini (Discard • Alt+D)'
+  rejectBtn.onmouseenter = () => {
+    rejectBtn.style.backgroundColor = 'rgba(244,63,94,0.16)'
+  }
+  rejectBtn.onmouseleave = () => {
+    rejectBtn.style.backgroundColor = 'transparent'
+  }
+  rejectBtn.onclick = (e) => {
     e.stopPropagation()
     e.preventDefault()
     if (props.readonly) return
     emit('discard-hunk', hunk.change)
   }
-  domNode.appendChild(discardBtn)
+  domNode.appendChild(rejectBtn)
 
   return {
     getId: () => `hunk-action-widget-${hunk.index}`,
@@ -236,11 +268,20 @@ const syncFromMonacoLineChanges = () => {
   if (!diffEditor || !originalModel || !modifiedModel || originalModel.isDisposed() || modifiedModel.isDisposed()) return
 
   const lineChanges = diffEditor.getLineChanges() || []
+  const signature = `${props.readonly ? 'R' : 'W'}|${lineChanges
+    .map(lc => `${lc.originalStartLineNumber}:${lc.originalEndLineNumber}:${lc.modifiedStartLineNumber}:${lc.modifiedEndLineNumber}`)
+    .join(',')}`
+  const signatureChanged = signature !== lastHunkSignature
+  lastHunkSignature = signature
+
   const originalDecorations: monaco.editor.IModelDeltaDecoration[] = []
   const modifiedDecorations: monaco.editor.IModelDeltaDecoration[] = []
   const hunksList: HunkItem[] = []
+  const shouldRebuildWidgets = !props.readonly && signatureChanged
 
-  clearHunkWidgets()
+  if (props.readonly || signatureChanged) {
+    clearHunkWidgets()
+  }
 
   lineChanges.forEach((lc, hunkIndex) => {
     const change = lineChangeToMapping(lc)
@@ -257,10 +298,14 @@ const syncFromMonacoLineChanges = () => {
           className: 'git-diff-deleted-line',
           marginClassName: 'git-diff-deleted-gutter',
           linesDecorationsClassName: 'git-diff-deleted-gutter-sign',
-          overviewRuler: {
-            color: '#ef4444',
-            position: monaco.editor.OverviewRulerLane.Left
-          }
+          ...(props.readonly
+            ? {}
+            : {
+                overviewRuler: {
+                  color: '#ef4444',
+                  position: monaco.editor.OverviewRulerLane.Left
+                }
+              })
         }
       })
     }
@@ -277,10 +322,14 @@ const syncFromMonacoLineChanges = () => {
           className: 'git-diff-inserted-line',
           marginClassName: 'git-diff-inserted-gutter',
           linesDecorationsClassName: 'git-diff-inserted-gutter-sign',
-          overviewRuler: {
-            color: '#10b981',
-            position: monaco.editor.OverviewRulerLane.Right
-          }
+          ...(props.readonly
+            ? {}
+            : {
+                overviewRuler: {
+                  color: '#10b981',
+                  position: monaco.editor.OverviewRulerLane.Right
+                }
+              })
         }
       })
     }
@@ -309,7 +358,7 @@ const syncFromMonacoLineChanges = () => {
     hunksList.push(hunk)
 
     // Cap floating DOM content widgets to prevent thrashing on huge diffs
-    if (!props.readonly && diffEditor && activeHunkWidgets.length < MAX_HUNK_WIDGETS) {
+    if (shouldRebuildWidgets && diffEditor && activeHunkWidgets.length < MAX_HUNK_WIDGETS) {
       const maxModLines = Math.max(1, modifiedModel!.getLineCount())
       const widgetLine = Math.min(Math.max(1, modStart), maxModLines)
       const widget = createHunkWidget(hunk, widgetLine)
@@ -318,8 +367,10 @@ const syncFromMonacoLineChanges = () => {
     }
   })
 
-  oldOriginalDecorationIds = originalModel.deltaDecorations(oldOriginalDecorationIds, originalDecorations)
-  oldModifiedDecorationIds = modifiedModel.deltaDecorations(oldModifiedDecorationIds, modifiedDecorations)
+  if (signatureChanged) {
+    oldOriginalDecorationIds = originalModel.deltaDecorations(oldOriginalDecorationIds, originalDecorations)
+    oldModifiedDecorationIds = modifiedModel.deltaDecorations(oldModifiedDecorationIds, modifiedDecorations)
+  }
 
   currentHunks = hunksList
   emit('hunks-updated', hunksList)
@@ -328,6 +379,9 @@ const syncFromMonacoLineChanges = () => {
 onMounted(() => {
   if (!containerRef.value) return
   ensureMonacoInitialized()
+  if (typeof window !== 'undefined') {
+    ;(window as any).__MYTERMIN_MONACO_READY__ = true
+  }
 
   const language = getLanguageFromFilename(props.filename)
   lastEmittedModified = props.modifiedValue
@@ -346,6 +400,9 @@ onMounted(() => {
     fontFamily: '"JetBrains Mono", "Fira Code", Consolas, Menlo, monospace',
     fontLigatures: !isLargeFileMode,
     wordWrap: isLargeFileMode ? 'off' : (isWordWrap.value ? 'on' : 'off'),
+    stickyScroll: { enabled: !isLargeFileMode },
+    minimap: { enabled: !isLargeFileMode && settings.value.editorMinimap !== false },
+    bracketPairColorization: { enabled: !isLargeFileMode },
     renderSideBySide: props.renderSideBySide,
     readOnly: props.readonly,
     originalEditable: false,
@@ -365,7 +422,6 @@ onMounted(() => {
     original: originalModel,
     modified: modifiedModel
   })
-  applyLargeFileAndSettings()
 
   updateDiffDisposable = diffEditor.onDidUpdateDiff(() => {
     syncFromMonacoLineChanges()
@@ -462,36 +518,51 @@ onMounted(() => {
 })
 
 watch(
-  () => props.modifiedValue,
-  (newVal) => {
-    if (newVal === lastEmittedModified) return
-    if (emitTimer) {
-      clearTimeout(emitTimer)
-      emitTimer = null
-    }
-    if (modifiedModel && !modifiedModel.isDisposed() && modifiedModel.getValue() !== newVal) {
-      lastEmittedModified = newVal
-      isApplyingExternalUpdate = true
-      try {
-        modifiedModel.setValue(newVal)
-      } finally {
-        isApplyingExternalUpdate = false
+  () => [props.filename, props.originalValue, props.modifiedValue] as const,
+  ([newFilename, newOrig, newMod], [oldFilename]) => {
+    const filenameChanged = newFilename !== oldFilename
+    if (filenameChanged) {
+      if (emitTimer) {
+        clearTimeout(emitTimer)
+        emitTimer = null
       }
-      const nextLarge = isLargeFileContent(props.originalValue) || isLargeFileContent(newVal)
-      if (nextLarge !== isLargeFileMode) {
-        isLargeFileMode = nextLarge
-        applyLargeFileAndSettings()
+      resetHunkState()
+      const lang = getLanguageFromFilename(newFilename)
+      if (originalModel && !originalModel.isDisposed() && originalModel.getLanguageId() !== lang) {
+        monaco.editor.setModelLanguage(originalModel, lang)
+      }
+      if (modifiedModel && !modifiedModel.isDisposed() && modifiedModel.getLanguageId() !== lang) {
+        monaco.editor.setModelLanguage(modifiedModel, lang)
       }
     }
-  }
-)
 
-watch(
-  () => props.originalValue,
-  (newVal) => {
-    if (originalModel && !originalModel.isDisposed() && originalModel.getValue() !== newVal) {
-      originalModel.setValue(newVal)
-      const nextLarge = isLargeFileContent(newVal) || isLargeFileContent(props.modifiedValue)
+    let needsOptionsCheck = filenameChanged
+    if (originalModel && !originalModel.isDisposed() && originalModel.getValue() !== newOrig) {
+      originalModel.setValue(newOrig)
+      needsOptionsCheck = true
+    }
+
+    if (filenameChanged || newMod !== lastEmittedModified) {
+      if (emitTimer) {
+        clearTimeout(emitTimer)
+        emitTimer = null
+      }
+      if (modifiedModel && !modifiedModel.isDisposed()) {
+        lastEmittedModified = newMod
+        if (modifiedModel.getValue() !== newMod) {
+          isApplyingExternalUpdate = true
+          try {
+            modifiedModel.setValue(newMod)
+          } finally {
+            isApplyingExternalUpdate = false
+          }
+          needsOptionsCheck = true
+        }
+      }
+    }
+
+    if (needsOptionsCheck) {
+      const nextLarge = isLargeFileContent(newOrig) || isLargeFileContent(newMod)
       if (nextLarge !== isLargeFileMode) {
         isLargeFileMode = nextLarge
         applyLargeFileAndSettings()
@@ -519,29 +590,6 @@ watch(
   () => [settings.value.editorFontSize, settings.value.editorTabSize, settings.value.editorMinimap, isWordWrap.value] as const,
   () => {
     applyLargeFileAndSettings()
-  }
-)
-
-watch(
-  () => props.filename,
-  (newFilename) => {
-    if (emitTimer) {
-      clearTimeout(emitTimer)
-      emitTimer = null
-    }
-    resetHunkState()
-    const lang = getLanguageFromFilename(newFilename)
-    if (originalModel && !originalModel.isDisposed() && originalModel.getLanguageId() !== lang) {
-      monaco.editor.setModelLanguage(originalModel, lang)
-    }
-    if (modifiedModel && !modifiedModel.isDisposed() && modifiedModel.getLanguageId() !== lang) {
-      monaco.editor.setModelLanguage(modifiedModel, lang)
-    }
-    const nextLarge = isLargeFileContent(props.originalValue) || isLargeFileContent(props.modifiedValue)
-    if (nextLarge !== isLargeFileMode) {
-      isLargeFileMode = nextLarge
-      applyLargeFileAndSettings()
-    }
   }
 )
 
@@ -596,6 +644,7 @@ onBeforeUnmount(() => {
   oldOriginalDecorationIds = []
   oldModifiedDecorationIds = []
   currentHunks = []
+  lastHunkSignature = ''
 })
 
 defineExpose({

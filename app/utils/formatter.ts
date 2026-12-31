@@ -1,5 +1,3 @@
-import FormatterWorker from './formatter.worker?worker'
-
 export interface FormatResult {
   success: boolean
   formatted?: string
@@ -40,7 +38,7 @@ function getWorker(): Worker | null {
   }
   if (workerInstance) return workerInstance
   try {
-    const w = new FormatterWorker()
+    const w = new Worker(new URL('./formatter.worker.ts', import.meta.url), { type: 'module' })
     w.onmessage = (event: MessageEvent<{ id: number; success: boolean; formatted?: string; error?: string }>) => {
       const { id, success, formatted, error } = event.data
       const pending = pendingRequests.get(id)

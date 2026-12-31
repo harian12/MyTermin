@@ -17,7 +17,6 @@
     "core:window:allow-set-size",
     "core:window:allow-set-position",
     "core:window:allow-start-dragging",
-    "shell:default",
     "process:default",
     "updater:default"
   ]

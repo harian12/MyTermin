@@ -1,12 +1,13 @@
+import { shallowRef } from 'vue'
 import type { CommandHistoryEntry } from '~/types/terminal'
 import { isRecordable, clipCommand, recordInto } from '~/utils/commandHistory'
 
 const STORAGE_KEY = 'mytermin_command_history_v1'
 let initialized = false
 let saveHistoryTimer: ReturnType<typeof setTimeout> | null = null
+const entries = shallowRef<CommandHistoryEntry[]>([])
 
 export const useCommandHistory = () => {
-  const entries = useState<CommandHistoryEntry[]>('command-history-entries', () => [])
   const isPaletteOpen = useState<boolean>('command-history-palette-open', () => false)
 
   const initFromStorage = () => {

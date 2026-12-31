@@ -34,6 +34,7 @@ const parseDiffSinglePass = (patch: string): { files: StashDiffFile[]; allLines:
   const allLines = patch.split('\n')
   const files: StashDiffFile[] = []
   let current: StashDiffFile | null = null
+  let hasPlusHeader = false
   let totalAdditions = 0
   let totalDeletions = 0
 
@@ -48,6 +49,7 @@ const parseDiffSinglePass = (patch: string): { files: StashDiffFile[]; allLines:
         deletions: 0,
         lines: [line]
       }
+      hasPlusHeader = false
       files.push(current)
       continue
     }
@@ -57,7 +59,8 @@ const parseDiffSinglePass = (patch: string): { files: StashDiffFile[]; allLines:
 
     if (line.startsWith('+++ b/')) {
       current.name = line.slice('+++ b/'.length).trim()
-    } else if (line.startsWith('--- a/') && line !== '--- /dev/null' && !current.lines.some(l => l.startsWith('+++ b/'))) {
+      hasPlusHeader = true
+    } else if (line.startsWith('--- a/') && line !== '--- /dev/null' && !hasPlusHeader) {
       current.name = line.slice('--- a/'.length).trim()
     } else if (line.startsWith('+') && !line.startsWith('+++')) {
       current.additions++
