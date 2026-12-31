@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Sparkles, Download, RefreshCw, AlertCircle } from 'lucide-vue-next'
+import { Sparkles, Download, RefreshCw, AlertCircle, CheckCircle2 } from 'lucide-vue-next'
 import { useUpdater } from '~/composables/useUpdater'
 
 interface Props {
@@ -18,7 +18,11 @@ const {
   newVersion,
   releaseNotes,
   downloadProgress,
+  isChecking,
   isDownloading,
+  hasUpdate,
+  fetchCurrentVersion,
+  checkForUpdates,
   downloadAndInstall,
   cancelRelaunch,
 } = useUpdater()
@@ -26,10 +30,20 @@ const {
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen && updateStatus.value === 'downloaded') {
+    if (isOpen) {
+      fetchCurrentVersion()
+    } else if (updateStatus.value === 'downloaded') {
       cancelRelaunch()
     }
-  }
+  },
+  { immediate: true }
+)
+
+const dialogTitle = computed(() => (hasUpdate.value ? 'Pembaruan Tersedia' : 'Pembaruan Aplikasi'))
+const dialogDescription = computed(() =>
+  hasUpdate.value
+    ? 'Versi terbaru MyTermin telah dirilis dan siap untuk dipasang.'
+    : 'Periksa dan pasang versi terbaru MyTermin.'
 )
 
 const handleClose = () => {
@@ -44,13 +58,16 @@ const handleClose = () => {
 <template>
   <UiDialog
     :open="open"
-    title="Pembaruan Tersedia"
-    description="Versi terbaru MyTermin telah dirilis dan siap untuk dipasang."
+    :title="dialogTitle"
+    :description="dialogDescription"
     @update:open="handleClose"
   >
     <div class="space-y-4 py-2">
-      <!-- Version Banner -->
-      <div class="flex items-center justify-between p-3 rounded-lg bg-blue-500/10 border border-blue-500/20">
+      <!-- Version / Status Banner -->
+      <div
+        v-if="hasUpdate"
+        class="flex items-center justify-between p-3 rounded-lg bg-blue-500/10 border border-blue-500/20"
+      >
         <div class="flex items-center gap-3">
           <div class="p-2 rounded-md bg-blue-500/20 text-blue-400">
             <Sparkles class="w-5 h-5" />
@@ -69,8 +86,49 @@ const handleClose = () => {
         </div>
       </div>
 
+      <div
+        v-else-if="updateStatus === 'up-to-date'"
+        class="flex items-center justify-between p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20"
+      >
+        <div class="flex items-center gap-3">
+          <div class="p-2 rounded-md bg-emerald-500/20 text-emerald-400">
+            <CheckCircle2 class="w-5 h-5" />
+          </div>
+          <div>
+            <div class="flex items-center gap-2 font-medium text-sm text-foreground">
+              <span>MyTermin v{{ currentAppVersion }}</span>
+              <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                Terbaru
+              </span>
+            </div>
+            <p class="text-[11px] text-muted-foreground">
+              {{ statusMessage }}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-else
+        class="flex items-center justify-between p-3 rounded-lg bg-[#13141d] border border-border/60"
+      >
+        <div class="flex items-center gap-3">
+          <div class="p-2 rounded-md bg-muted/40 text-muted-foreground">
+            <RefreshCw class="w-5 h-5" :class="{ 'animate-spin text-blue-400': isChecking || isDownloading }" />
+          </div>
+          <div>
+            <div class="flex items-center gap-2 font-medium text-sm text-foreground">
+              <span>MyTermin v{{ currentAppVersion }}</span>
+            </div>
+            <p class="text-[11px] text-muted-foreground">
+              {{ updateStatus === 'idle' ? 'Belum pernah diperiksa pada sesi ini.' : (isDownloading ? statusMessage : (isChecking ? 'Memeriksa pembaruan...' : 'Versi terpasang saat ini')) }}
+            </p>
+          </div>
+        </div>
+      </div>
+
       <!-- Release Notes -->
-      <div v-if="releaseNotes" class="space-y-1.5">
+      <div v-if="hasUpdate && releaseNotes" class="space-y-1.5">
         <UiLabel class="text-xs font-semibold text-foreground/90">Catatan Rilis</UiLabel>
         <div class="p-3 rounded-md bg-[#13141d] border border-border/60 text-xs font-mono text-muted-foreground whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
           {{ releaseNotes }}
@@ -106,9 +164,10 @@ const handleClose = () => {
           :disabled="isDownloading"
           @click="handleClose"
         >
-          Nanti Saja
+          {{ hasUpdate ? 'Nanti Saja' : 'Tutup' }}
         </UiButton>
         <UiButton
+          v-if="hasUpdate || isDownloading"
           variant="default"
           size="sm"
           class="gap-1.5 bg-blue-600 hover:bg-blue-500 text-white"
@@ -118,6 +177,17 @@ const handleClose = () => {
           <RefreshCw v-if="isDownloading" class="w-3.5 h-3.5 animate-spin" />
           <Download v-else class="w-3.5 h-3.5" />
           <span>{{ isDownloading ? 'Mengunduh...' : updateStatus === 'downloaded' ? 'Restart Sekarang' : 'Update & Restart' }}</span>
+        </UiButton>
+        <UiButton
+          v-else
+          variant="default"
+          size="sm"
+          class="gap-1.5"
+          :disabled="isChecking"
+          @click="checkForUpdates(false)"
+        >
+          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': isChecking }" />
+          <span>{{ isChecking ? 'Memeriksa...' : 'Cek Update' }}</span>
         </UiButton>
       </div>
     </template>

@@ -35,6 +35,7 @@ const emit = defineEmits<{
   (e: 'open-settings'): void
   (e: 'open-presets'): void
   (e: 'open-git-actions'): void
+  (e: 'open-updater'): void
 }>()
 
 const {
@@ -313,6 +314,14 @@ const allCommands = computed<CommandItem[]>(() => {
       category: 'System',
       icon: Settings,
       action: () => emit('open-settings')
+    },
+    {
+      id: 'check-updates',
+      title: 'Check for Updates',
+      subtitle: 'Periksa dan pasang pembaruan aplikasi MyTermin',
+      category: 'System',
+      icon: Download,
+      action: () => emit('open-updater')
     },
     {
       id: 'open-git-actions',

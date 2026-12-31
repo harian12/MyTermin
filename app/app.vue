@@ -147,6 +147,8 @@ const {
   status: updateStatus,
   currentAppVersion,
   newVersion,
+  downloadProgress,
+  isDownloading: isDownloadingUpdate,
   hasUpdate,
   fetchCurrentVersion,
   checkForUpdates,
@@ -166,6 +168,12 @@ const isQuickPickerOpen = ref(false)
 const isGlobalSearchOpen = ref(false)
 const isShortcutsOpen = ref(false)
 const isUpdateModalOpen = ref(false)
+const handleOpenUpdater = () => {
+  isUpdateModalOpen.value = true
+  if (!hasUpdate.value && !isDownloadingUpdate.value) {
+    checkForUpdates(false)
+  }
+}
 const isPortManagerModalOpen = ref(false)
 const isAiPanelOpen = ref(false)
 const isOnboardingOpen = ref(false)
@@ -1310,14 +1318,22 @@ onBeforeUnmount(() => {
           </button>
         </UiTooltip>
 
-        <!-- Update Available Badge -->
-        <UiTooltip v-if="hasUpdate" :text="`Versi baru v${newVersion} tersedia. Buka Pengaturan untuk memperbarui.`" side="top" class="flex-shrink-0">
+        <!-- Update Available / Downloading Badge -->
+        <UiTooltip
+          v-if="hasUpdate || isDownloadingUpdate"
+          :text="isDownloadingUpdate ? `Mengunduh pembaruan v${newVersion} (${downloadProgress}%). Klik untuk lihat progres.` : `Versi baru v${newVersion} tersedia. Klik untuk memperbarui.`"
+          side="top"
+          class="flex-shrink-0"
+        >
           <button
-            class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30 hover:bg-blue-500/30 transition-colors"
+            type="button"
+            class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30 hover:bg-blue-500/30 transition-colors cursor-pointer"
             @click="isUpdateModalOpen = true"
           >
-            <Sparkles class="w-3 h-3 text-blue-400" />
-            <span class="text-[10px] font-semibold">Update v{{ newVersion }}</span>
+            <Sparkles class="w-3 h-3 text-blue-400" :class="{ 'animate-pulse': isDownloadingUpdate }" />
+            <span class="text-[10px] font-semibold">
+              {{ isDownloadingUpdate ? `Update ${downloadProgress}%` : `Update v${newVersion}` }}
+            </span>
           </button>
         </UiTooltip>
 
@@ -1359,13 +1375,14 @@ onBeforeUnmount(() => {
         </span>
 
         <!-- App Version Badge -->
-        <UiTooltip text="Klik untuk membuka Pengaturan Pembaruan" side="top" class="flex-shrink-0">
-          <span
+        <UiTooltip text="Klik untuk memeriksa pembaruan aplikasi" side="top" class="flex-shrink-0">
+          <button
+            type="button"
             class="text-muted-foreground/80 hover:text-foreground cursor-pointer transition-colors"
-            @click="isSettingsModalOpen = true"
+            @click="isUpdateModalOpen = true"
           >
             v{{ currentAppVersion }}
-          </span>
+          </button>
         </UiTooltip>
 
         <!-- Layout Indicator -->
@@ -1432,6 +1449,7 @@ onBeforeUnmount(() => {
       @open-presets="isPresetModalOpen = true"
       @open-settings="isSettingsModalOpen = true"
       @open-git-actions="showGitActionsModal = true"
+      @open-updater="handleOpenUpdater"
     />
     <CommandHistoryPalette />
     <PresetModal v-if="isPresetModalOpen" v-model:open="isPresetModalOpen" />

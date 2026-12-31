@@ -9,10 +9,6 @@ import {
   Cpu,
   Bell,
   Keyboard,
-  Sparkles,
-  RefreshCw,
-  CheckCircle2,
-  AlertCircle,
   Palette,
   SlidersHorizontal,
   TriangleAlert,
@@ -29,7 +25,6 @@ import {
 } from 'lucide-vue-next'
 import { DEFAULT_KEYBINDINGS, type KeybindingConfig, type ShellOption, type CustomTheme, type EnvEntry } from '~/types/terminal'
 import { requestDesktopNotification } from '~/composables/useSettingsStore'
-import { useUpdater } from '~/composables/useUpdater'
 
 type TabKey = 'appearance' | 'session' | 'shortcuts' | 'cli' | 'diagnostics'
 
@@ -50,19 +45,6 @@ const { config, configPath, envEntries, saveState, loadConfig, saveConfig, loadE
 const { entries: logEntries, runtimeErrors, clear: clearLogs, collectDebugInfo } = useDiagnostics()
 const { copyToClipboard } = useTauriPty()
 const { showAppAlert } = useAppDialog()
-const {
-  status: updateStatus,
-  statusMessage: updateStatusMessage,
-  currentAppVersion,
-  newVersion,
-  downloadProgress,
-  isChecking: isCheckingUpdate,
-  isDownloading: isDownloadingUpdate,
-  hasUpdate,
-  fetchCurrentVersion,
-  checkForUpdates,
-  downloadAndInstall,
-} = useUpdater()
 
 const shells = ref<ShellOption[]>([])
 let shellsLoaded = false
@@ -126,7 +108,6 @@ watch(
     if (props.initialTab) activeTab.value = props.initialTab
     customFontValue.value = settings.value.fontFamily || ''
     ensureShellsLoaded()
-    fetchCurrentVersion()
     await loadProjectConfigForFolder(activeWorkstation.value?.folderPath)
   },
   { immediate: true }
@@ -774,60 +755,6 @@ const scrollback = computed({
               :model-value="settings.enableNotifications !== false"
               @update:model-value="handleToggleNotification($event)"
             />
-          </UiSettingRow>
-        </UiSettingsGroup>
-
-        <UiSettingsGroup title="Pembaruan Aplikasi" description="Periksa dan pasang versi terbaru MyTermin">
-          <template #icon><Sparkles class="h-3.5 w-3.5 text-blue-400" /></template>
-          <template #action>
-            <span class="rounded border border-blue-500/20 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-blue-400">
-              v{{ currentAppVersion }}
-            </span>
-            <UiButton
-              variant="outline"
-              size="sm"
-              class="h-7 gap-1.5 border-border/60 text-xs"
-              :disabled="isCheckingUpdate || isDownloadingUpdate"
-              @click="checkForUpdates(false)"
-            >
-              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': isCheckingUpdate }" />
-              <span>{{ isCheckingUpdate ? 'Memeriksa...' : 'Cek Update' }}</span>
-            </UiButton>
-          </template>
-
-          <UiSettingRow
-            label="Status Pembaruan"
-            :hint="updateStatus === 'idle' ? 'Belum pernah dicek pada sesi ini' : updateStatusMessage"
-          >
-            <template #icon>
-              <RefreshCw
-                v-if="updateStatus === 'idle' || updateStatus === 'checking'"
-                class="h-3.5 w-3.5 text-muted-foreground"
-                :class="{ 'animate-spin': updateStatus === 'checking' }"
-              />
-              <CheckCircle2 v-else-if="updateStatus === 'up-to-date'" class="h-3.5 w-3.5 text-emerald-400" />
-              <AlertCircle v-else-if="updateStatus === 'error'" class="h-3.5 w-3.5 text-destructive" />
-              <Sparkles v-else class="h-3.5 w-3.5 text-blue-400" />
-            </template>
-
-            <UiButton
-              v-if="hasUpdate"
-              size="sm"
-              class="h-7 shrink-0 gap-1 bg-blue-600 px-3 text-xs text-white hover:bg-blue-500"
-              :disabled="isDownloadingUpdate"
-              @click="downloadAndInstall"
-            >
-              <span>Pasang Update</span>
-            </UiButton>
-            <div v-else-if="isDownloadingUpdate" class="w-full space-y-1">
-              <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted/40">
-                <div class="h-full bg-blue-500 transition-all duration-200" :style="{ width: `${downloadProgress}%` }" />
-              </div>
-              <p class="text-right font-mono text-[10px] text-muted-foreground">{{ downloadProgress }}%</p>
-            </div>
-            <span v-else-if="newVersion" class="font-mono text-[11px] text-muted-foreground">
-              {{ newVersion }}
-            </span>
           </UiSettingRow>
         </UiSettingsGroup>
 
