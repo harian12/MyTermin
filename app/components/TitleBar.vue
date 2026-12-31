@@ -14,8 +14,13 @@ import {
   PanelLeft,
   Radio,
   Keyboard,
-  AppWindow
+  AppWindow,
+  TerminalSquare,
+  Columns2,
+  Rows2,
+  FileCode2
 } from 'lucide-vue-next'
+import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
 const {
@@ -32,17 +37,37 @@ const {
 } = useWorkspaceStore()
 const { isTauri } = useTauriPty()
 const { settings } = useSettingsStore()
+const { openFiles, viewportMode, splitOrientation, lastFocusedPane } = useEditorStore()
+
+const setViewportMode = (mode: 'terminal-full' | 'split' | 'editor-full') => {
+  viewportMode.value = mode
+  if (mode === 'terminal-full') lastFocusedPane.value = 'terminal'
+  else if (mode === 'editor-full') lastFocusedPane.value = 'editor'
+}
 
 const isMaximized = ref(false)
+let isUnmounted = false
 let unlistenMaximizeResize: (() => void) | null = null
+let maximizeSyncTimer: ReturnType<typeof setTimeout> | null = null
 
 const syncMaximizedState = async () => {
-  if (!isTauri.value) return
+  if (!isTauri.value || isUnmounted) return
   try {
-    isMaximized.value = await getCurrentWindow().isMaximized()
+    const val = await getCurrentWindow().isMaximized()
+    if (!isUnmounted) {
+      isMaximized.value = val
+    }
   } catch {
     // Silent
   }
+}
+
+const scheduleSyncMaximizedState = () => {
+  if (maximizeSyncTimer) clearTimeout(maximizeSyncTimer)
+  maximizeSyncTimer = setTimeout(() => {
+    maximizeSyncTimer = null
+    syncMaximizedState()
+  }, 120)
 }
 
 const wsTabsRef = ref<HTMLElement | null>(null)
@@ -110,16 +135,21 @@ const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
   startX.value = e.clientX
   hasMoved.value = false
 
-  // Cache tab rects at drag start to avoid layout thrashing during pointermove
-  const cachedRects: { left: number; right: number; idx: number }[] = []
-  document.querySelectorAll<HTMLElement>('[data-ws-tab-index]').forEach((el) => {
-    const rect = el.getBoundingClientRect()
-    cachedRects.push({
-      left: rect.left,
-      right: rect.right,
-      idx: Number(el.getAttribute('data-ws-tab-index'))
+  // Cache tab rects at drag start and re-measure on nextTick after swaps
+  let cachedRects: { left: number; right: number; idx: number }[] = []
+  const measureTabRects = () => {
+    const next: { left: number; right: number; idx: number }[] = []
+    document.querySelectorAll<HTMLElement>('[data-ws-tab-index]').forEach((el) => {
+      const rect = el.getBoundingClientRect()
+      next.push({
+        left: rect.left,
+        right: rect.right,
+        idx: Number(el.getAttribute('data-ws-tab-index'))
+      })
     })
-  })
+    cachedRects = next
+  }
+  measureTabRects()
 
   const handlePointerMove = (moveEvt: PointerEvent) => {
     const deltaX = Math.abs(moveEvt.clientX - startX.value)
@@ -135,6 +165,9 @@ const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
         if (currentDragIndex.value !== null && currentDragIndex.value !== slot.idx) {
           moveWorkstationTab(currentDragIndex.value, slot.idx)
           currentDragIndex.value = slot.idx
+          nextTick(() => {
+            if (isDraggingTab.value) measureTabRects()
+          })
         }
         break
       }
@@ -163,10 +196,16 @@ const handleTabPointerDown = (e: PointerEvent, index: number, wsId: string) => {
 onMounted(async () => {
   if (isTauri.value) {
     await syncMaximizedState()
+    if (isUnmounted) return
     try {
-      unlistenMaximizeResize = await getCurrentWindow().onResized(() => {
-        syncMaximizedState()
+      const unlisten = await getCurrentWindow().onResized(() => {
+        scheduleSyncMaximizedState()
       })
+      if (isUnmounted) {
+        unlisten()
+      } else {
+        unlistenMaximizeResize = unlisten
+      }
     } catch {
       // Silent
     }
@@ -174,10 +213,15 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   cleanupTabDragListeners()
   if (dragResetTimer) {
     clearTimeout(dragResetTimer)
     dragResetTimer = null
+  }
+  if (maximizeSyncTimer) {
+    clearTimeout(maximizeSyncTimer)
+    maximizeSyncTimer = null
   }
   unlistenMaximizeResize?.()
   unlistenMaximizeResize = null
@@ -198,17 +242,22 @@ const startRename = (wsId: string, currentName: string) => {
   })
 }
 
-const finishRename = (wsId: string) => {
-  if (editingName.value.trim()) {
-    renameWorkstation(wsId, editingName.value.trim())
-  }
+const cancelRename = () => {
   editingWsId.value = null
+}
+
+const finishRename = (wsId: string) => {
+  if (editingWsId.value !== wsId) return
+  const nextName = editingName.value.trim()
+  editingWsId.value = null
+  if (nextName) {
+    renameWorkstation(wsId, nextName)
+  }
 }
 
 const openNewBlankWindow = async () => {
   if (isTauri.value) {
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('open_new_window', { blank: true })
     } catch (e) {
       console.error('Failed to open new blank window:', e)
@@ -221,7 +270,6 @@ const openNewBlankWindow = async () => {
 const minimizeWindow = async () => {
   if (isTauri.value) {
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('window_minimize')
     } catch (e) {
       console.warn('Fallback window minimize:', e)
@@ -233,7 +281,6 @@ const minimizeWindow = async () => {
 const toggleMaximizeWindow = async () => {
   if (isTauri.value) {
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('window_toggle_maximize')
     } catch (e) {
       console.warn('Fallback window toggle maximize:', e)
@@ -248,7 +295,6 @@ const startWindowDrag = async () => {
     await getCurrentWindow().startDragging()
   } catch (e) {
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('window_start_dragging')
     } catch (err) {
       console.warn('Failed window drag fallback:', err)
@@ -317,7 +363,6 @@ const closeWindow = async () => {
     } catch (e) {
       console.warn('Fallback window close:', e)
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         await invoke('window_destroy')
       } catch {}
     }
@@ -389,7 +434,8 @@ const closeWindow = async () => {
               v-model="editingName"
               type="text"
               class="w-24 px-1 py-0.5 text-xs bg-background border border-primary rounded text-foreground outline-none"
-              @keydown.enter="finishRename(ws.id)"
+              @keydown.enter.prevent="finishRename(ws.id)"
+              @keydown.esc.stop.prevent="cancelRename"
               @blur="finishRename(ws.id)"
             />
             <button
@@ -477,7 +523,66 @@ const closeWindow = async () => {
     </div>
 
     <!-- Right Controls -->
-    <div class="flex items-center gap-1.5 flex-shrink-0" data-tauri-drag-region>
+    <div class="flex items-center gap-1.5 flex-shrink-0">
+      <!-- Viewport Mode Switcher (Terminal-first: Terminal | Split | Editor) -->
+      <div
+        v-if="openFiles.length > 0"
+        data-no-drag
+        role="group"
+        aria-label="Mode tampilan terminal dan editor"
+        class="flex items-center h-7 p-0.5 rounded bg-[#0d0e14] border border-border/60 gap-0.5 mr-0.5"
+      >
+        <UiTooltip text="Terminal Penuh" side="bottom">
+          <button
+            type="button"
+            aria-label="Terminal penuh"
+            :aria-pressed="viewportMode === 'terminal-full'"
+            :class="[
+              'h-6 w-6 inline-flex items-center justify-center rounded-sm transition-colors cursor-pointer',
+              viewportMode === 'terminal-full'
+                ? 'bg-primary/20 text-primary shadow-sm'
+                : 'text-muted-foreground hover:text-foreground hover:bg-[#1c1d2b]'
+            ]"
+            @click="setViewportMode('terminal-full')"
+          >
+            <TerminalSquare class="w-3.5 h-3.5" />
+          </button>
+        </UiTooltip>
+        <UiTooltip :text="splitOrientation === 'horizontal' ? 'Split Kiri/Kanan' : 'Split Atas/Bawah'" side="bottom">
+          <button
+            type="button"
+            aria-label="Split terminal dan editor"
+            :aria-pressed="viewportMode === 'split'"
+            :class="[
+              'h-6 w-6 inline-flex items-center justify-center rounded-sm transition-colors cursor-pointer',
+              viewportMode === 'split'
+                ? 'bg-primary/20 text-primary shadow-sm'
+                : 'text-muted-foreground hover:text-foreground hover:bg-[#1c1d2b]'
+            ]"
+            @click="setViewportMode('split')"
+          >
+            <Rows2 v-if="splitOrientation === 'vertical'" class="w-3.5 h-3.5" />
+            <Columns2 v-else class="w-3.5 h-3.5" />
+          </button>
+        </UiTooltip>
+        <UiTooltip text="Editor Penuh" side="bottom">
+          <button
+            type="button"
+            aria-label="Editor penuh"
+            :aria-pressed="viewportMode === 'editor-full'"
+            :class="[
+              'h-6 w-6 inline-flex items-center justify-center rounded-sm transition-colors cursor-pointer',
+              viewportMode === 'editor-full'
+                ? 'bg-primary/20 text-primary shadow-sm'
+                : 'text-muted-foreground hover:text-foreground hover:bg-[#1c1d2b]'
+            ]"
+            @click="setViewportMode('editor-full')"
+          >
+            <FileCode2 class="w-3.5 h-3.5" />
+          </button>
+        </UiTooltip>
+      </div>
+
       <!-- Command Palette Launcher -->
       <UiTooltip text="Buka Command Palette (Ctrl+K)" side="bottom">
         <UiButton

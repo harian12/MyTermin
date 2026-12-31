@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, computed, onBeforeUnmount } from 'vue'
+import { ref, watch, computed, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import {
   GitBranch,
   GitCommit,
@@ -15,11 +15,15 @@ import {
   Undo2,
   AlertTriangle
 } from 'lucide-vue-next'
+import { invoke } from '@tauri-apps/api/core'
 import { useGitGraph } from '~/composables/useGitGraph'
+import { useGitExtras } from '~/composables/useGitExtras'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
-import MonacoDiffEditor from './MonacoDiffEditor.vue'
+import { useModalStack } from '~/composables/useModalStack'
+
+const MonacoDiffEditor = defineAsyncComponent(() => import('./MonacoDiffEditor.vue'))
 
 interface Props {
   open: boolean
@@ -36,11 +40,13 @@ const {
   isLoading,
   isDetailsLoading,
   errorMsg,
+  detailError,
   maxLanes,
   activeDiffFile,
   fileDiff,
   isFileDiffLoading,
   fileDiffError,
+  cancelPending,
   clearSelection,
   clearFileDiff,
   loadCommitFileDiff,
@@ -51,9 +57,14 @@ const {
   resetToCommit
 } = useGitGraph()
 
-const { gitBranch, refreshGitStatus } = useProjectExplorer()
+const { gitBranch, refreshGitStatus, fetchBranches } = useProjectExplorer()
+const { refreshAheadBehind } = useGitExtras()
 const { activeWorkstation, activeTerminal } = useWorkspaceStore()
-const { showAppConfirm, showAppAlert } = useAppDialog()
+const { showAppConfirm, showAppAlert, dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
+
+const MODAL_ID = 'git-graph-modal'
+const ROLLBACK_MODAL_ID = 'git-graph-rollback-modal'
 
 const currentRepoPath = computed(() => {
   return activeWorkstation.value?.folderPath || activeTerminal.value?.cwd || ''
@@ -72,20 +83,77 @@ const laneWidth = 18
 
 const isSearching = computed(() => searchQuery.value.trim().length > 0)
 
+const closeRollbackModal = () => {
+  if (isRollingBack.value) return
+  showRollbackModal.value = false
+  rollbackTarget.value = null
+}
+
+const closeMainModal = () => {
+  if (isRollingBack.value) return
+  emit('update:open', false)
+}
+
+const handleEscapeKey = (e: KeyboardEvent) => {
+  if (!props.open || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing || e.key !== 'Escape') return
+
+  if (showRollbackModal.value && isTopModal(ROLLBACK_MODAL_ID)) {
+    e.preventDefault()
+    e.stopPropagation()
+    closeRollbackModal()
+    return
+  }
+
+  if (isTopModal(MODAL_ID)) {
+    e.preventDefault()
+    e.stopPropagation()
+    closeMainModal()
+  }
+}
+
 watch(
-  () => props.open,
-  (open) => {
-    if (open) {
-      fetchGraph()
+  () => showRollbackModal.value,
+  (isOpen) => {
+    if (isOpen) {
+      pushModal(ROLLBACK_MODAL_ID, closeRollbackModal)
     } else {
-      showRollbackModal.value = false
-      rollbackTarget.value = null
-      clearSelection()
+      removeModal(ROLLBACK_MODAL_ID)
     }
   }
 )
 
+watch(
+  () => props.open,
+  (open) => {
+    if (open) {
+      pushModal(MODAL_ID, closeMainModal)
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleEscapeKey, true)
+      }
+      fetchGraph()
+    } else {
+      removeModal(ROLLBACK_MODAL_ID)
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleEscapeKey, true)
+      }
+      showRollbackModal.value = false
+      rollbackTarget.value = null
+      cancelPending()
+      clearSelection()
+    }
+  },
+  { immediate: true }
+)
+
 onBeforeUnmount(() => {
+  removeModal(ROLLBACK_MODAL_ID)
+  removeModal(MODAL_ID)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleEscapeKey, true)
+  }
+  cancelPending()
   if (copyTimer) clearTimeout(copyTimer)
 })
 
@@ -120,7 +188,6 @@ const scheduleCopyReset = (hash: string) => {
 
 const copyHash = async (hash: string) => {
   try {
-    const { invoke } = await import('@tauri-apps/api/core')
     await invoke('copy_to_clipboard', { text: hash })
     scheduleCopyReset(hash)
   } catch {
@@ -134,6 +201,7 @@ const copyHash = async (hash: string) => {
 }
 
 const handleCheckout = async (target: string) => {
+  const capturedRepo = currentRepoPath.value
   const ok = await showAppConfirm(
     `Apakah Anda yakin ingin checkout ke ${target}? Pastikan tidak ada perubahan yang belum di-commit.`,
     'Checkout Commit/Branch',
@@ -142,9 +210,9 @@ const handleCheckout = async (target: string) => {
   )
   if (!ok) return
 
-  const res = await checkoutCommit(target)
+  const res = await checkoutCommit(target, capturedRepo)
   if (res.success) {
-    await refreshGitStatus()
+    await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
   } else {
     const detail = res.error ? `\n\nDetail: ${res.error}` : ''
     await showAppAlert(`Gagal melakukan checkout commit/branch.${detail}`, 'Git Error')
@@ -152,18 +220,36 @@ const handleCheckout = async (target: string) => {
 }
 
 const openRollbackDialog = (hash: string) => {
+  if (isRollingBack.value) return
   rollbackTarget.value = hash
   showRollbackModal.value = true
 }
 
 const executeRevertSafe = async () => {
   if (!rollbackTarget.value || isRollingBack.value) return
+  const capturedRepo = currentRepoPath.value
+  const targetHash = rollbackTarget.value
+  const isMergeCommit = (selectedCommit.value?.hash === targetHash) && ((selectedCommit.value?.parents?.length || 0) > 1)
+  let mainline: number | undefined
+
+  if (isMergeCommit) {
+    const confirmed = await showAppConfirm(
+      'Commit ini adalah merge commit (memiliki lebih dari 1 parent).\n\nRevert akan menggunakan mainline parent pertama (-m 1). Lanjutkan revert merge commit ini?',
+      'Konfirmasi Revert Merge Commit',
+      'warning',
+      'Ya, Revert (-m 1)'
+    )
+    if (!confirmed) return
+    mainline = 1
+  }
+
   isRollingBack.value = true
   try {
-    const res = await revertCommit(rollbackTarget.value)
+    const res = await revertCommit(targetHash, mainline, capturedRepo)
     if (res.success) {
       showRollbackModal.value = false
-      await refreshGitStatus()
+      rollbackTarget.value = null
+      await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
       await showAppAlert('Rollback aman (Git Revert) berhasil! Commit pembalik baru telah dibuat.', 'Rollback Sukses')
     } else {
       await showAppAlert(`Gagal revert commit: ${res.error}`, 'Rollback Error')
@@ -175,6 +261,8 @@ const executeRevertSafe = async () => {
 
 const executeResetHard = async () => {
   if (!rollbackTarget.value || isRollingBack.value) return
+  const capturedRepo = currentRepoPath.value
+  const targetHash = rollbackTarget.value
   const confirmed = await showAppConfirm(
     'PERINGATAN: Hard Reset akan menghapus seluruh commit dan perubahan file setelah commit ini secara permanen. Yakin lanjutkan?',
     'Konfirmasi Hard Reset',
@@ -185,10 +273,11 @@ const executeResetHard = async () => {
 
   isRollingBack.value = true
   try {
-    const res = await resetToCommit(rollbackTarget.value, 'hard')
+    const res = await resetToCommit(targetHash, 'hard', capturedRepo)
     if (res.success) {
       showRollbackModal.value = false
-      await refreshGitStatus()
+      rollbackTarget.value = null
+      await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
       await showAppAlert('Hard reset berhasil! Repositori telah kembali persis ke commit yang dipilih.', 'Reset Sukses')
     } else {
       await showAppAlert(`Gagal reset ke commit: ${res.error}`, 'Reset Error')
@@ -204,11 +293,10 @@ const executeResetHard = async () => {
     <div
       v-if="open"
       class="fixed inset-0 z-[120] bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 font-sans select-none"
-      @click="emit('update:open', false)"
+      @mousedown.self="closeMainModal"
     >
       <div
         class="bg-[#12131a] border border-border w-full max-w-6xl h-[88vh] rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-100"
-        @click.stop
       >
         <!-- Modal Header -->
         <div class="flex items-center justify-between px-4 py-3 border-b border-border/80 bg-[#161722] flex-shrink-0">
@@ -250,8 +338,9 @@ const executeResetHard = async () => {
 
             <!-- Close Button -->
             <button
-              class="p-1.5 rounded-lg border border-border/80 hover:bg-destructive/20 hover:text-destructive text-muted-foreground transition-colors cursor-pointer ml-1"
-              @click="emit('update:open', false)"
+              :disabled="isRollingBack"
+              class="p-1.5 rounded-lg border border-border/80 hover:bg-destructive/20 hover:text-destructive text-muted-foreground transition-colors cursor-pointer ml-1 disabled:opacity-40 disabled:cursor-not-allowed"
+              @click="closeMainModal"
             >
               <X class="w-4 h-4" />
             </button>
@@ -301,7 +390,7 @@ const executeResetHard = async () => {
                       <path
                         v-for="(route, rIdx) in node.routes"
                         :key="`r-${node.hash}-${rIdx}`"
-                        :d="`M ${node.x} ${node.y} C ${node.x} ${(node.y + route.toY) / 2}, ${16 + route.toLane * laneWidth} ${(node.y + route.toY) / 2}, ${16 + route.toLane * laneWidth} ${route.toY}`"
+                        :d="route.d"
                         fill="none"
                         :stroke="route.color"
                         stroke-width="2"
@@ -313,7 +402,7 @@ const executeResetHard = async () => {
 
                     <!-- Commit Nodes (Circles) -->
                     <g v-for="node in visualNodes" :key="`node-${node.hash}`">
-                      <!-- Outer Glow for Selected -->
+                      <!-- Outer Ring for Selected -->
                       <circle
                         v-if="selectedCommit?.hash === node.hash"
                         :cx="node.x"
@@ -321,8 +410,8 @@ const executeResetHard = async () => {
                         r="6"
                         fill="none"
                         :stroke="node.color"
-                        stroke-width="3"
-                        class="animate-pulse"
+                        stroke-width="2.5"
+                        opacity="0.7"
                       />
                       <!-- Main Circle Node -->
                       <circle
@@ -446,6 +535,11 @@ const executeResetHard = async () => {
               <div v-if="isDetailsLoading" class="flex flex-col items-center justify-center h-36 text-muted-foreground gap-2">
                 <RotateCcw class="w-5 h-5 animate-spin text-primary" />
                 <span class="text-xs">Memuat detail commit...</span>
+              </div>
+
+              <div v-else-if="detailError" class="p-3 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300 text-xs flex flex-col items-center gap-2 text-center">
+                <AlertTriangle class="w-5 h-5 text-rose-400" />
+                <span>Gagal memuat detail commit: {{ detailError }}</span>
               </div>
 
               <template v-else-if="selectedCommit">
@@ -618,119 +712,120 @@ const executeResetHard = async () => {
           </div>
 
           <div class="flex-1 min-h-0 relative">
-            <div v-if="isFileDiffLoading" class="absolute inset-0 flex flex-col items-center justify-center gap-2 text-muted-foreground bg-[#0d0e14]">
+            <MonacoDiffEditor
+              v-show="!fileDiffError && !fileDiff?.is_binary"
+              :original-value="fileDiff?.original || ''"
+              :modified-value="fileDiff?.modified || ''"
+              :filename="activeDiffFile.path"
+              :render-side-by-side="diffSideBySide"
+              readonly
+              class="w-full h-full"
+            />
+
+            <div v-if="isFileDiffLoading" class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 text-muted-foreground bg-[#0d0e14]/85 backdrop-blur-xs">
               <RotateCcw class="w-5 h-5 animate-spin text-primary" />
               <span class="text-xs">Memuat diff file...</span>
             </div>
 
-            <div v-else-if="fileDiffError" class="absolute inset-0 flex flex-col items-center justify-center gap-2 text-muted-foreground bg-[#0d0e14] px-4 text-center">
+            <div v-else-if="fileDiffError" class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 text-muted-foreground bg-[#0d0e14] px-4 text-center">
               <AlertTriangle class="w-5 h-5 text-amber-400" />
               <span class="text-xs">Gagal memuat diff: {{ fileDiffError }}</span>
             </div>
 
-            <div v-else-if="fileDiff?.is_binary" class="absolute inset-0 flex flex-col items-center justify-center gap-2 text-muted-foreground bg-[#0d0e14]">
+            <div v-else-if="fileDiff?.is_binary" class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 text-muted-foreground bg-[#0d0e14]">
               <AlertTriangle class="w-5 h-5 text-amber-400" />
               <span class="text-xs">File binary tidak dapat ditampilkan sebagai diff teks.</span>
             </div>
-
-            <MonacoDiffEditor
-              v-else-if="fileDiff"
-              :original-value="fileDiff.original"
-              :modified-value="fileDiff.modified"
-              :filename="activeDiffFile.path"
-              :render-side-by-side="diffSideBySide"
-              readonly
-            />
           </div>
         </div>
       </div>
     </div>
 
     <!-- Rollback Confirmation Dialog -->
-    <Teleport to="body">
+    <div
+      v-if="showRollbackModal && selectedCommit"
+      class="fixed inset-0 z-[130] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 font-sans select-none"
+      @mousedown.self="closeRollbackModal"
+    >
       <div
-        v-if="showRollbackModal && selectedCommit"
-        class="fixed inset-0 z-[130] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 font-sans select-none"
-        @click="showRollbackModal = false"
+        class="bg-[#181924] border border-border rounded-xl p-5 w-full max-w-lg shadow-2xl space-y-4 animate-in zoom-in-95 duration-100"
       >
-        <div
-          class="bg-[#181924] border border-border rounded-xl p-5 w-full max-w-lg shadow-2xl space-y-4 animate-in zoom-in-95 duration-100"
-          @click.stop
-        >
-          <div class="flex items-center justify-between border-b border-border/50 pb-3">
-            <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <Undo2 class="w-4 h-4 text-amber-400" />
-              <span>Opsi Rollback Commit</span>
-            </div>
-            <button
-              class="p-1 hover:bg-white/10 rounded-md text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-              @click="showRollbackModal = false"
-            >
-              <X class="w-4 h-4" />
-            </button>
+        <div class="flex items-center justify-between border-b border-border/50 pb-3">
+          <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Undo2 class="w-4 h-4 text-amber-400" />
+            <span>Opsi Rollback Commit</span>
           </div>
+          <button
+            :disabled="isRollingBack"
+            class="p-1 hover:bg-white/10 rounded-md text-muted-foreground hover:text-foreground transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            @click="closeRollbackModal"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
 
-          <!-- Commit Info Preview -->
-          <div class="bg-[#0f1017] p-3 rounded-lg border border-border/60 text-xs font-mono space-y-1">
-            <div class="flex items-center justify-between text-muted-foreground">
-              <span>Target Commit:</span>
-              <span class="text-primary font-bold">{{ selectedCommit.short_hash }}</span>
+        <!-- Commit Info Preview -->
+        <div class="bg-[#0f1017] p-3 rounded-lg border border-border/60 text-xs font-mono space-y-1">
+          <div class="flex items-center justify-between text-muted-foreground">
+            <span>Target Commit:</span>
+            <span class="text-primary font-bold">{{ selectedCommit.short_hash }}</span>
+          </div>
+          <p class="text-foreground truncate font-sans font-medium pt-1">
+            "{{ selectedCommit.subject }}"
+          </p>
+        </div>
+
+        <!-- Strategy Options -->
+        <div class="space-y-2.5 text-xs">
+          <!-- Option 1: Revert Safe (Recommended) -->
+          <button
+            :disabled="isRollingBack"
+            class="w-full text-left p-3 rounded-lg bg-[#14151f] hover:bg-[#1e202f] border border-border/80 hover:border-primary/50 transition-all cursor-pointer group disabled:opacity-50 disabled:cursor-not-allowed"
+            @click="executeRevertSafe"
+          >
+            <div class="flex items-center justify-between font-semibold text-foreground group-hover:text-primary">
+              <span class="flex items-center gap-1.5">
+                <Check class="w-4 h-4 text-emerald-400" />
+                1. Revert Commit (Aman & Direkomendasikan)
+              </span>
+              <span class="text-[10px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.2 rounded">Safe</span>
             </div>
-            <p class="text-foreground truncate font-sans font-medium pt-1">
-              "{{ selectedCommit.subject }}"
+            <p class="text-muted-foreground text-[11px] mt-1">
+              Membuat commit baru yang membalikkan (undo) seluruh perubahan commit ini tanpa menghapus riwayat log Git.
+              <span v-if="selectedCommit.parents.length > 1" class="text-amber-300"> (Merge commit: menggunakan mainline -m 1)</span>
             </p>
-          </div>
+          </button>
 
-          <!-- Strategy Options -->
-          <div class="space-y-2.5 text-xs">
-            <!-- Option 1: Revert Safe (Recommended) -->
-            <button
-              :disabled="isRollingBack"
-              class="w-full text-left p-3 rounded-lg bg-[#14151f] hover:bg-[#1e202f] border border-border/80 hover:border-primary/50 transition-all cursor-pointer group"
-              @click="executeRevertSafe"
-            >
-              <div class="flex items-center justify-between font-semibold text-foreground group-hover:text-primary">
-                <span class="flex items-center gap-1.5">
-                  <Check class="w-4 h-4 text-emerald-400" />
-                  1. Revert Commit (Aman & Direkomendasikan)
-                </span>
-                <span class="text-[10px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.2 rounded">Safe</span>
-              </div>
-              <p class="text-muted-foreground text-[11px] mt-1">
-                Membuat commit baru yang membalikkan (undo) seluruh perubahan commit ini tanpa menghapus riwayat log Git.
-              </p>
-            </button>
+          <!-- Option 2: Hard Reset -->
+          <button
+            :disabled="isRollingBack"
+            class="w-full text-left p-3 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 hover:border-rose-500/60 transition-all cursor-pointer group disabled:opacity-50 disabled:cursor-not-allowed"
+            @click="executeResetHard"
+          >
+            <div class="flex items-center justify-between font-semibold text-rose-400">
+              <span class="flex items-center gap-1.5">
+                <AlertTriangle class="w-4 h-4 text-rose-400" />
+                2. Hard Reset ke Titik Ini
+              </span>
+              <span class="text-[10px] bg-rose-500/20 text-rose-300 px-1.5 py-0.2 rounded font-mono">Destructive</span>
+            </div>
+            <p class="text-rose-300/70 text-[11px] mt-1">
+              Membuang seluruh commit dan kode setelah commit ini secara permanen. Gunakan jika commit terbaru benar-benar ingin dihapus total.
+            </p>
+          </button>
+        </div>
 
-            <!-- Option 2: Hard Reset -->
-            <button
-              :disabled="isRollingBack"
-              class="w-full text-left p-3 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 hover:border-rose-500/60 transition-all cursor-pointer group"
-              @click="executeResetHard"
-            >
-              <div class="flex items-center justify-between font-semibold text-rose-400">
-                <span class="flex items-center gap-1.5">
-                  <AlertTriangle class="w-4 h-4 text-rose-400" />
-                  2. Hard Reset ke Titik Ini
-                </span>
-                <span class="text-[10px] bg-rose-500/20 text-rose-300 px-1.5 py-0.2 rounded font-mono">Destructive</span>
-              </div>
-              <p class="text-rose-300/70 text-[11px] mt-1">
-                Membuang seluruh commit dan kode setelah commit ini secara permanen. Gunakan jika commit terbaru benar-benar ingin dihapus total.
-              </p>
-            </button>
-          </div>
-
-          <!-- Footer Actions -->
-          <div class="flex items-center justify-end gap-2 pt-2 border-t border-border/40">
-            <button
-              class="px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors cursor-pointer"
-              @click="showRollbackModal = false"
-            >
-              Batal
-            </button>
-          </div>
+        <!-- Footer Actions -->
+        <div class="flex items-center justify-end gap-2 pt-2 border-t border-border/40">
+          <button
+            :disabled="isRollingBack"
+            class="px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            @click="closeRollbackModal"
+          >
+            {{ isRollingBack ? 'Memproses...' : 'Batal' }}
+          </button>
         </div>
       </div>
-    </Teleport>
+    </div>
   </Teleport>
 </template>

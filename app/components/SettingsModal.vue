@@ -27,7 +27,7 @@ import {
   Eye,
   EyeOff
 } from 'lucide-vue-next'
-import { DEFAULT_KEYBINDINGS, type KeybindingConfig, type ShellOption, type CustomTheme } from '~/types/terminal'
+import { DEFAULT_KEYBINDINGS, type KeybindingConfig, type ShellOption, type CustomTheme, type EnvEntry } from '~/types/terminal'
 import { requestDesktopNotification } from '~/composables/useSettingsStore'
 import { useUpdater } from '~/composables/useUpdater'
 
@@ -65,6 +65,8 @@ const {
 } = useUpdater()
 
 const shells = ref<ShellOption[]>([])
+let shellsLoaded = false
+let settingsConfigSeq = 0
 const themeKeys = computed(() => [...Object.keys(TERMINAL_THEMES), ...(settings.value.customTheme ? ['custom'] : [])])
 
 const tabs: { key: TabKey; label: string; icon: typeof Palette }[] = [
@@ -76,22 +78,69 @@ const tabs: { key: TabKey; label: string; icon: typeof Palette }[] = [
 ]
 
 const activeTab = ref<TabKey>(props.initialTab || 'appearance')
+const customFontValue = ref(settings.value.fontFamily || '')
 
 // Setara env yang belum tercakup .gitignore — peringatan, bukan pemblokiran.
 const exposedSecrets = ref<string[]>([])
+// Local draft copy of envEntries; committed only on explicit Save
+const draftEnvEntries = ref<EnvEntry[]>([])
+
+const syncDraftEnv = () => {
+  draftEnvEntries.value = envEntries.value.map(e => ({ ...e }))
+}
+
+const loadProjectConfigForFolder = async (folder?: string) => {
+  const seq = ++settingsConfigSeq
+  if (!folder || settings.value.useProjectConfig === false) {
+    resetProjectConfig()
+    exposedSecrets.value = []
+    draftEnvEntries.value = []
+    return
+  }
+  await loadConfig(folder)
+  if (seq !== settingsConfigSeq) return
+  syncDraftEnv()
+  const exposed = await checkEnvSecretExposure(folder)
+  if (seq !== settingsConfigSeq) return
+  exposedSecrets.value = exposed
+}
+
+const ensureShellsLoaded = async () => {
+  if (shellsLoaded) return
+  shellsLoaded = true
+  try {
+    shells.value = await getAvailableShells()
+  } catch {
+    shellsLoaded = false
+  }
+}
 
 watch(
   () => props.open,
   async (open) => {
-    if (!open) return
-    if (props.initialTab) activeTab.value = props.initialTab
-    if (activeWorkstation.value?.folderPath && settings.value.useProjectConfig !== false) {
-      await loadConfig(activeWorkstation.value.folderPath)
-      exposedSecrets.value = await checkEnvSecretExposure(activeWorkstation.value.folderPath)
-    } else {
-      resetProjectConfig()
+    if (!open) {
+      settingsConfigSeq++
       exposedSecrets.value = []
+      return
     }
+    if (props.initialTab) activeTab.value = props.initialTab
+    customFontValue.value = settings.value.fontFamily || ''
+    ensureShellsLoaded()
+    fetchCurrentVersion()
+    await loadProjectConfigForFolder(activeWorkstation.value?.folderPath)
+  },
+  { immediate: true }
+)
+
+watch(
+  () => activeWorkstation.value?.folderPath,
+  async (folder) => {
+    exposedSecrets.value = []
+    if (!props.open) {
+      draftEnvEntries.value = []
+      return
+    }
+    await loadProjectConfigForFolder(folder)
   }
 )
 
@@ -167,13 +216,13 @@ const handleToggleNotification = async (enabled: boolean) => {
 const ENV_SECRET_RE = /secret|token|key|password/i
 
 const handleAddEnvRow = () => {
-  envEntries.value = [...envEntries.value, { key: '', value: '', isSecret: false }]
+  draftEnvEntries.value = [...draftEnvEntries.value, { key: '', value: '', isSecret: false }]
 }
 
 const updateEnvKeyAt = (idx: number, newKey: string) => {
-  const entry = envEntries.value[idx]
+  const entry = draftEnvEntries.value[idx]
   if (!entry) return
-  envEntries.value[idx] = {
+  draftEnvEntries.value[idx] = {
     ...entry,
     key: newKey,
     isSecret: ENV_SECRET_RE.test(newKey)
@@ -181,16 +230,16 @@ const updateEnvKeyAt = (idx: number, newKey: string) => {
 }
 
 const updateEnvValueAt = (idx: number, newValue: string) => {
-  const entry = envEntries.value[idx]
+  const entry = draftEnvEntries.value[idx]
   if (!entry) return
-  envEntries.value[idx] = {
+  draftEnvEntries.value[idx] = {
     ...entry,
     value: newValue
   }
 }
 
 const removeEnvRowAt = (idx: number) => {
-  envEntries.value = envEntries.value.filter((_, i) => i !== idx)
+  draftEnvEntries.value = draftEnvEntries.value.filter((_, i) => i !== idx)
 }
 
 const clampNumber = (raw: unknown, min: number, max: number, fallback: number): number => {
@@ -205,7 +254,9 @@ const handleImportEnvFile = async () => {
   const loaded = (await loadEnvFile(root)) || []
   if (!loaded.length) {
     await showAppAlert('Tidak ditemukan .env, .env.local, atau .env.development di folder project.', 'Env File')
+    return
   }
+  draftEnvEntries.value = loaded.map(e => ({ ...e }))
 }
 
 const handleSaveProjectConfig = async () => {
@@ -214,13 +265,20 @@ const handleSaveProjectConfig = async () => {
   if (!config.value) {
     config.value = { env: {}, terminals: [] }
   }
-  config.value.env = envEntries.value.reduce<Record<string, string>>((acc, entry) => {
+  const committed = draftEnvEntries.value.map(e => ({ ...e }))
+  envEntries.value = committed
+  config.value.env = committed.reduce<Record<string, string>>((acc, entry) => {
     if (entry.key.trim()) acc[entry.key.trim()] = entry.value
     return acc
   }, {})
   const saved = await saveConfig(root)
   if (saved) {
     exposedSecrets.value = await checkEnvSecretExposure(root)
+  } else {
+    await showAppAlert(
+      'Gagal menyimpan konfigurasi project (.mytermin/project.json). Periksa izin tulis folder.',
+      'Simpan Config Gagal'
+    )
   }
 }
 
@@ -250,7 +308,7 @@ const handleExportSettings = async () => {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 const importInput = ref<HTMLInputElement | null>(null)
@@ -270,7 +328,8 @@ const validateImportedSettings = (parsed: unknown): string | null => {
     ['editorFontSize', 10, 24],
     ['editorTabSize', 1, 8],
     ['scrollback', 1000, 50000],
-    ['editorAutoSaveDelay', 500, 5000]
+    ['editorAutoSaveDelay', 500, 5000],
+    ['opacity', 0.1, 1]
   ]
   for (const [field, min, max] of numericBounds) {
     if (obj[field] !== undefined) {
@@ -280,6 +339,30 @@ const validateImportedSettings = (parsed: unknown): string | null => {
       if ((obj[field] as number) < min || (obj[field] as number) > max) {
         return `Nilai "${field}" harus berada di antara ${min} dan ${max}.`
       }
+    }
+  }
+
+  const enumChecks: [string, string[]][] = [
+    ['cursorStyle', ['block', 'underline', 'bar']],
+    ['editorAutoSave', ['off', 'afterDelay', 'onFocusChange']],
+    ['editorRenderWhitespace', ['none', 'boundary', 'selection', 'all']]
+  ]
+  for (const [field, allowed] of enumChecks) {
+    if (obj[field] !== undefined && (typeof obj[field] !== 'string' || !allowed.includes(obj[field] as string))) {
+      return `Nilai "${field}" tidak valid.`
+    }
+  }
+
+  const strFields = ['fontFamily', 'theme', 'defaultShell', 'aiTool', 'aiCommand', 'githubToken', 'gitlabToken']
+  for (const field of strFields) {
+    if (obj[field] !== undefined && typeof obj[field] !== 'string') {
+      return `Nilai "${field}" harus berupa teks.`
+    }
+  }
+
+  if (obj.startupPresetIds !== undefined) {
+    if (!Array.isArray(obj.startupPresetIds) || obj.startupPresetIds.some(id => typeof id !== 'string')) {
+      return 'Nilai "startupPresetIds" harus berupa array teks.'
     }
   }
 
@@ -306,12 +389,36 @@ const validateImportedSettings = (parsed: unknown): string | null => {
     }
   }
 
-  if (obj.quickCommands !== undefined && !Array.isArray(obj.quickCommands)) {
-    return 'Nilai "quickCommands" harus berupa array.'
+  if (obj.quickCommands !== undefined) {
+    if (!Array.isArray(obj.quickCommands)) {
+      return 'Nilai "quickCommands" harus berupa array.'
+    }
+    for (const q of obj.quickCommands) {
+      if (!q || typeof q !== 'object' || typeof (q as any).id !== 'string' || typeof (q as any).label !== 'string' || typeof (q as any).command !== 'string') {
+        return 'Item pada "quickCommands" tidak valid.'
+      }
+    }
   }
 
-  if (obj.notificationRules !== undefined && !Array.isArray(obj.notificationRules)) {
-    return 'Nilai "notificationRules" harus berupa array.'
+  if (obj.notificationRules !== undefined) {
+    if (!Array.isArray(obj.notificationRules)) {
+      return 'Nilai "notificationRules" harus berupa array.'
+    }
+    const validKinds = ['keyword', 'regex', 'exit-code', 'terminal-name', 'duration']
+    for (const r of obj.notificationRules) {
+      if (
+        !r || typeof r !== 'object' ||
+        typeof (r as any).id !== 'string' ||
+        typeof (r as any).label !== 'string' ||
+        !validKinds.includes((r as any).kind) ||
+        typeof (r as any).pattern !== 'string' ||
+        typeof (r as any).enabled !== 'boolean' ||
+        typeof (r as any).notifyOnSuccess !== 'boolean' ||
+        typeof (r as any).cooldownSec !== 'number' || !Number.isFinite((r as any).cooldownSec)
+      ) {
+        return 'Item pada "notificationRules" tidak valid.'
+      }
+    }
   }
 
   if (obj.customTheme !== undefined && obj.customTheme !== null) {
@@ -369,8 +476,6 @@ const selectedFontPreset = computed(() => {
   return found ? found.value : 'custom'
 })
 
-const customFontValue = ref(settings.value.fontFamily || '')
-
 const onFontPresetChange = (val: string) => {
   if (val === 'custom') {
     updateSettings({ fontFamily: customFontValue.value || 'Cascadia Code, monospace' })
@@ -382,11 +487,6 @@ const onFontPresetChange = (val: string) => {
 const scrollback = computed({
   get: () => settings.value.scrollback || 5000,
   set: (val: number) => updateSettings({ scrollback: Math.max(1000, Math.min(50000, val || 5000)) })
-})
-
-onMounted(async () => {
-  shells.value = await getAvailableShells()
-  fetchCurrentVersion()
 })
 </script>
 
@@ -811,6 +911,17 @@ onMounted(async () => {
                 <span>s cooldown</span>
               </label>
             </div>
+
+            <div
+              v-if="rule.kind === 'keyword' || rule.kind === 'regex'"
+              class="mt-2 flex items-center justify-between gap-2 text-[10px] text-muted-foreground"
+            >
+              <span>Tetap kirim notifikasi saat command selesai dengan exit code 0</span>
+              <UiSwitch
+                :model-value="rule.notifyOnSuccess === true"
+                @update:model-value="updateNotificationRule(rule.id, { notifyOnSuccess: $event })"
+              />
+            </div>
           </div>
         </UiSettingsGroup>
 
@@ -840,7 +951,7 @@ onMounted(async () => {
                   variant="ghost"
                   size="sm"
                   class="h-7 shrink-0 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                  @click="loadConfig(activeWorkstation.folderPath)"
+                  @click="loadProjectConfigForFolder(activeWorkstation.folderPath)"
                 >
                   <RotateCcw class="h-3 w-3" />
                 </UiButton>
@@ -891,11 +1002,11 @@ onMounted(async () => {
               </span>
             </p>
 
-            <div v-if="envEntries.length === 0" class="rounded-md border border-dashed border-border/60 px-2 py-3 text-center text-[10px] text-muted-foreground">
+            <div v-if="draftEnvEntries.length === 0" class="rounded-md border border-dashed border-border/60 px-2 py-3 text-center text-[10px] text-muted-foreground">
               Belum ada env variable.
             </div>
 
-            <div v-for="(entry, idx) in envEntries" :key="idx" class="flex items-center gap-1.5 pb-1">
+            <div v-for="(entry, idx) in draftEnvEntries" :key="idx" class="flex items-center gap-1.5 pb-1">
               <UiInput
                 :model-value="entry.key"
                 class="h-7 w-40 shrink-0 font-mono text-[11px]"

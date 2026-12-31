@@ -2,6 +2,23 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { ShellOption, PtyStats } from '~/types/terminal'
 
+export const MAX_TEMP_FILE_BYTES = 50 * 1024 * 1024 // 50 MB cap to prevent OOM freeze
+
+const isAllowedExternalUrl = (rawUrl: string): boolean => {
+  const trimmed = (rawUrl || '').trim()
+  if (!trimmed || /[\x00-\x1F\x7F]/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:'
+  } catch {
+    return false
+  }
+}
+
+const sanitizeHeaderFilename = (filename: string): string => {
+  return encodeURIComponent(filename || 'file.bin')
+}
+
 export const useTauriPty = () => {
   const isTauri = computed(() => {
     return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -79,8 +96,12 @@ export const useTauriPty = () => {
     }
     try {
       await invoke('write_pty', { id, data })
-    } catch (_) {
-      // Ignore: pipe closed or session ended
+    } catch (e) {
+      const msg = String(e || '')
+      if (msg.toLowerCase().includes('penuh') || msg.toLowerCase().includes('full')) {
+        console.warn('PTY input buffer full:', msg)
+      }
+      // Otherwise ignore: pipe closed or session ended
     }
   }
 
@@ -119,17 +140,20 @@ export const useTauriPty = () => {
     })
   }
 
-  const MAX_TEMP_FILE_BYTES = 50 * 1024 * 1024 // 50 MB cap to prevent OOM freeze
-
   const saveTempImage = async (bytes: number[] | Uint8Array, ext = 'png'): Promise<string> => {
     if (!isTauri.value) return ''
-    if (bytes.length > MAX_TEMP_FILE_BYTES) {
-      console.error(`Temp image exceeds ${MAX_TEMP_FILE_BYTES} bytes limit (${bytes.length})`)
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+    if (raw.byteLength > MAX_TEMP_FILE_BYTES) {
+      console.error(`Temp image exceeds ${MAX_TEMP_FILE_BYTES} bytes limit (${raw.byteLength})`)
       return ''
     }
     try {
-      const byteArray = Array.isArray(bytes) ? bytes : Array.from(bytes)
-      return await invoke<string>('save_temp_image', { bytes: byteArray, ext })
+      return await invoke<string>('save_temp_file_raw', raw, {
+        headers: {
+          'x-filename': sanitizeHeaderFilename(ext || 'png'),
+          'x-is-image': '1'
+        }
+      })
     } catch (e) {
       console.error('Failed to save temp clipboard image:', e)
       return ''
@@ -138,13 +162,18 @@ export const useTauriPty = () => {
 
   const saveTempFile = async (bytes: number[] | Uint8Array, filename: string): Promise<string> => {
     if (!isTauri.value) return ''
-    if (bytes.length > MAX_TEMP_FILE_BYTES) {
-      console.error(`Temp file exceeds ${MAX_TEMP_FILE_BYTES} bytes limit (${bytes.length})`)
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+    if (raw.byteLength > MAX_TEMP_FILE_BYTES) {
+      console.error(`Temp file exceeds ${MAX_TEMP_FILE_BYTES} bytes limit (${raw.byteLength})`)
       return ''
     }
     try {
-      const byteArray = Array.isArray(bytes) ? bytes : Array.from(bytes)
-      return await invoke<string>('save_temp_file', { bytes: byteArray, filename })
+      return await invoke<string>('save_temp_file_raw', raw, {
+        headers: {
+          'x-filename': sanitizeHeaderFilename(filename || 'file.bin'),
+          'x-is-image': '0'
+        }
+      })
     } catch (e) {
       console.error('Failed to save temp file:', e)
       return ''
@@ -189,12 +218,17 @@ export const useTauriPty = () => {
   }
 
   const openUrl = async (url: string) => {
+    if (!isAllowedExternalUrl(url)) {
+      console.warn('Blocked disallowed external URL:', url)
+      return
+    }
+    const trimmed = url.trim()
     if (!isTauri.value) {
-      window.open(url, '_blank', 'noopener,noreferrer')
+      window.open(trimmed, '_blank', 'noopener,noreferrer')
       return
     }
     try {
-      await invoke('open_url', { url })
+      await invoke('open_url', { url: trimmed })
     } catch (e) {
       console.error('Failed to open url:', e)
     }

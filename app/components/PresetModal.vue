@@ -26,6 +26,7 @@ import {
 import type { WorkspacePreset, LayoutType, PresetWorkstationConfig } from '~/types/terminal'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
 
 interface Props {
   open: boolean
@@ -39,9 +40,7 @@ const emit = defineEmits<{
 const {
   presets,
   workstations,
-  terminals,
   activeWorkstation,
-  currentLayout,
   applyPreset,
   saveCustomPreset,
   updatePreset,
@@ -50,38 +49,70 @@ const {
 
 const { pickFolder } = useProjectExplorer()
 const { showAppAlert, showAppConfirm, dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
+
+const MODAL_ID = 'preset-modal'
+let nextCardUid = 0
+
+const showCreateForm = ref(false)
+const presetName = ref('')
+const presetDesc = ref('')
+const selectedIcon = ref('sparkles')
+
+const hasUnsavedForm = computed(() => showCreateForm.value || !!editingPresetId.value)
+
+const requestClose = async () => {
+  if (hasUnsavedForm.value) {
+    const confirmed = await showAppConfirm(
+      'Perubahan pada form preset belum disimpan. Yakin ingin menutup dan membuang perubahan?',
+      'Buang Perubahan Preset',
+      'warning',
+      'Buang & Tutup',
+      'Kembali'
+    )
+    if (!confirmed) return
+    showCreateForm.value = false
+    handleCancelEdit()
+  }
+  emit('update:open', false)
+}
 
 const handleEscapeKey = (e: KeyboardEvent) => {
-  if (!props.open || appDialog.value.isOpen) return
+  if (!props.open || !isTopModal(MODAL_ID) || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing) return
   if (e.key === 'Escape') {
     e.preventDefault()
-    emit('update:open', false)
+    e.stopPropagation()
+    void requestClose()
   }
 }
 
 watch(
   () => props.open,
   (isOpen) => {
-    if (typeof window === 'undefined') return
     if (isOpen) {
-      window.addEventListener('keydown', handleEscapeKey)
+      pushModal(MODAL_ID, () => {
+        void requestClose()
+      })
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleEscapeKey, true)
+      }
     } else {
-      window.removeEventListener('keydown', handleEscapeKey)
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleEscapeKey, true)
+      }
     }
   },
   { immediate: true }
 )
 
 onBeforeUnmount(() => {
+  removeModal(MODAL_ID)
   if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleEscapeKey)
+    window.removeEventListener('keydown', handleEscapeKey, true)
   }
 })
-
-const showCreateForm = ref(false)
-const presetName = ref('')
-const presetDesc = ref('')
-const selectedIcon = ref('sparkles')
 
 // Dynamic Workstation Cards Builder State
 interface WorkstationFormItem {
@@ -120,7 +151,7 @@ const getIconComponent = (iconId: string) => {
 
 const loadActiveWorkstationsIntoCards = () => {
   workstationCards.value = workstations.value.map((ws, idx) => ({
-    id: `card-${Date.now()}-${idx + 1}`,
+    id: `card-${Date.now()}-${++nextCardUid}`,
     name: ws.name || `Workstation ${idx + 1}`,
     folderPath: ws.folderPath || '',
     layout: ws.layout || 'grid-2x2',
@@ -148,7 +179,7 @@ watch(() => showCreateForm.value, (open) => {
 const addBlankWorkstationCard = () => {
   const num = workstationCards.value.length + 1
   workstationCards.value.push({
-    id: `card-${Date.now()}-${num}`,
+    id: `card-${Date.now()}-${++nextCardUid}`,
     name: `Workstation ${num}`,
     folderPath: '',
     layout: 'grid-2x2',
@@ -156,6 +187,33 @@ const addBlankWorkstationCard = () => {
       { title: 'Terminal 1', command: '', cwd: '' }
     ]
   })
+}
+
+const addEditWorkstationCard = () => {
+  if (!editForm.value) return
+  const num = editForm.value.workstations.length + 1
+  editForm.value.workstations.push({
+    id: `edit-card-${Date.now()}-${++nextCardUid}`,
+    name: `Workstation ${num}`,
+    folderPath: '',
+    layout: 'grid-2x2',
+    terminals: [{ title: 'Terminal 1', command: '', cwd: '' }]
+  })
+}
+
+const updateCardFolderPath = (card: WorkstationFormItem, nextPath: string) => {
+  const prevPath = card.folderPath
+  card.folderPath = nextPath
+  for (const t of card.terminals) {
+    if (!t.cwd || t.cwd === prevPath) {
+      t.cwd = nextPath
+    }
+  }
+}
+
+const onCardFolderInput = (card: WorkstationFormItem, event: Event) => {
+  const target = event.target as HTMLInputElement
+  updateCardFolderPath(card, target.value)
 }
 
 const removeWorkstationCard = (idx: number) => {
@@ -182,7 +240,7 @@ const removeTerminalFromCard = (card: WorkstationFormItem, tIdx: number) => {
 const handlePickFolderForCard = async (card: WorkstationFormItem) => {
   const folder = await pickFolder()
   if (folder) {
-    card.folderPath = folder
+    updateCardFolderPath(card, folder)
     if (!card.name || card.name.startsWith('Workstation')) {
       card.name = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || card.name
     }
@@ -222,23 +280,42 @@ const handleSelectPreset = async (preset: WorkspacePreset, asNewWorkstation = tr
     )
     if (!confirmed) return
   }
-  applyPreset(preset, asNewWorkstation)
+  await applyPreset(preset, asNewWorkstation)
   emit('update:open', false)
+}
+
+const sanitizeCardForSave = (w: WorkstationFormItem) => {
+  const folderPath = w.folderPath.trim()
+  return {
+    id: w.id,
+    name: w.name.trim() || 'Workstation',
+    folderPath,
+    layout: w.layout,
+    terminals: w.terminals.map((t, idx) => ({
+      title: t.title.trim() || `Terminal ${idx + 1}`,
+      command: t.command.trim(),
+      shell: t.shell,
+      cwd: (t.cwd || '').trim() || folderPath
+    }))
+  }
 }
 
 const handleCreatePreset = () => {
   if (!presetName.value.trim() || workstationCards.value.length === 0) return
 
   saveCustomPreset(
-    presetName.value,
-    presetDesc.value,
+    presetName.value.trim(),
+    presetDesc.value.trim(),
     selectedIcon.value,
-    workstationCards.value.map(w => ({
-      name: w.name,
-      folderPath: w.folderPath,
-      layout: w.layout,
-      terminals: w.terminals
-    }))
+    workstationCards.value.map(w => {
+      const clean = sanitizeCardForSave(w)
+      return {
+        name: clean.name,
+        folderPath: clean.folderPath,
+        layout: clean.layout,
+        terminals: clean.terminals
+      }
+    })
   )
 
   presetName.value = ''
@@ -298,7 +375,8 @@ const handleCancelEdit = () => {
 const handleSaveEdit = () => {
   if (!editForm.value || !editForm.value.name.trim() || editForm.value.workstations.length === 0) return
 
-  const firstWs = editForm.value.workstations[0]
+  const cleanWorkstations = editForm.value.workstations.map(sanitizeCardForSave)
+  const firstWs = cleanWorkstations[0]
   if (!firstWs) return
   updatePreset({
     id: editForm.value.id,
@@ -307,13 +385,7 @@ const handleSaveEdit = () => {
     icon: editForm.value.icon,
     layout: firstWs.layout,
     folderPath: firstWs.folderPath,
-    workstations: editForm.value.workstations.map(w => ({
-      id: w.id,
-      name: w.name,
-      folderPath: w.folderPath,
-      layout: w.layout,
-      terminals: w.terminals
-    })),
+    workstations: cleanWorkstations,
     terminals: firstWs.terminals
   })
   handleCancelEdit()
@@ -336,11 +408,10 @@ const handleDelete = async (e: MouseEvent, presetId: string) => {
     <div
       v-if="open"
       class="fixed inset-0 z-[100] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
-      @click="emit('update:open', false)"
+      @mousedown.self="requestClose"
     >
       <div
         class="bg-[#12131a] border border-border w-full max-w-4xl rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] animate-in zoom-in-95 duration-100"
-        @click.stop
       >
         <!-- Modal Header -->
         <div class="flex items-center justify-between px-5 py-3.5 border-b border-border bg-[#181924]">
@@ -366,7 +437,7 @@ const handleDelete = async (e: MouseEvent, presetId: string) => {
 
             <button
               class="p-1.5 hover:bg-white/10 rounded-lg text-muted-foreground hover:text-foreground transition-colors"
-              @click="emit('update:open', false)"
+              @click="requestClose"
             >
               <X class="w-4 h-4" />
             </button>
@@ -490,10 +561,11 @@ const handleDelete = async (e: MouseEvent, presetId: string) => {
                   <div class="flex items-center gap-1.5">
                     <label class="text-[10px] text-muted-foreground font-mono w-20 flex-shrink-0">Project Path:</label>
                     <input
-                      v-model="card.folderPath"
+                      :value="card.folderPath"
                       type="text"
                       placeholder="Direktori project (contoh: D:\Projects\Frontend)..."
                       class="flex-1 bg-[#161722] border border-border/60 rounded-lg px-2.5 py-1 text-xs text-foreground font-mono outline-none focus:border-primary"
+                      @input="onCardFolderInput(card, $event)"
                     />
                     <UiTooltip text="Pilih Folder" side="bottom" class="flex-shrink-0">
                       <button
@@ -618,13 +690,7 @@ const handleDelete = async (e: MouseEvent, presetId: string) => {
 
                 <button
                   class="flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-semibold transition-colors"
-                  @click="editForm.workstations.push({
-                    id: `edit-card-${Date.now()}`,
-                    name: `Workstation ${editForm.workstations.length + 1}`,
-                    folderPath: '',
-                    layout: 'grid-2x2',
-                    terminals: [{ title: 'Terminal 1', command: '', cwd: '' }]
-                  })"
+                  @click="addEditWorkstationCard"
                 >
                   <Plus class="w-3.5 h-3.5" />
                   <span>Tambah Workstation</span>
@@ -676,10 +742,11 @@ const handleDelete = async (e: MouseEvent, presetId: string) => {
                   <div class="flex items-center gap-1.5">
                     <label class="text-[10px] text-muted-foreground font-mono w-20 flex-shrink-0">Project Path:</label>
                     <input
-                      v-model="card.folderPath"
+                      :value="card.folderPath"
                       type="text"
                       placeholder="Direktori project..."
                       class="flex-1 bg-[#161722] border border-border/60 rounded-lg px-2.5 py-1 text-xs text-foreground font-mono outline-none focus:border-amber-400"
+                      @input="onCardFolderInput(card, $event)"
                     />
                     <UiTooltip text="Pilih Folder" side="bottom" class="flex-shrink-0">
                       <button
@@ -776,7 +843,7 @@ const handleDelete = async (e: MouseEvent, presetId: string) => {
             </button>
           </div>
 
-          <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div v-else-if="!showCreateForm && !editingPresetId" class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <div
               v-for="preset in presets"
               :key="preset.id"

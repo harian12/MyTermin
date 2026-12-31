@@ -16,6 +16,7 @@ const currentAppVersion = ref('0.2.30');
 const newVersion = ref('');
 const releaseNotes = ref('');
 let relaunchTimer: ReturnType<typeof setTimeout> | null = null;
+let checkInFlight = false;
 
 const closeRawUpdate = async (target: Update | null) => {
   if (!target) return;
@@ -42,10 +43,50 @@ export function useUpdater() {
     }
   };
 
+  const cancelRelaunch = () => {
+    if (relaunchTimer) {
+      clearTimeout(relaunchTimer);
+      relaunchTimer = null;
+      if (status.value === 'downloaded') {
+        statusMessage.value = 'Pembaruan sudah diunduh. Klik "Restart Sekarang" untuk memasang.';
+      }
+    }
+  };
+
+  const flushSessionsBeforeRelaunch = () => {
+    try {
+      const { saveSession } = useWorkspaceStore();
+      const { saveEditorSession } = useEditorStore();
+      const { flushHistorySave } = useCommandHistory();
+      const { flushSettingsSave } = useSettingsStore();
+      saveSession(false, true);
+      saveEditorSession(true);
+      flushHistorySave();
+      flushSettingsSave();
+    } catch {
+      // Best-effort session flush before relaunch
+    }
+  };
+
+  const performRelaunch = async () => {
+    flushSessionsBeforeRelaunch();
+    try {
+      await relaunch();
+    } catch (relaunchErr: any) {
+      console.error('Gagal relaunch via plugin-process:', relaunchErr);
+      const detail = typeof relaunchErr === 'string'
+        ? relaunchErr
+        : (relaunchErr?.message || 'Silakan tutup dan buka ulang aplikasi secara manual.');
+      status.value = 'error';
+      statusMessage.value = `Gagal memulai ulang otomatis: ${detail}`;
+    }
+  };
+
   const checkForUpdates = async (silent = false) => {
-    if (status.value === 'downloading' || status.value === 'downloaded') {
+    if (checkInFlight || status.value === 'checking' || status.value === 'downloading' || status.value === 'downloaded') {
       return status.value === 'downloaded';
     }
+    checkInFlight = true;
     try {
       await fetchCurrentVersion();
       if (!silent) {
@@ -55,9 +96,9 @@ export function useUpdater() {
 
       const update = await check();
 
-      if ((status.value as UpdateStatus) === 'downloading') {
+      if ((status.value as UpdateStatus) === 'downloading' || (status.value as UpdateStatus) === 'downloaded') {
         await closeRawUpdate(update);
-        return false;
+        return (status.value as UpdateStatus) === 'downloaded';
       }
 
       if (update?.available) {
@@ -92,12 +133,23 @@ export function useUpdater() {
         : (err?.message || (err ? JSON.stringify(err) : 'Gagal terhubung ke server update'));
       statusMessage.value = `Gagal memeriksa: ${detail}`;
       return false;
+    } finally {
+      checkInFlight = false;
     }
   };
 
   const downloadAndInstall = async () => {
+    if (status.value === 'downloading') return;
+    if (status.value === 'downloaded') {
+      if (relaunchTimer) {
+        clearTimeout(relaunchTimer);
+        relaunchTimer = null;
+      }
+      await performRelaunch();
+      return;
+    }
     const update = rawUpdate.value;
-    if (!update || status.value === 'downloading') return;
+    if (!update) return;
 
     try {
       status.value = 'downloading';
@@ -133,28 +185,12 @@ export function useUpdater() {
       status.value = 'downloaded';
       statusMessage.value = 'Pembaruan selesai diunduh. Memulai ulang aplikasi...';
 
-      try {
-        const { saveSession } = useWorkspaceStore();
-        const { saveEditorSession } = useEditorStore();
-        saveSession(false, true);
-        saveEditorSession();
-      } catch {
-        // Best-effort session flush before relaunch
-      }
+      flushSessionsBeforeRelaunch();
 
       if (relaunchTimer) clearTimeout(relaunchTimer);
       relaunchTimer = setTimeout(async () => {
         relaunchTimer = null;
-        try {
-          await relaunch();
-        } catch (relaunchErr: any) {
-          console.error('Gagal relaunch via plugin-process:', relaunchErr);
-          const detail = typeof relaunchErr === 'string'
-            ? relaunchErr
-            : (relaunchErr?.message || 'Silakan tutup dan buka ulang aplikasi secara manual.');
-          status.value = 'error';
-          statusMessage.value = `Gagal memulai ulang otomatis: ${detail}`;
-        }
+        await performRelaunch();
       }, 1000);
     } catch (err: any) {
       console.error('Gagal mendownload pembaruan:', err);
@@ -179,5 +215,6 @@ export function useUpdater() {
     fetchCurrentVersion,
     checkForUpdates,
     downloadAndInstall,
+    cancelRelaunch,
   };
 }

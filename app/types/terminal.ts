@@ -50,6 +50,7 @@ export interface PresetWorkstationConfig {
   name: string
   folderPath?: string
   layout: LayoutType
+  terminalSplitPercent?: number
   terminals: {
     title: string
     command?: string
@@ -63,6 +64,9 @@ export interface WorkspacePreset {
   name: string
   description: string
   layout: LayoutType
+  terminalSplitPercent?: number
+  editorPosition?: 'left' | 'right'
+  editorSplitPercent?: number
   icon: string
   folderPath?: string
   openFiles?: string[]

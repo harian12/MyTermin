@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { invoke } from '@tauri-apps/api/core'
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
   Search,
@@ -12,23 +13,23 @@ import {
   X,
   Loader2,
   FolderOpen,
-  FileCode,
-  FileText,
-  FileJson,
-  FileSpreadsheet,
-  File,
-  Image,
-  Check
+  Check,
+  AlertTriangle
 } from 'lucide-vue-next'
 import { useProjectExplorer, type SearchResultItem } from '~/composables/useProjectExplorer'
 import { useEditorStore } from '~/composables/useEditorStore'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
+import { getFileIcon, type FileIconMeta } from '~/utils/fileIcons'
 
-const { searchInFiles, replaceInFiles, refreshGitStatus, pickFolder, projectFileList, scanProjectFiles } = useProjectExplorer()
+const MAX_RESULTS = 500
+const MAX_HIGHLIGHT_LINE_LEN = 500
+
+const { searchInFiles, cancelSearch, replaceInFiles, refreshGitStatus, pickFolder, lastSearchError } = useProjectExplorer()
 const { openFiles, openFileAtPosition, reloadFileIfClean } = useEditorStore()
 const { activeWorkstation } = useWorkspaceStore()
 const { showAppConfirm, showAppAlert } = useAppDialog()
+const { isTauri } = useTauriPty()
 
 const searchQuery = ref('')
 const replaceQuery = ref('')
@@ -43,13 +44,16 @@ const filesToExclude = ref('')
 
 const isSearching = ref(false)
 const isReplacing = ref(false)
+const searchError = ref<string | null>(null)
 const rawResults = ref<SearchResultItem[]>([])
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const collapsedFiles = ref<Record<string, boolean>>({})
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let searchSeq = 0
 
+const normPathLower = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const parsePatterns = (raw: string) => raw.split(',').map(s => s.trim()).filter(Boolean)
 
 const buildSearchRegex = (q: string, flags: string): RegExp | null => {
   if (!q) return null
@@ -66,7 +70,7 @@ const applyPreserveCase = (matched: string, replacement: string): string => {
   if (!matched || !replacement) return replacement
   const hasLetters = matched.toLowerCase() !== matched.toUpperCase()
   if (!hasLetters) return replacement
-  if (matched === matched.toUpperCase()) {
+  if (matched.length > 1 && matched === matched.toUpperCase()) {
     return replacement.toUpperCase()
   }
   if (matched === matched.toLowerCase()) {
@@ -75,51 +79,63 @@ const applyPreserveCase = (matched: string, replacement: string): string => {
   const first = matched.charAt(0)
   const rest = matched.slice(1)
   if (first === first.toUpperCase() && rest === rest.toLowerCase()) {
-    return replacement.charAt(0).toUpperCase() + replacement.slice(1)
+    return replacement.charAt(0).toUpperCase() + replacement.slice(1).toLowerCase()
   }
   return replacement
 }
 
-const matchesGlobFilter = (relPath: string, rawPattern: string): boolean => {
-  const p = relPath.toLowerCase().replace(/\\/g, '/')
-  const pat = rawPattern.trim().toLowerCase().replace(/\\/g, '/').replace(/^\.\//, '')
-  if (!pat) return true
-  if (pat.includes('*') || pat.includes('?')) {
-    const regexStr = pat
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*\*/g, '::DOUBLE_STAR::')
-      .replace(/\*/g, '[^/]*')
-      .replace(/::DOUBLE_STAR::/g, '.*')
-      .replace(/\?/g, '.')
-    try {
-      const re = new RegExp(`(?:^|/)${regexStr}(?:$|/)`)
-      return re.test(p)
-    } catch {
-      return false
-    }
-  }
-  const cleanPat = pat.replace(/\/+$/, '')
-  return p.startsWith(cleanPat) || p.includes(`/${cleanPat}`) || p.includes(cleanPat)
+const expandRegexReplacement = (template: string, match: RegExpExecArray): string => {
+  return template.replace(/\$([0-9]+|&|\$)/g, (full, token: string) => {
+    if (token === '$') return '$'
+    if (token === '&') return match[0]
+    const idx = parseInt(token, 10)
+    return idx < match.length ? (match[idx] ?? '') : full
+  })
 }
 
-const getFileIcon = (filename: string) => {
-  const ext = filename.split('.').pop()?.toLowerCase() || ''
-  if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) return { icon: FileCode, color: 'text-amber-400' }
-  if (['vue', 'svelte'].includes(ext)) return { icon: FileCode, color: 'text-emerald-400' }
-  if (['rs'].includes(ext)) return { icon: FileCode, color: 'text-orange-400' }
-  if (['py'].includes(ext)) return { icon: FileCode, color: 'text-yellow-300' }
-  if (['go'].includes(ext)) return { icon: FileCode, color: 'text-cyan-400' }
-  if (['json', 'yaml', 'yml', 'toml'].includes(ext)) return { icon: FileJson, color: 'text-yellow-400' }
-  if (['md', 'txt', 'log'].includes(ext)) return { icon: FileText, color: 'text-sky-400' }
-  if (['png', 'jpg', 'jpeg', 'svg', 'ico', 'webp'].includes(ext)) return { icon: Image, color: 'text-pink-400' }
-  if (['css', 'scss', 'less'].includes(ext)) return { icon: FileSpreadsheet, color: 'text-blue-400' }
-  return { icon: File, color: 'text-muted-foreground' }
+const codeUnitToCharOffset = (str: string, codeUnitIdx: number): number => {
+  if (codeUnitIdx <= 0) return 0
+  let chars = 0
+  let i = 0
+  while (i < codeUnitIdx && i < str.length) {
+    const cp = str.codePointAt(i)!
+    i += cp > 0xffff ? 2 : 1
+    chars++
+  }
+  return chars
+}
+
+const getDirtyMatchingNames = (targetPaths: string[]): string[] => {
+  const targets = new Set(targetPaths.map(normPathLower))
+  return openFiles.value
+    .filter(f => f.isDirty && !f.isDiff && !f.isScratchpad && f.path && targets.has(normPathLower(f.path)))
+    .map(f => f.name)
+}
+
+const confirmDirtyTabs = async (targetPaths: string[], actionLabel: string): Promise<boolean> => {
+  const dirtyNames = getDirtyMatchingNames(targetPaths)
+  if (dirtyNames.length === 0) return true
+  const preview = dirtyNames.slice(0, 6).join(', ')
+  const extra = dirtyNames.length > 6 ? ` (+${dirtyNames.length - 6} lainnya)` : ''
+  return await showAppConfirm(
+    `File berikut memiliki perubahan belum disimpan di editor:\n${preview}${extra}\n\n${actionLabel} akan memodifikasi versi di disk dan tidak menimpa tab yang masih dirty. Lanjutkan?`,
+    'Peringatan Tab Belum Disimpan',
+    'warning',
+    'Lanjutkan'
+  )
 }
 
 const performSearch = async () => {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
   const seq = ++searchSeq
   const q = searchQuery.value
-  if (!q) {
+  searchError.value = null
+
+  if (!q || (!useRegex.value && !q.trim())) {
+    void cancelSearch()
     rawResults.value = []
     isSearching.value = false
     return
@@ -128,29 +144,35 @@ const performSearch = async () => {
   isSearching.value = true
   try {
     const root = activeWorkstation.value?.folderPath
-    if (!root) {
-      // Cari di file yang sedang dibuka jika folder belum dipilih
+    if (!root || !isTauri.value) {
+      // Fallback: cari di open files saja (dibatasi MAX_RESULTS, skip baris raksasa & diff)
       const matches: SearchResultItem[] = []
       const regexObj = buildSearchRegex(q, matchCase.value ? '' : 'i')
       if (!regexObj) {
-        if (seq === searchSeq) rawResults.value = []
+        if (seq === searchSeq) {
+          searchError.value = useRegex.value ? 'Pola regex tidak valid' : null
+          rawResults.value = []
+        }
         return
       }
       for (const f of openFiles.value) {
-        if (seq !== searchSeq) return
+        if (seq !== searchSeq || matches.length >= MAX_RESULTS) break
         if (f.isDiff || !f.content) continue
         const lines = f.content.split(/\r?\n/)
-        for (let idx = 0; idx < lines.length; idx++) {
+        for (let idx = 0; idx < lines.length && matches.length < MAX_RESULTS; idx++) {
           const line = lines[idx]!
+          if (line.length > 10_000) continue
           const m = regexObj.exec(line)
-          if (m) {
+          if (m && m[0].length > 0) {
+            const cs = codeUnitToCharOffset(line, m.index)
+            const cl = codeUnitToCharOffset(line, m.index + m[0].length) - cs
             matches.push({
               file_path: f.path || f.name,
               rel_path: f.name,
               line_number: idx + 1,
-              line_content: line.trim(),
-              col_start: m.index,
-              col_end: m.index + m[0].length
+              line_content: line.length > 400 ? line.slice(Math.max(0, m.index - 100), m.index + m[0].length + 200) : line.trim(),
+              col_start: cs,
+              col_end: cs + cl
             })
           }
         }
@@ -161,74 +183,16 @@ const performSearch = async () => {
       return
     }
 
-    // Jika mode Regex aktif, Rust search_in_files hanya mendukung literal — scan via daftar file project
-    if (useRegex.value) {
-      const regexObj = buildSearchRegex(q, matchCase.value ? '' : 'i')
-      if (!regexObj) {
-        if (seq === searchSeq) rawResults.value = []
-        return
-      }
-      if (projectFileList.value.length === 0) {
-        await scanProjectFiles()
-        if (seq !== searchSeq) return
-      }
-      const { invoke } = await import('@tauri-apps/api/core')
-      if (seq !== searchSeq) return
-      const sep = root.includes('\\') ? '\\' : '/'
-      const normRoot = root.replace(/[\\/]+$/, '')
-      const matches: SearchResultItem[] = []
-      const incs = filesToInclude.value.split(',').map(s => s.trim()).filter(Boolean)
-      const excs = filesToExclude.value.split(',').map(s => s.trim()).filter(Boolean)
-
-      const candidates = projectFileList.value.filter((rel) => {
-        if (/\.(png|jpe?g|gif|ico|webp|bmp|mp4|mp3|zip|tar|gz|7z|exe|dll|pdf|woff2?|ttf|map|lock)$/i.test(rel)) {
-          return false
-        }
-        if (incs.length > 0 && !incs.some(inc => matchesGlobFilter(rel, inc))) return false
-        if (excs.length > 0 && excs.some(exc => matchesGlobFilter(rel, exc))) return false
-        return true
-      })
-
-      for (let i = 0; i < candidates.length && matches.length < 500; i += 15) {
-        if (seq !== searchSeq) return
-        const batch = candidates.slice(i, i + 15)
-        await Promise.all(
-          batch.map(async (rel) => {
-            if (seq !== searchSeq || matches.length >= 500) return
-            const fullPath = `${normRoot}${sep}${rel.replace(/\//g, sep)}`
-            try {
-              const content = await invoke<string>('read_file_content', { path: fullPath })
-              if (seq !== searchSeq || matches.length >= 500) return
-              const lines = content.split(/\r?\n/)
-              for (let idx = 0; idx < lines.length && matches.length < 500; idx++) {
-                const line = lines[idx]!
-                const m = regexObj.exec(line)
-                if (m) {
-                  matches.push({
-                    file_path: fullPath,
-                    rel_path: rel,
-                    line_number: idx + 1,
-                    line_content: line.trim(),
-                    col_start: m.index,
-                    col_end: m.index + m[0].length
-                  })
-                }
-              }
-            } catch {
-              // Skip file >5MB / tidak terbaca
-            }
-          })
-        )
-      }
-      if (seq === searchSeq) {
-        rawResults.value = matches
-      }
-      return
-    }
-
-    const res = await searchInFiles(q, matchCase.value, 500)
+    const res = await searchInFiles(q, matchCase.value, MAX_RESULTS, {
+      useRegex: useRegex.value,
+      wholeWord: matchWholeWord.value,
+      includePatterns: parsePatterns(filesToInclude.value),
+      excludePatterns: parsePatterns(filesToExclude.value),
+      searchId: seq
+    })
     if (seq === searchSeq) {
       rawResults.value = res || []
+      searchError.value = lastSearchError.value
     }
   } finally {
     if (seq === searchSeq) {
@@ -240,55 +204,47 @@ const performSearch = async () => {
 const triggerDebouncedSearch = () => {
   if (debounceTimer) clearTimeout(debounceTimer)
   debounceTimer = setTimeout(() => {
-    performSearch()
+    debounceTimer = null
+    void performSearch()
   }, 250)
 }
 
-watch([searchQuery, matchCase, matchWholeWord, useRegex], () => {
+watch([searchQuery, matchCase, matchWholeWord, useRegex, filesToInclude, filesToExclude], () => {
   triggerDebouncedSearch()
 })
 
-// Filter hasil sesuai Whole Word, Regex, dan Include/Exclude
-const filteredResults = computed(() => {
-  let list = rawResults.value
-  const q = searchQuery.value
-  if (!q) return []
-
-  if (matchWholeWord.value || useRegex.value) {
-    const reg = buildSearchRegex(q, matchCase.value ? '' : 'i')
-    if (!reg) return []
-    list = list.filter(item => reg.test(item.line_content))
-  }
-
-  if (filesToInclude.value.trim()) {
-    const incs = filesToInclude.value.split(',').map(s => s.trim()).filter(Boolean)
-    if (incs.length > 0) {
-      list = list.filter(item => incs.some(inc => matchesGlobFilter(item.rel_path, inc)))
+// Reset hasil & batalkan pencarian in-flight saat project folder berganti
+watch(
+  () => activeWorkstation.value?.folderPath,
+  (newRoot, oldRoot) => {
+    if (normPathLower(newRoot || '') === normPathLower(oldRoot || '')) return
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
     }
+    searchSeq++
+    void cancelSearch()
+    searchQuery.value = ''
+    rawResults.value = []
+    collapsedFiles.value = {}
+    searchError.value = null
+    isSearching.value = false
   }
+)
 
-  if (filesToExclude.value.trim()) {
-    const excs = filesToExclude.value.split(',').map(s => s.trim()).filter(Boolean)
-    if (excs.length > 0) {
-      list = list.filter(item => !excs.some(exc => matchesGlobFilter(item.rel_path, exc)))
-    }
-  }
-
-  return list
-})
-
-// Kelompokkan per file (seperti VS Code)
 interface FileGroup {
   filePath: string
   relPath: string
   fileName: string
   dirPath: string
+  iconMeta: FileIconMeta
   items: SearchResultItem[]
 }
 
+// Rust sudah memfilter regex, whole word, dan include/exclude — tampilkan langsung tanpa double-filter client-side
 const fileGroups = computed<FileGroup[]>(() => {
   const map = new Map<string, FileGroup>()
-  for (const item of filteredResults.value) {
+  for (const item of rawResults.value) {
     let group = map.get(item.file_path)
     if (!group) {
       const norm = item.rel_path.replace(/\\/g, '/')
@@ -301,6 +257,7 @@ const fileGroups = computed<FileGroup[]>(() => {
         relPath: item.rel_path,
         fileName,
         dirPath,
+        iconMeta: getFileIcon(fileName),
         items: []
       }
       map.set(item.file_path, group)
@@ -310,8 +267,9 @@ const fileGroups = computed<FileGroup[]>(() => {
   return Array.from(map.values())
 })
 
-const totalMatches = computed(() => filteredResults.value.length)
+const totalMatches = computed(() => rawResults.value.length)
 const totalFiles = computed(() => fileGroups.value.length)
+const isTruncated = computed(() => rawResults.value.length >= MAX_RESULTS)
 
 const highlightRegex = computed<RegExp | null>(() => {
   return buildSearchRegex(searchQuery.value, matchCase.value ? 'g' : 'gi')
@@ -319,18 +277,20 @@ const highlightRegex = computed<RegExp | null>(() => {
 
 const getHighlightedSegments = (line: string) => {
   const reg = highlightRegex.value
-  if (!reg) return [{ text: line, isMatch: false }]
+  if (!reg || line.length > MAX_HIGHLIGHT_LINE_LEN) {
+    return [{ text: line, isMatch: false }]
+  }
 
   const segments: Array<{ text: string; isMatch: boolean }> = []
   try {
-    const re = new RegExp(reg.source, reg.flags)
+    reg.lastIndex = 0
     let lastIdx = 0
     let m: RegExpExecArray | null
     let guard = 0
-    while ((m = re.exec(line)) !== null && guard < 200) {
+    while ((m = reg.exec(line)) !== null && guard < 200) {
       guard++
       if (m[0].length === 0) {
-        re.lastIndex++
+        reg.lastIndex++
         continue
       }
       if (m.index > lastIdx) {
@@ -365,8 +325,17 @@ const toggleCollapseAll = () => {
 }
 
 const clearSearch = () => {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+  searchSeq++
+  void cancelSearch()
   searchQuery.value = ''
   rawResults.value = []
+  collapsedFiles.value = {}
+  searchError.value = null
+  isSearching.value = false
   searchInputRef.value?.focus()
 }
 
@@ -374,44 +343,15 @@ const handleOpenMatch = (item: SearchResultItem) => {
   openFileAtPosition(item.file_path, item.line_number, item.col_start + 1)
 }
 
-const replaceInTargetPathsClientSide = async (
-  q: string,
-  targetPaths: string[]
-): Promise<{ success: boolean; count: number; error?: string }> => {
-  const re = buildSearchRegex(q, matchCase.value ? 'g' : 'gi')
-  if (!re) {
-    return { success: false, count: 0, error: 'Pola pencarian / Regex tidak valid' }
-  }
-
-  let totalReplaced = 0
-  try {
-    const { invoke } = await import('@tauri-apps/api/core')
-    for (const filePath of targetPaths) {
-      const content = await invoke<string>('read_file_content', { path: filePath })
-      let fileCount = 0
-      const updated = content.replace(re, (matched) => {
-        fileCount++
-        return preserveCase.value ? applyPreserveCase(matched, replaceQuery.value) : replaceQuery.value
-      })
-      if (fileCount > 0 && updated !== content) {
-        await invoke('save_file_content', { path: filePath, content: updated })
-        await reloadFileIfClean(filePath)
-        totalReplaced += fileCount
-      }
-    }
-    await refreshGitStatus()
-    return { success: true, count: totalReplaced }
-  } catch (err: any) {
-    return { success: false, count: totalReplaced, error: err?.message || String(err) }
-  }
-}
-
 const executeReplaceForPaths = async (q: string, targetPaths: string[]) => {
-  const needsClientReplace = useRegex.value || matchWholeWord.value || preserveCase.value
-  if (needsClientReplace) {
-    return await replaceInTargetPathsClientSide(q, targetPaths)
+  if (!isTauri.value || !activeWorkstation.value?.folderPath) {
+    return { success: false, count: 0, error: 'Buka folder project di aplikasi desktop untuk Replace di disk.' }
   }
-  const res = await replaceInFiles(q, replaceQuery.value, matchCase.value, targetPaths)
+  const res = await replaceInFiles(q, replaceQuery.value, matchCase.value, targetPaths, {
+    useRegex: useRegex.value,
+    wholeWord: matchWholeWord.value,
+    preserveCase: preserveCase.value
+  })
   if (res.success) {
     await Promise.all(targetPaths.map((p) => reloadFileIfClean(p)))
   }
@@ -421,19 +361,34 @@ const executeReplaceForPaths = async (q: string, targetPaths: string[]) => {
 // Replace All (Global)
 const handleReplaceAll = async () => {
   const q = searchQuery.value
-  if (!q || isReplacing.value || filteredResults.value.length === 0) return
+  if (!q || isReplacing.value || rawResults.value.length === 0) return
 
+  if (!isTauri.value || !activeWorkstation.value?.folderPath) {
+    await showAppAlert('Buka folder project di aplikasi desktop untuk Replace All di disk.', 'Replace Tidak Tersedia')
+    return
+  }
+
+  const targetPaths = fileGroups.value.map(g => g.filePath)
+  const capNote = isTruncated.value
+    ? `\n\nPerhatian: hasil pencarian mencapai batas ${MAX_RESULTS} kemunculan. Replace akan memproses semua kemunculan di ${targetPaths.length} file yang tampil.`
+    : ''
   const ok = await showAppConfirm(
-    `Ganti semua ${totalMatches.value} kemunculan "${q}" dengan "${replaceQuery.value}" di ${totalFiles.value} file?`,
+    `Ganti kemunculan "${q}" dengan "${replaceQuery.value}" di ${totalFiles.value} file?${capNote}`,
     'Ganti Semua (Replace All)',
     'warning',
     'Ganti Semua'
   )
   if (!ok) return
 
+  if (!(await confirmDirtyTabs(targetPaths, 'Replace All'))) return
+
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+  searchSeq++
   isReplacing.value = true
   try {
-    const targetPaths = fileGroups.value.map(g => g.filePath)
     const res = await executeReplaceForPaths(q, targetPaths)
     if (res.success) {
       await performSearch()
@@ -449,7 +404,13 @@ const handleReplaceAll = async () => {
 const handleReplaceInFile = async (group: FileGroup) => {
   const q = searchQuery.value
   if (!q || isReplacing.value) return
+  if (!(await confirmDirtyTabs([group.filePath], 'Replace di file ini'))) return
 
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+  searchSeq++
   isReplacing.value = true
   try {
     const res = await executeReplaceForPaths(q, [group.filePath])
@@ -463,44 +424,101 @@ const handleReplaceInFile = async (group: FileGroup) => {
   }
 }
 
-// Replace single occurrence
+// Replace single occurrence with exact col_start..col_end verification & $1 backreference support
 const handleReplaceSingle = async (item: SearchResultItem) => {
   const q = searchQuery.value
   if (!q || isReplacing.value) return
+  if (!isTauri.value || !activeWorkstation.value?.folderPath) {
+    await showAppAlert('Buka folder project di aplikasi desktop untuk Replace di disk.', 'Replace Tidak Tersedia')
+    return
+  }
 
-  const re = buildSearchRegex(q, matchCase.value ? '' : 'i')
+  const re = buildSearchRegex(q, matchCase.value ? 'g' : 'gi')
   if (!re) {
     await showAppAlert('Pola pencarian / Regex tidak valid.', 'Error Replace')
     return
   }
+  if (re.test('')) {
+    await showAppAlert('Pola regex tidak boleh cocok dengan string kosong saat Replace.', 'Error Replace')
+    return
+  }
+
+  if (!(await confirmDirtyTabs([item.file_path], 'Replace kemunculan ini'))) return
 
   isReplacing.value = true
   try {
-    const { invoke } = await import('@tauri-apps/api/core')
     const content = await invoke<string>('read_file_content', { path: item.file_path })
     const eol = content.includes('\r\n') ? '\r\n' : '\n'
     const lines = content.split(/\r?\n/)
     const lineIdx = item.line_number - 1
-    if (lineIdx >= 0 && lineIdx < lines.length) {
-      const line = lines[lineIdx]!
-      let replaced = false
-      const updatedLine = line.replace(re, (matched) => {
-        replaced = true
-        return preserveCase.value ? applyPreserveCase(matched, replaceQuery.value) : replaceQuery.value
-      })
-      if (replaced && updatedLine !== line) {
-        lines[lineIdx] = updatedLine
-        const newContent = lines.join(eol)
-        await invoke('save_file_content', { path: item.file_path, content: newContent })
-        await reloadFileIfClean(item.file_path)
-        await refreshGitStatus()
-        await performSearch()
+    if (lineIdx < 0 || lineIdx >= lines.length) {
+      await showAppAlert('Baris target sudah berubah di disk. Hasil pencarian akan diperbarui.', 'Match Tidak Ditemukan')
+      await performSearch()
+      return
+    }
+
+    const line = lines[lineIdx]!
+    re.lastIndex = 0
+    let matchedExec: RegExpExecArray | null = null
+    let m: RegExpExecArray | null
+    let guard = 0
+    while ((m = re.exec(line)) !== null && guard < 1000) {
+      guard++
+      if (m[0].length === 0) {
+        re.lastIndex++
+        continue
       }
+      const cs = codeUnitToCharOffset(line, m.index)
+      const ce = codeUnitToCharOffset(line, m.index + m[0].length)
+      if (cs === item.col_start && ce === item.col_end) {
+        matchedExec = m
+        break
+      }
+    }
+
+    if (!matchedExec) {
+      await showAppAlert('Teks yang cocok pada posisi tersebut sudah berubah di disk. Hasil pencarian akan diperbarui.', 'Match Sudah Berubah')
+      await performSearch()
+      return
+    }
+
+    const replacementText = preserveCase.value
+      ? applyPreserveCase(matchedExec[0], replaceQuery.value)
+      : useRegex.value
+        ? expandRegexReplacement(replaceQuery.value, matchedExec)
+        : replaceQuery.value
+
+    const updatedLine =
+      line.slice(0, matchedExec.index) +
+      replacementText +
+      line.slice(matchedExec.index + matchedExec[0].length)
+
+    if (updatedLine !== line) {
+      lines[lineIdx] = updatedLine
+      await invoke('save_file_content', { path: item.file_path, content: lines.join(eol) })
+      await reloadFileIfClean(item.file_path)
+      await refreshGitStatus()
+      await performSearch()
     }
   } catch (err: any) {
     await showAppAlert(`Gagal mengganti kemunculan: ${err?.message || err}`, 'Error Replace')
   } finally {
     isReplacing.value = false
+  }
+}
+
+const handlePaneKeydown = (e: KeyboardEvent) => {
+  if (!e.altKey || e.ctrlKey || e.metaKey) return
+  const key = e.key.toLowerCase()
+  if (key === 'c') {
+    e.preventDefault()
+    matchCase.value = !matchCase.value
+  } else if (key === 'w') {
+    e.preventDefault()
+    matchWholeWord.value = !matchWholeWord.value
+  } else if (key === 'r') {
+    e.preventDefault()
+    useRegex.value = !useRegex.value
   }
 }
 
@@ -532,43 +550,42 @@ onBeforeUnmount(() => {
   window.removeEventListener('focus-sidebar-search', handleFocusSearch)
   window.removeEventListener('search-in-folder', handleSearchInFolder)
   if (debounceTimer) clearTimeout(debounceTimer)
+  searchSeq++
+  void cancelSearch()
 })
 </script>
 
 <template>
-  <div class="flex flex-col h-full overflow-hidden text-xs select-none">
+  <div class="flex flex-col h-full overflow-hidden text-xs select-none" @keydown="handlePaneKeydown">
     <!-- Top Action Icons & Header -->
     <div class="p-2 border-b border-border/40 space-y-1.5 bg-[#0f1016]">
       <div class="flex items-center justify-between text-muted-foreground">
         <span class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Search</span>
         <div class="flex items-center gap-1">
-          <UiTooltip text="Refresh Pencarian" side="bottom">
-            <button
-              class="p-1 rounded hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
-              :disabled="isSearching"
-              @click="performSearch"
-            >
-              <RefreshCw :class="['w-3.5 h-3.5', isSearching && 'animate-spin']" />
-            </button>
-          </UiTooltip>
-          <UiTooltip text="Hapus Pencarian" side="bottom">
-            <button
-              class="p-1 rounded hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
-              @click="clearSearch"
-            >
-              <X class="w-3.5 h-3.5" />
-            </button>
-          </UiTooltip>
-          <UiTooltip :text="areAllCollapsed ? 'Buka Semua' : 'Tutup Semua'" side="bottom">
-            <button
-              class="p-1 rounded hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
-              :disabled="fileGroups.length === 0"
-              @click="toggleCollapseAll"
-            >
-              <ChevronsDownUp v-if="!areAllCollapsed" class="w-3.5 h-3.5" />
-              <ChevronsUpDown v-else class="w-3.5 h-3.5" />
-            </button>
-          </UiTooltip>
+          <button
+            title="Refresh Pencarian"
+            class="p-1 rounded hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
+            :disabled="isSearching"
+            @click="performSearch"
+          >
+            <RefreshCw :class="['w-3.5 h-3.5', isSearching && 'animate-spin']" />
+          </button>
+          <button
+            title="Hapus Pencarian"
+            class="p-1 rounded hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
+            @click="clearSearch"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+          <button
+            :title="areAllCollapsed ? 'Buka Semua' : 'Tutup Semua'"
+            class="p-1 rounded hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
+            :disabled="fileGroups.length === 0"
+            @click="toggleCollapseAll"
+          >
+            <ChevronsDownUp v-if="!areAllCollapsed" class="w-3.5 h-3.5" />
+            <ChevronsUpDown v-else class="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 
@@ -596,39 +613,36 @@ onBeforeUnmount(() => {
             />
             <!-- Toggles (Aa, ab, .*) -->
             <div class="absolute right-1 flex items-center gap-0.5">
-              <UiTooltip text="Match Case (Alt+C)" side="bottom">
-                <button
-                  :class="[
-                    'px-1 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer',
-                    matchCase ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
-                  ]"
-                  @click="matchCase = !matchCase"
-                >
-                  Aa
-                </button>
-              </UiTooltip>
-              <UiTooltip text="Match Whole Word (Alt+W)" side="bottom">
-                <button
-                  :class="[
-                    'px-1 py-0.5 rounded text-[10px] font-mono font-bold underline transition-colors cursor-pointer',
-                    matchWholeWord ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
-                  ]"
-                  @click="matchWholeWord = !matchWholeWord"
-                >
-                  ab
-                </button>
-              </UiTooltip>
-              <UiTooltip text="Use Regular Expression (Alt+R)" side="bottom">
-                <button
-                  :class="[
-                    'px-1 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer',
-                    useRegex ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
-                  ]"
-                  @click="useRegex = !useRegex"
-                >
-                  .*
-                </button>
-              </UiTooltip>
+              <button
+                title="Match Case (Alt+C)"
+                :class="[
+                  'px-1 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer',
+                  matchCase ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+                ]"
+                @click="matchCase = !matchCase"
+              >
+                Aa
+              </button>
+              <button
+                title="Match Whole Word (Alt+W)"
+                :class="[
+                  'px-1 py-0.5 rounded text-[10px] font-mono font-bold underline transition-colors cursor-pointer',
+                  matchWholeWord ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+                ]"
+                @click="matchWholeWord = !matchWholeWord"
+              >
+                ab
+              </button>
+              <button
+                title="Use Regular Expression (Alt+R)"
+                :class="[
+                  'px-1 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer',
+                  useRegex ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+                ]"
+                @click="useRegex = !useRegex"
+              >
+                .*
+              </button>
             </div>
           </div>
         </div>
@@ -645,26 +659,24 @@ onBeforeUnmount(() => {
             />
             <!-- Replace Controls (AB, Replace All) -->
             <div class="absolute right-1 flex items-center gap-0.5">
-              <UiTooltip text="Preserve Case" side="bottom">
-                <button
-                  :class="[
-                    'px-1 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer',
-                    preserveCase ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
-                  ]"
-                  @click="preserveCase = !preserveCase"
-                >
-                  AB
-                </button>
-              </UiTooltip>
-              <UiTooltip text="Ganti Semua (Ctrl+Alt+Enter)" side="bottom">
-                <button
-                  class="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-                  :disabled="isReplacing || filteredResults.length === 0"
-                  @click="handleReplaceAll"
-                >
-                  <Replace class="w-3 h-3 text-muted-foreground hover:text-foreground" />
-                </button>
-              </UiTooltip>
+              <button
+                title="Preserve Case"
+                :class="[
+                  'px-1 py-0.5 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer',
+                  preserveCase ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+                ]"
+                @click="preserveCase = !preserveCase"
+              >
+                AB
+              </button>
+              <button
+                title="Ganti Semua (Ctrl+Alt+Enter)"
+                class="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                :disabled="isReplacing || rawResults.length === 0"
+                @click="handleReplaceAll"
+              >
+                <Replace class="w-3 h-3 text-muted-foreground hover:text-foreground" />
+              </button>
             </div>
           </div>
         </div>
@@ -708,7 +720,7 @@ onBeforeUnmount(() => {
     <div class="flex-1 overflow-y-auto p-1.5 space-y-1 font-sans">
       <!-- Empty State: No Folder Open -->
       <div
-        v-if="!activeWorkstation?.folderPath"
+        v-if="!activeWorkstation?.folderPath && rawResults.length === 0 && !searchQuery"
         class="p-4 text-center text-muted-foreground space-y-2.5 my-auto"
       >
         <p class="text-[11px] leading-relaxed">
@@ -729,14 +741,20 @@ onBeforeUnmount(() => {
         <span class="text-[11px]">Mencari di seluruh berkas proyek...</span>
       </div>
 
+      <!-- Regex / Search Error State -->
+      <div v-else-if="searchError" class="p-3 m-1 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] flex items-start gap-1.5">
+        <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+        <span class="break-words">{{ searchError }}</span>
+      </div>
+
       <!-- Empty Query State -->
-      <div v-else-if="!searchQuery.trim()" class="p-6 text-center text-muted-foreground/60 space-y-2">
+      <div v-else-if="!searchQuery.trim() && !useRegex" class="p-6 text-center text-muted-foreground/60 space-y-2">
         <Search class="w-6 h-6 mx-auto opacity-30" />
         <p class="text-[11px]">Ketik teks untuk mencari di seluruh berkas proyek</p>
       </div>
 
       <!-- 0 Results Found -->
-      <div v-else-if="filteredResults.length === 0" class="p-4 text-center text-muted-foreground space-y-1">
+      <div v-else-if="rawResults.length === 0" class="p-4 text-center text-muted-foreground space-y-1">
         <p class="text-[11px] font-semibold text-foreground/80">Tidak ada hasil ditemukan</p>
         <p class="text-[10px] text-muted-foreground/70">Periksa ejaan atau ubah opsi pencarian.</p>
       </div>
@@ -744,8 +762,23 @@ onBeforeUnmount(() => {
       <!-- Results Tree -->
       <div v-else class="space-y-1.5">
         <!-- Results Counter Bar -->
-        <div class="px-1 text-[11px] text-muted-foreground font-medium flex items-center justify-between">
+        <div class="px-1 text-[11px] text-muted-foreground font-medium flex items-center justify-between gap-1">
           <span>{{ totalMatches }} hasil di {{ totalFiles }} file</span>
+          <span
+            v-if="isTruncated"
+            class="text-[10px] text-amber-400 font-normal"
+            :title="`Hasil dibatasi pada ${MAX_RESULTS} kemunculan pertama`"
+          >
+            (dibatasi {{ MAX_RESULTS }})
+          </span>
+        </div>
+
+        <div
+          v-if="isTruncated"
+          class="px-2 py-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] flex items-center gap-1.5"
+        >
+          <AlertTriangle class="w-3 h-3 shrink-0" />
+          <span>Hasil dibatasi hingga {{ MAX_RESULTS }} kemunculan. Persempit query atau filter sebelum Replace All.</span>
         </div>
 
         <!-- File Groups -->
@@ -756,27 +789,28 @@ onBeforeUnmount(() => {
         >
           <!-- File Header -->
           <div
+            :title="group.relPath"
             class="group flex items-center justify-between px-1.5 py-1 hover:bg-[#1e1f2e] cursor-pointer transition-colors"
             @click="toggleFileCollapse(group.filePath)"
           >
             <div class="flex items-center gap-1.5 min-w-0 flex-1">
               <ChevronDown v-if="!collapsedFiles[group.filePath]" class="w-3 h-3 text-muted-foreground flex-shrink-0" />
               <ChevronRight v-else class="w-3 h-3 text-muted-foreground flex-shrink-0" />
-              <component :is="getFileIcon(group.fileName).icon" :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(group.fileName).color]" />
+              <component :is="group.iconMeta.icon" :class="['w-3.5 h-3.5 flex-shrink-0', group.iconMeta.color]" />
               <span class="font-medium text-foreground truncate text-[11px]">{{ group.fileName }}</span>
               <span class="text-[10px] text-muted-foreground/50 truncate font-mono">{{ group.dirPath }}</span>
             </div>
 
             <div class="flex items-center gap-1 flex-shrink-0">
               <!-- Replace all in this file button (on hover) -->
-              <UiTooltip text="Ganti semua di berkas ini" side="left">
-                <button
-                  class="hidden group-hover:flex p-0.5 rounded hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer"
-                  @click.stop="handleReplaceInFile(group)"
-                >
-                  <Replace class="w-3 h-3" />
-                </button>
-              </UiTooltip>
+              <button
+                v-if="activeWorkstation?.folderPath && isTauri"
+                title="Ganti semua di berkas ini"
+                class="hidden group-hover:flex p-0.5 rounded hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer"
+                @click.stop="handleReplaceInFile(group)"
+              >
+                <Replace class="w-3 h-3" />
+              </button>
               <!-- Match Count Badge -->
               <span class="px-1.5 py-0.2 rounded-full bg-primary/20 text-primary text-[10px] font-bold">
                 {{ group.items.length }}
@@ -789,6 +823,7 @@ onBeforeUnmount(() => {
             <div
               v-for="(item, idx) in group.items"
               :key="`${item.file_path}-${item.line_number}-${idx}`"
+              :title="`${item.rel_path}:${item.line_number}`"
               class="group/item flex items-center justify-between px-2 py-0.5 hover:bg-[#181924] cursor-pointer transition-colors text-[11px] font-mono"
               @click="handleOpenMatch(item)"
             >
@@ -806,15 +841,14 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- Quick Single Replace Button on Hover -->
-              <div class="hidden group-hover/item:flex items-center gap-1 flex-shrink-0 pl-1">
-                <UiTooltip text="Ganti yang ini" side="left">
-                  <button
-                    class="p-0.5 rounded hover:bg-primary/20 text-muted-foreground hover:text-primary transition-colors cursor-pointer"
-                    @click.stop="handleReplaceSingle(item)"
-                  >
-                    <Check class="w-3 h-3" />
-                  </button>
-                </UiTooltip>
+              <div v-if="activeWorkstation?.folderPath && isTauri" class="hidden group-hover/item:flex items-center gap-1 flex-shrink-0 pl-1">
+                <button
+                  title="Ganti yang ini"
+                  class="p-0.5 rounded hover:bg-primary/20 text-muted-foreground hover:text-primary transition-colors cursor-pointer"
+                  @click.stop="handleReplaceSingle(item)"
+                >
+                  <Check class="w-3 h-3" />
+                </button>
               </div>
             </div>
           </div>

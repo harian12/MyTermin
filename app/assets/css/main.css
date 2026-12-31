@@ -58,6 +58,7 @@
 /* xterm tweaks */
 .xterm-viewport {
   overflow-y: auto !important;
+  overflow-anchor: none;
 }
 .xterm {
   height: 100%;

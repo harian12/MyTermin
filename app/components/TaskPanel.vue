@@ -13,11 +13,14 @@ const emit = defineEmits<{
 }>()
 
 const { tasks, isLoading, lastError, groupedTasks, loadTasks, runTask } = useTaskRunner()
-const { saveNotification } = useWorkspaceStore()
+const { showSaveNotification } = useWorkspaceStore()
 const { info, error: logError } = useDiagnostics()
 
 const busyLabel = ref<string | null>(null)
-let notifyTimer: ReturnType<typeof setTimeout> | null = null
+
+const notifyTask = (msg: string, durationMs = 2000) => {
+  showSaveNotification(msg, durationMs)
+}
 
 watch(
   [() => props.open, () => props.projectFolder],
@@ -44,21 +47,12 @@ const run = async (task: TaskDefinition) => {
   const result = await runTask(task)
   busyLabel.value = null
   if (result.ok) {
-    saveNotification.value = `Task "${task.label}" dijalankan di terminal aktif`
-    if (notifyTimer) clearTimeout(notifyTimer)
-    notifyTimer = setTimeout(() => {
-      saveNotification.value = null
-      notifyTimer = null
-    }, 2000)
+    notifyTask(`Task "${task.label}" dijalankan di terminal aktif`, 2000)
     info('task-runner', `Menjalankan ${task.command}`)
   } else {
     logError('task-runner', `${task.command}: ${result.error}`)
   }
 }
-
-onBeforeUnmount(() => {
-  if (notifyTimer) clearTimeout(notifyTimer)
-})
 </script>
 
 <template>
@@ -119,30 +113,22 @@ onBeforeUnmount(() => {
             {{ source }}
           </p>
           <div class="space-y-0.5">
-            <UiTooltip
+            <button
               v-for="task in items"
               :key="`${source}-${task.label}`"
-              :text="`${task.command}${task.is_watch ? ' (task berjalan terus)' : ''}`"
-              side="left"
-              class="contents"
+              :disabled="busyLabel !== null"
+              :title="`${task.command}${task.is_watch ? ' (task berjalan terus)' : ''}`"
+              class="group flex w-full items-center gap-2 rounded px-1.5 py-1.5 text-left text-[11px] transition-colors hover:bg-muted disabled:opacity-50"
+              @click="run(task)"
             >
-              <button
-                :disabled="busyLabel !== null"
-                class="group flex w-full items-center gap-2 rounded px-1.5 py-1.5 text-left text-[11px] transition-colors hover:bg-muted disabled:opacity-50"
-                @click="run(task)"
-              >
-                <Play class="h-3 w-3 shrink-0 text-emerald-400 opacity-70 group-hover:opacity-100" />
-                <span class="min-w-0 flex-1 truncate text-foreground/90">{{ task.label }}</span>
-                <UiTooltip
-                  v-if="task.is_watch"
-                  text="Task berjalan terus (watch/dev)"
-                  side="left"
-                  class="flex shrink-0 items-center justify-center"
-                >
-                  <CircleDot class="h-2.5 w-2.5 text-amber-400" />
-                </UiTooltip>
-              </button>
-            </UiTooltip>
+              <Play class="h-3 w-3 shrink-0 text-emerald-400 opacity-70 group-hover:opacity-100" />
+              <span class="min-w-0 flex-1 truncate text-foreground/90">{{ task.label }}</span>
+              <CircleDot
+                v-if="task.is_watch"
+                title="Task berjalan terus (watch/dev)"
+                class="h-2.5 w-2.5 shrink-0 text-amber-400"
+              />
+            </button>
           </div>
         </div>
       </div>

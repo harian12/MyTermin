@@ -20,10 +20,23 @@ const {
   downloadProgress,
   isDownloading,
   downloadAndInstall,
+  cancelRelaunch,
 } = useUpdater()
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen && updateStatus.value === 'downloaded') {
+      cancelRelaunch()
+    }
+  }
+)
 
 const handleClose = () => {
   if (isDownloading.value) return
+  if (updateStatus.value === 'downloaded') {
+    cancelRelaunch()
+  }
   emit('update:open', false)
 }
 </script>
@@ -104,7 +117,7 @@ const handleClose = () => {
         >
           <RefreshCw v-if="isDownloading" class="w-3.5 h-3.5 animate-spin" />
           <Download v-else class="w-3.5 h-3.5" />
-          <span>{{ isDownloading ? 'Mengunduh...' : 'Update & Restart' }}</span>
+          <span>{{ isDownloading ? 'Mengunduh...' : updateStatus === 'downloaded' ? 'Restart Sekarang' : 'Update & Restart' }}</span>
         </UiButton>
       </div>
     </template>

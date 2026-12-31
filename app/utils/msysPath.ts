@@ -1,5 +1,19 @@
+import { isPathInsideProject } from './pathContainment'
+
 function collapseSlashes(path: string): string {
   return path.replace(/\/+/g, '/')
+}
+
+const KNOWN_TITLE_COMMAND_SUFFIX_RE =
+  /\s+-\s+(?:windows powershell|powershell|pwsh(?:\.exe)?|cmd(?:\.exe)?|command prompt|git bash|bash|zsh|sh|node|bun|npm|pnpm|yarn|npx|bunx|cargo|rustc|python\d*|pip\d*|go|dotnet|vim|nvim|claude|opencode|codex)(?:\s+.*)?$/i
+
+// Strip shell/command suffixes while preserving folder names such as "My Project - 2026"
+export function stripTitleCommandSuffix(title?: string | null): string {
+  if (!title) return ''
+  let cleaned = title.trim()
+  cleaned = cleaned.replace(/\s+[—–|]\s+.*$/, '')
+  cleaned = cleaned.replace(KNOWN_TITLE_COMMAND_SUFFIX_RE, '')
+  return cleaned.trim()
 }
 
 export function msysToWinPath(path?: string | null): string | null {
@@ -11,11 +25,26 @@ export function msysToWinPath(path?: string | null): string | null {
   return `${match[1].toUpperCase()}:\\${rest.replace(/\//g, '\\')}`
 }
 
+export function wslToWinPath(path?: string | null): string | null {
+  if (!path) return null
+  const normalized = collapseSlashes(path.trim())
+  const match = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(normalized)
+  if (!match || match[1] === undefined) return null
+  const rest = match[2] ?? ''
+  return `${match[1].toUpperCase()}:\\${rest.replace(/\//g, '\\')}`
+}
+
+export function isCwdInsideProject(childPath?: string | null, rootPath?: string | null): boolean {
+  if (!childPath || !rootPath) return false
+  const convertedChild = wslToWinPath(childPath) || msysToWinPath(childPath) || childPath
+  const convertedRoot = wslToWinPath(rootPath) || msysToWinPath(rootPath) || rootPath
+  return isPathInsideProject(convertedChild, convertedRoot)
+}
+
 export function parseMsysTitle(title?: string | null): string | null {
   if (!title || !title.includes('/')) return null
-  // Strip trailing git branch indicator like "(main)" and command suffixes like " - npm run dev"
-  let cleaned = title.trim()
-  cleaned = cleaned.replace(/\s+[—–|-]\s+.*$/, '')
+  // Strip trailing command suffixes (without truncating "My Project - 2026") and git branch "(main)"
+  let cleaned = stripTitleCommandSuffix(title)
   cleaned = cleaned.replace(/\s+\([^)\r\n]*\)\s*$/, '')
   cleaned = cleaned.trim()
   if (!cleaned || !cleaned.includes('/')) return null
@@ -42,7 +71,7 @@ export function parseMsysTitle(title?: string | null): string | null {
 export function matchMsysPrompt(buffer?: string | null): string | null {
   if (!buffer) return null
   const match =
-    /(?<=\s)(\/[a-zA-Z](?:\/[^\r\n]*?)?)(?:[ \t]+\([^)\r\n]*\))?[ \t]*\r?\n[$#][ \t]*$/.exec(
+    /(?:^|(?<=\s))(\/[a-zA-Z](?:\/[^\r\n]*?)?)(?:[ \t]+\([^)\r\n]*\))?[ \t]*\r?\n[$#][ \t]*$/.exec(
       buffer
     )
   return match?.[1] ? collapseSlashes(match[1]) : null
@@ -53,8 +82,12 @@ export function matchMsysPrompt(buffer?: string | null): string | null {
 // dikonfigurasi lewat /etc/wsl.conf — kasus itu biarkan user yang adjusts.
 export function winPathToWsl(path?: string | null): string | null {
   if (!path) return null
-  const match = /^([a-zA-Z]):[\\/](.*)$/.exec(path.trim())
+  let cleaned = path.trim().replace(/^["']+|["']+$/g, '').trim()
+  if (/^[\\/]{2}[?.][\\/]/.test(cleaned) && !/^[\\/]{2}[?.][\\/]UNC[\\/]/i.test(cleaned)) {
+    cleaned = cleaned.slice(4)
+  }
+  const match = /^([a-zA-Z]):(?:[\\/](.*))?$/.exec(cleaned)
   if (!match || match[1] === undefined) return null
-  const rest = collapseSlashes((match[2] || '').replace(/\\/g, '/'))
+  const rest = collapseSlashes((match[2] || '').replace(/\\/g, '/')).replace(/^\/+|\/+$/g, '')
   return `/mnt/${match[1].toLowerCase()}${rest ? `/${rest}` : ''}`
 }

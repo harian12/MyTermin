@@ -23,11 +23,16 @@ export const parseGitRemote = (url: string): RemoteRepoInfo | null => {
   let host = ''
   let path = ''
 
-  // Format SCP: git@host:group/project(.git)
-  const sshScpMatch = clean.match(/^[a-zA-Z0-9_\-]+@([a-zA-Z0-9\.\-]+):(.+?)(?:\.git)?(?:\/)?$/)
+  // Format SCP: git@host:group/project(.git) atau git@host:2222/group/project(.git)
+  const sshScpMatch = clean.match(/^[a-zA-Z0-9_\-]+@([a-zA-Z0-9.\-]+):(.+?)(?:\.git)?(?:\/)?$/)
   if (sshScpMatch && sshScpMatch[1] && sshScpMatch[2]) {
     host = sshScpMatch[1].toLowerCase()
     path = sshScpMatch[2].replace(/^\/+/, '')
+    // Jika ada prefix port numerik pada URL SCP (mis. git@selfhost:2222/org/repo)
+    const portPrefixMatch = path.match(/^\d{2,5}\/(.+\/.+)$/)
+    if (portPrefixMatch && portPrefixMatch[1]) {
+      path = portPrefixMatch[1]
+    }
   } else {
     // Format URL: http(s):// atau ssh://
     try {
@@ -69,9 +74,51 @@ export const parseGitHubRemote = (url: string) => parseGitRemote(url)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let cachedRepoPath = ''
+let detectSeq = 0
 let fetchSeq = 0
 let jobsSeq = 0
-const cliAvailabilityCache: Partial<Record<GitCiProvider, boolean>> = {}
+let activePollRunId = 0
+const CLI_CACHE_TTL_MS = 60_000
+const cliAvailabilityCache: Partial<Record<GitCiProvider, { available: boolean; checkedAt: number }>> = {}
+const activeControllers = new Set<AbortController>()
+
+const abortAllRequests = () => {
+  for (const controller of activeControllers) {
+    try {
+      controller.abort()
+    } catch {
+      // Ignore abort errors
+    }
+  }
+  activeControllers.clear()
+}
+
+const fetchWithTimeout = async (
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Response> => {
+  const controller = new AbortController()
+  activeControllers.add(controller)
+  const timeoutId = setTimeout(() => {
+    controller.abort()
+  }, timeoutMs)
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    })
+  } finally {
+    clearTimeout(timeoutId)
+    activeControllers.delete(controller)
+  }
+}
+
+const isAbortError = (err: unknown): boolean => {
+  if (!err || typeof err !== 'object') return false
+  return (err as { name?: string }).name === 'AbortError'
+}
 
 const normRepoPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
@@ -109,8 +156,11 @@ export const useGitHubActions = () => {
   const currentRepoPath = () => activeWorkstation.value?.folderPath || ''
 
   const resetRepoState = () => {
+    detectSeq++
     fetchSeq++
     jobsSeq++
+    activePollRunId++
+    abortAllRequests()
     runs.value = []
     selectedRun.value = null
     jobs.value = []
@@ -119,7 +169,14 @@ export const useGitHubActions = () => {
     dataSource.value = null
     isLoadingRuns.value = false
     isLoadingJobs.value = false
+    isSyncingLive.value = false
     cachedRepoPath = ''
+  }
+
+  const resetCliCache = () => {
+    delete cliAvailabilityCache.github
+    delete cliAvailabilityCache.gitlab
+    delete cliAvailabilityCache.unknown
   }
 
   const runningCount = computed(() => {
@@ -155,9 +212,10 @@ export const useGitHubActions = () => {
       resetRepoState()
     }
 
+    const seq = ++detectSeq
     try {
       const url = await invoke<string>('git_get_remote_url', { repoPath: targetPath })
-      if (normRepoPath(currentRepoPath()) !== normTarget && !path) return null
+      if (seq !== detectSeq || normRepoPath(currentRepoPath()) !== normTarget) return null
       const parsed = parseGitRemote(url)
       if (parsed) {
         repoInfo.value = parsed
@@ -170,7 +228,7 @@ export const useGitHubActions = () => {
         return null
       }
     } catch (e: any) {
-      if (normRepoPath(currentRepoPath()) !== normTarget && !path) return null
+      if (seq !== detectSeq || normRepoPath(currentRepoPath()) !== normTarget) return null
       repoInfo.value = null
       cachedRepoPath = normTarget
       errorMsg.value = `Gagal membaca remote origin: ${e?.message || e}`
@@ -178,11 +236,12 @@ export const useGitHubActions = () => {
     }
   }
 
-  const checkCliAvailable = async (provider: GitCiProvider): Promise<boolean> => {
+  const checkCliAvailable = async (provider: GitCiProvider, forceRefresh = false): Promise<boolean> => {
     if (!isTauri()) return false
-    if (provider in cliAvailabilityCache) {
-      isCliAvailable.value = Boolean(cliAvailabilityCache[provider])
-      return isCliAvailable.value
+    const cached = cliAvailabilityCache[provider]
+    if (!forceRefresh && cached && Date.now() - cached.checkedAt < CLI_CACHE_TTL_MS) {
+      isCliAvailable.value = cached.available
+      return cached.available
     }
     try {
       let avail = false
@@ -191,11 +250,11 @@ export const useGitHubActions = () => {
       } else if (provider === 'gitlab') {
         avail = await invoke<boolean>('glab_is_available')
       }
-      cliAvailabilityCache[provider] = avail
+      cliAvailabilityCache[provider] = { available: avail, checkedAt: Date.now() }
       isCliAvailable.value = avail
       return avail
     } catch {
-      cliAvailabilityCache[provider] = false
+      cliAvailabilityCache[provider] = { available: false, checkedAt: Date.now() }
       isCliAvailable.value = false
       return false
     }
@@ -226,7 +285,7 @@ export const useGitHubActions = () => {
     }
   }
 
-  const fetchRuns = async (branch?: string, silent = false) => {
+  const fetchRuns = async (branch?: string, silent = false, forceRefreshCli = false) => {
     const path = currentRepoPath()
     const normPath = normRepoPath(path)
     if (!path) {
@@ -253,7 +312,10 @@ export const useGitHubActions = () => {
         return
       }
 
-      await checkCliAvailable(repo.provider)
+      if (forceRefreshCli) {
+        resetCliCache()
+      }
+      await checkCliAvailable(repo.provider, forceRefreshCli)
       if (seq !== fetchSeq || normRepoPath(currentRepoPath()) !== normPath) return
 
       let nextRuns: GitHubActionRun[] | null = null
@@ -310,7 +372,7 @@ export const useGitHubActions = () => {
             headers['Authorization'] = `Bearer ${token}`
           }
 
-          const res = await fetch(apiUrl, { headers, cache: 'no-store' })
+          const res = await fetchWithTimeout(apiUrl, { headers, cache: 'no-store' })
           if (!res.ok) {
             if (res.status === 404) {
               throw new Error(`Repositori ${repo.projectPath} tidak ditemukan atau private (masukkan GitHub Token di Pengaturan).`)
@@ -396,7 +458,7 @@ export const useGitHubActions = () => {
             headers['PRIVATE-TOKEN'] = token
           }
 
-          const res = await fetch(apiUrl, { headers, cache: 'no-store' })
+          const res = await fetchWithTimeout(apiUrl, { headers, cache: 'no-store' })
           if (!res.ok) {
             if (res.status === 404) {
               throw new Error(`Project GitLab ${repo.projectPath} tidak ditemukan atau private (masukkan GitLab Token di Pengaturan).`)
@@ -435,6 +497,7 @@ export const useGitHubActions = () => {
 
       if (seq !== fetchSeq || normRepoPath(currentRepoPath()) !== normPath) return
 
+      errorMsg.value = null
       if (nextRuns !== null) {
         runs.value = nextRuns
       }
@@ -462,6 +525,7 @@ export const useGitHubActions = () => {
       }
     } catch (e: any) {
       if (seq !== fetchSeq || normRepoPath(currentRepoPath()) !== normPath) return
+      if (isAbortError(e)) return
       if (!silent) {
         errorMsg.value = e?.message || String(e)
         runs.value = []
@@ -538,7 +602,7 @@ export const useGitHubActions = () => {
             headers['Authorization'] = `Bearer ${token}`
           }
 
-          const res = await fetch(`https://api.github.com/repos/${repo.projectPath}/actions/runs/${run.id}/jobs?_t=${Date.now()}`, {
+          const res = await fetchWithTimeout(`https://api.github.com/repos/${repo.projectPath}/actions/runs/${run.id}/jobs?_t=${Date.now()}`, {
             headers,
             cache: 'no-store'
           })
@@ -574,7 +638,7 @@ export const useGitHubActions = () => {
           headers['PRIVATE-TOKEN'] = token
         }
 
-        const res = await fetch(`https://${repo.host}/api/v4/projects/${repo.encodedPath}/pipelines/${run.id}/jobs?_t=${Date.now()}`, {
+        const res = await fetchWithTimeout(`https://${repo.host}/api/v4/projects/${repo.encodedPath}/pipelines/${run.id}/jobs?_t=${Date.now()}`, {
           headers,
           cache: 'no-store'
         })
@@ -602,8 +666,8 @@ export const useGitHubActions = () => {
       if (nextJobs !== null) {
         jobs.value = nextJobs
       }
-    } catch {
-      if (!silent && seq === jobsSeq) {
+    } catch (e: any) {
+      if (!silent && seq === jobsSeq && !isAbortError(e)) {
         jobs.value = []
       }
     } finally {
@@ -633,22 +697,27 @@ export const useGitHubActions = () => {
       }
 
       // Hit countdown 1 -> 0: Mulai proses sinkronisasi fresh
+      const pollId = ++activePollRunId
       pollCountdown.value = 0
       isSyncingLive.value = true
       try {
         // fetchRuns sudah otomatis memanggil selectRun untuk run terpilih
         await fetchRuns(activeBranchFilter.value, true)
-        const now = new Date()
-        lastSyncTime.value = now.toLocaleTimeString(undefined, {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit'
-        })
+        if (pollId === activePollRunId && isPollingActive.value) {
+          const now = new Date()
+          lastSyncTime.value = now.toLocaleTimeString(undefined, {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+          })
+        }
       } catch {
         // silent
       } finally {
-        isSyncingLive.value = false
-        pollCountdown.value = intervalSec
+        if (pollId === activePollRunId) {
+          isSyncingLive.value = false
+          pollCountdown.value = intervalSec
+        }
       }
     }, 1000)
   }
@@ -658,7 +727,10 @@ export const useGitHubActions = () => {
       clearInterval(pollTimer)
       pollTimer = null
     }
+    activePollRunId++
+    abortAllRequests()
     isPollingActive.value = false
+    isSyncingLive.value = false
   }
 
   const rerunRun = async (runId: number): Promise<{ ok: boolean; error?: string }> => {
@@ -682,7 +754,7 @@ export const useGitHubActions = () => {
         if (!token) {
           return { ok: false, error: 'GitHub Token belum dikonfigurasi dan gh CLI tidak tersedia.' }
         }
-        const res = await fetch(`https://api.github.com/repos/${repo.projectPath}/actions/runs/${runId}/rerun`, {
+        const res = await fetchWithTimeout(`https://api.github.com/repos/${repo.projectPath}/actions/runs/${runId}/rerun`, {
           method: 'POST',
           headers: {
             Accept: 'application/vnd.github+json',
@@ -706,7 +778,7 @@ export const useGitHubActions = () => {
         if (!token) {
           return { ok: false, error: 'GitLab Token belum dikonfigurasi dan glab CLI tidak tersedia.' }
         }
-        const res = await fetch(`https://${repo.host}/api/v4/projects/${repo.encodedPath}/pipelines/${runId}/retry`, {
+        const res = await fetchWithTimeout(`https://${repo.host}/api/v4/projects/${repo.encodedPath}/pipelines/${runId}/retry`, {
           method: 'POST',
           headers: {
             Accept: 'application/json',
@@ -748,7 +820,7 @@ export const useGitHubActions = () => {
         if (!token) {
           return { ok: false, error: 'GitHub Token belum dikonfigurasi dan gh CLI tidak tersedia.' }
         }
-        const res = await fetch(`https://api.github.com/repos/${repo.projectPath}/actions/runs/${runId}/cancel`, {
+        const res = await fetchWithTimeout(`https://api.github.com/repos/${repo.projectPath}/actions/runs/${runId}/cancel`, {
           method: 'POST',
           headers: {
             Accept: 'application/vnd.github+json',
@@ -772,7 +844,7 @@ export const useGitHubActions = () => {
         if (!token) {
           return { ok: false, error: 'GitLab Token belum dikonfigurasi dan glab CLI tidak tersedia.' }
         }
-        const res = await fetch(`https://${repo.host}/api/v4/projects/${repo.encodedPath}/pipelines/${runId}/cancel`, {
+        const res = await fetchWithTimeout(`https://${repo.host}/api/v4/projects/${repo.encodedPath}/pipelines/${runId}/cancel`, {
           method: 'POST',
           headers: {
             Accept: 'application/json',
@@ -826,6 +898,7 @@ export const useGitHubActions = () => {
     pollCountdown,
     lastSyncTime,
     resetRepoState,
+    resetCliCache,
     detectRepo,
     fetchRuns,
     selectRun,

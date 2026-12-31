@@ -6,6 +6,7 @@ export interface DiagnosticEntry {
 }
 
 const MAX_ENTRIES = 200
+const MAX_MESSAGE_LEN = 2000
 
 // Ring buffer error terakhir supaya bisa dilampirkan ke bug report
 // tanpa perlu menggali DevTools manually.
@@ -14,8 +15,12 @@ export const useDiagnostics = () => {
   const runtimeErrors = useState<number>('diagnostics-runtime-errors', () => 0)
 
   const log = (level: DiagnosticEntry['level'], scope: string, message: string) => {
-    const entry: DiagnosticEntry = { at: Date.now(), level, scope, message }
-    entries.value = [...entries.value, entry].slice(-MAX_ENTRIES)
+    const safeMsg = message.length > MAX_MESSAGE_LEN ? `${message.slice(0, MAX_MESSAGE_LEN)}…` : message
+    const entry: DiagnosticEntry = { at: Date.now(), level, scope, message: safeMsg }
+    entries.value.push(entry)
+    if (entries.value.length > MAX_ENTRIES) {
+      entries.value.splice(0, entries.value.length - MAX_ENTRIES)
+    }
     if (level === 'error') runtimeErrors.value += 1
   }
 

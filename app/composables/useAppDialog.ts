@@ -2,6 +2,7 @@ export type AppDialogVariant = 'primary' | 'destructive' | 'warning' | 'info'
 
 export interface DialogState {
   isOpen: boolean
+  dialogId: number
   type: 'alert' | 'confirm' | 'prompt'
   title: string
   message: string
@@ -13,13 +14,21 @@ export interface DialogState {
   resolve: (value: any) => void
 }
 
-type QueuedDialog = Omit<DialogState, 'isOpen'>
+type QueuedDialog = Omit<DialogState, 'isOpen' | 'dialogId'>
 
 const dialogQueue: QueuedDialog[] = []
+let nextDialogId = 0
+
+const getCancelValue = (type: DialogState['type']) => {
+  if (type === 'prompt') return null
+  if (type === 'confirm') return false
+  return undefined
+}
 
 export const useAppDialog = () => {
   const dialog = useState<DialogState>('app-global-dialog-state', () => ({
     isOpen: false,
+    dialogId: 0,
     type: 'alert',
     title: '',
     message: '',
@@ -34,11 +43,16 @@ export const useAppDialog = () => {
   const presentNext = () => {
     const next = dialogQueue.shift()
     if (!next) {
-      dialog.value.isOpen = false
+      dialog.value = {
+        ...dialog.value,
+        isOpen: false,
+        resolve: () => {}
+      }
       return
     }
     dialog.value = {
       isOpen: true,
+      dialogId: ++nextDialogId,
       ...next
     }
   }
@@ -49,8 +63,29 @@ export const useAppDialog = () => {
     } else {
       dialog.value = {
         isOpen: true,
+        dialogId: ++nextDialogId,
         ...entry
       }
+    }
+  }
+
+  const dismissAllDialogs = () => {
+    const pendingQueue = dialogQueue.splice(0, dialogQueue.length)
+    const active = dialog.value
+    const activeResolve = active.isOpen ? active.resolve : null
+    const activeCancelVal = getCancelValue(active.type)
+
+    dialog.value = {
+      ...active,
+      isOpen: false,
+      resolve: () => {}
+    }
+
+    if (activeResolve) {
+      activeResolve(activeCancelVal)
+    }
+    for (const entry of pendingQueue) {
+      entry.resolve(getCancelValue(entry.type))
     }
   }
 
@@ -134,6 +169,7 @@ export const useAppDialog = () => {
 
   return {
     dialog,
+    dismissAllDialogs,
     showAppAlert,
     showAppConfirm,
     showAppPrompt

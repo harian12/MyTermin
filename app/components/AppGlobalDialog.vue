@@ -2,8 +2,11 @@
 import { ref, watch, nextTick, onBeforeUnmount } from 'vue'
 import { AlertCircle, HelpCircle, Info, Edit3, X } from 'lucide-vue-next'
 import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
 
-const { dialog } = useAppDialog()
+const MODAL_ID = 'app-global-dialog'
+const { dialog, dismissAllDialogs } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
 const containerRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
 
@@ -28,14 +31,15 @@ const handleCancel = () => {
 }
 
 const handleWindowKeydown = (e: KeyboardEvent) => {
-  if (!dialog.value.isOpen) return
+  if (!dialog.value.isOpen || !isTopModal(MODAL_ID)) return
+  if (e.repeat || e.isComposing) return
   if (e.key === 'Escape') {
     e.preventDefault()
     e.stopPropagation()
     handleCancel()
   } else if (e.key === 'Enter') {
     const target = e.target as HTMLElement | null
-    if (target && target.tagName === 'BUTTON') return
+    if (target && (target.tagName === 'BUTTON' || target.tagName === 'TEXTAREA')) return
     e.preventDefault()
     e.stopPropagation()
     handleConfirm()
@@ -53,11 +57,13 @@ const detachKeyListener = () => {
 }
 
 watch(
-  () => dialog.value.isOpen,
-  (open) => {
-    if (open) {
+  () => (dialog.value.isOpen ? dialog.value.dialogId : 0),
+  (activeId) => {
+    if (activeId > 0) {
+      pushModal(MODAL_ID, handleCancel)
       attachKeyListener()
       nextTick(() => {
+        if (dialog.value.dialogId !== activeId || !dialog.value.isOpen) return
         if (dialog.value.type === 'prompt') {
           inputRef.value?.focus()
           inputRef.value?.select()
@@ -66,6 +72,7 @@ watch(
         }
       })
     } else {
+      removeModal(MODAL_ID)
       detachKeyListener()
     }
   },
@@ -73,7 +80,9 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  removeModal(MODAL_ID)
   detachKeyListener()
+  dismissAllDialogs()
 })
 </script>
 
@@ -82,7 +91,7 @@ onBeforeUnmount(() => {
     <div
       v-if="dialog.isOpen"
       class="fixed inset-0 z-[200] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 font-sans select-none"
-      @click="handleCancel"
+      @mousedown.self="handleCancel"
     >
       <div
         ref="containerRef"
@@ -91,7 +100,6 @@ onBeforeUnmount(() => {
         :aria-label="dialog.title"
         tabindex="-1"
         class="bg-[#181924] border border-border/90 rounded-xl p-5 max-w-md w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-100 outline-none"
-        @click.stop
       >
         <!-- Dialog Header -->
         <div class="flex items-start gap-3">

@@ -1,14 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import {
   GitBranch,
   X,
-  Plus,
   Terminal,
   Trash2,
   FolderGit2,
   FolderPlus,
-  ArrowRight,
   Split,
   FolderOpen,
   RefreshCw
@@ -17,6 +15,7 @@ import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useGitExtras } from '~/composables/useGitExtras'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
 
 interface Props {
   open: boolean
@@ -30,16 +29,31 @@ const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
 }>()
 
+const MODAL_ID = 'git-branch-modal'
 const activeTab = ref<'branches' | 'worktrees'>('branches')
 
 const { gitBranch, gitBranchesList, fetchBranches, switchBranch, createBranch, setWorkstationFolder } = useProjectExplorer()
-const { worktreeList, refreshWorktrees, addWorktree, removeWorktree, fetchAll, isBusy } = useGitExtras()
+const { worktreeList, refreshWorktrees, addWorktree, removeWorktree, fetchAll, isBusy, lastError } = useGitExtras()
 const { activeWorkstation, addTerminal } = useWorkspaceStore()
-const { showAppAlert, showAppConfirm } = useAppDialog()
+const { showAppAlert, showAppConfirm, dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
 
 const newBranchName = ref('')
 const isCreatingBranch = ref(false)
+const isSwitchingBranch = ref(false)
 const isFetchingModal = ref(false)
+
+const closeModal = () => {
+  emit('update:open', false)
+}
+
+const handleEscapeKey = (e: KeyboardEvent) => {
+  if (!props.open || !isTopModal(MODAL_ID) || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing || e.key !== 'Escape') return
+  e.preventDefault()
+  e.stopPropagation()
+  closeModal()
+}
 
 const handleFetchRemote = async () => {
   if (isFetchingModal.value) return
@@ -59,11 +73,59 @@ const createNewBranchForWorktree = ref(false)
 const newWorktreeBranchName = ref('')
 const isAddingWorktree = ref(false)
 
+const normRepo = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 const repoRoot = computed(() => activeWorkstation.value?.folderPath || '')
 const repoBaseName = computed(() => {
-  const p = repoRoot.value.replace(/[\\/]+$/, '')
-  return p.split(/[\\/]/).pop() || 'project'
+  const cleaned = repoRoot.value.replace(/[\\/]+$/, '')
+  if (!cleaned || /^[a-zA-Z]:$/.test(cleaned)) return 'project'
+  return cleaned.split(/[\\/]/).pop() || 'project'
 })
+
+const getPathSeparator = (p: string): string => (p.includes('\\') ? '\\' : '/')
+const isRootDir = (p: string): boolean => {
+  const cleaned = p.replace(/[\\/]+$/, '')
+  return cleaned === '' || /^[a-zA-Z]:$/.test(cleaned)
+}
+const isAbsolutePath = (p: string): boolean => {
+  return /^(\\\\|[a-zA-Z]:[\\/]|\/)/.test(p.trim())
+}
+const buildSiblingWorktreePath = (rootPath: string, folderName: string): string => {
+  const sep = getPathSeparator(rootPath)
+  const cleaned = rootPath.replace(/[\\/]+$/, '')
+  if (isRootDir(cleaned)) {
+    return `${cleaned}${sep}${folderName}`
+  }
+  const parent = cleaned.replace(/[\\/][^\\/]+$/, '')
+  return `${parent}${sep}${folderName}`
+}
+const ensureUniqueFolderName = (baseName: string): string => {
+  const existing = new Set(
+    worktreeList.value.map(w => w.path.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop()?.toLowerCase() || '')
+  )
+  existing.add(repoBaseName.value.toLowerCase())
+  if (!existing.has(baseName.toLowerCase())) return baseName
+  let suffix = 2
+  while (existing.has(`${baseName}-${suffix}`.toLowerCase()) && suffix < 100) {
+    suffix++
+  }
+  return `${baseName}-${suffix}`
+}
+
+const resetForms = () => {
+  newBranchName.value = ''
+  selectedWorktreeBranch.value = ''
+  customWorktreeName.value = ''
+  createNewBranchForWorktree.value = false
+  newWorktreeBranchName.value = ''
+}
+
+watch(
+  () => normRepo(repoRoot.value),
+  (nextRepo, prevRepo) => {
+    if (nextRepo === prevRepo) return
+    resetForms()
+  }
+)
 
 // Otomatis buat saran nama folder worktree
 watch(
@@ -74,7 +136,7 @@ watch(
       : selectedWorktreeBranch.value.trim()
     if (branch) {
       const sanitized = branch.replace(/[^a-zA-Z0-9._-]/g, '-')
-      customWorktreeName.value = `${repoBaseName.value}-${sanitized}`
+      customWorktreeName.value = ensureUniqueFolderName(`${repoBaseName.value}-${sanitized}`)
     } else {
       customWorktreeName.value = ''
     }
@@ -85,6 +147,10 @@ watch(
   () => props.open,
   async (isOpen) => {
     if (isOpen) {
+      pushModal(MODAL_ID, closeModal)
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleEscapeKey, true)
+      }
       if (props.defaultTab) {
         activeTab.value = props.defaultTab
       }
@@ -92,15 +158,33 @@ watch(
       if (gitBranchesList.value.length > 0 && !selectedWorktreeBranch.value) {
         selectedWorktreeBranch.value = gitBranchesList.value.find(b => b !== gitBranch.value) || gitBranchesList.value[0] || ''
       }
+    } else {
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleEscapeKey, true)
+      }
     }
   },
   { immediate: true }
 )
 
+onBeforeUnmount(() => {
+  removeModal(MODAL_ID)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleEscapeKey, true)
+  }
+})
+
 const handleSwitchBranch = async (branchName: string) => {
-  const ok = await switchBranch(branchName)
-  if (ok !== false) {
-    emit('update:open', false)
+  if (branchName === gitBranch.value || isSwitchingBranch.value || isBusy.value) return
+  isSwitchingBranch.value = true
+  try {
+    const ok = await switchBranch(branchName)
+    if (ok !== false) {
+      emit('update:open', false)
+    }
+  } finally {
+    isSwitchingBranch.value = false
   }
 }
 
@@ -116,15 +200,6 @@ const handleCreateBranch = async () => {
   } finally {
     isCreatingBranch.value = false
   }
-}
-
-const getParentDir = (p: string): string => {
-  const cleaned = p.replace(/[\\/]+$/, '')
-  return cleaned.replace(/[\\/][^\\/]+$/, '')
-}
-
-const isAbsolutePath = (p: string): boolean => {
-  return /^(\\\\|[a-zA-Z]:[\\/]|\/)/.test(p.trim())
 }
 
 // Buka terminal baru langsung di folder worktree yang sudah ada
@@ -144,7 +219,7 @@ const handleSwitchWorkstationToWorktree = async (wtPath: string) => {
 
 // Shortcut cepat: Dari daftar branch, langsung buka di worktree & terminal baru
 const handleQuickOpenBranchInWorktree = async (branchName: string) => {
-  if (!repoRoot.value) return
+  if (!repoRoot.value || isAddingWorktree.value || isBusy.value) return
 
   // Cek apakah worktree untuk branch ini sudah ada
   const existing = worktreeList.value.find(
@@ -155,10 +230,10 @@ const handleQuickOpenBranchInWorktree = async (branchName: string) => {
     return
   }
 
-  // Buat folder worktree di sibling directory
+  // Buat folder worktree di sibling directory secara lintas platform
   const sanitized = branchName.replace(/[^a-zA-Z0-9._-]/g, '-')
-  const parentDir = getParentDir(repoRoot.value)
-  const targetPath = `${parentDir}\\${repoBaseName.value}-${sanitized}`
+  const uniqueName = ensureUniqueFolderName(`${repoBaseName.value}-${sanitized}`)
+  const targetPath = buildSiblingWorktreePath(repoRoot.value, uniqueName)
 
   isAddingWorktree.value = true
   try {
@@ -171,9 +246,16 @@ const handleQuickOpenBranchInWorktree = async (branchName: string) => {
   }
 }
 
+const isWorktreeSubmitDisabled = computed(() => {
+  const hasBranch = createNewBranchForWorktree.value
+    ? newWorktreeBranchName.value.trim().length > 0
+    : selectedWorktreeBranch.value.trim().length > 0
+  return !hasBranch || !customWorktreeName.value.trim() || isAddingWorktree.value || isBusy.value
+})
+
 // Submit form pembuatan worktree baru
 const handleCreateWorktreeSubmit = async () => {
-  if (!repoRoot.value || isAddingWorktree.value) return
+  if (!repoRoot.value || isAddingWorktree.value || isBusy.value) return
 
   const branch = createNewBranchForWorktree.value
     ? newWorktreeBranchName.value.trim()
@@ -189,10 +271,9 @@ const handleCreateWorktreeSubmit = async () => {
     return
   }
 
-  const parentDir = getParentDir(repoRoot.value)
   const targetPath = isAbsolutePath(folderName)
     ? folderName
-    : `${parentDir}\\${folderName}`
+    : buildSiblingWorktreePath(repoRoot.value, folderName)
 
   isAddingWorktree.value = true
   try {
@@ -205,8 +286,9 @@ const handleCreateWorktreeSubmit = async () => {
   }
 }
 
-// Hapus worktree (coba hapus aman dulu, lalu tawarkan force bila ada perubahan belum disimpan)
+// Hapus worktree (coba hapus aman dulu, tawarkan force hanya jika error terkait perubahan/untracked)
 const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
+  if (isBusy.value) return
   const confirmed = await showAppConfirm(
     `Apakah Anda yakin ingin menghapus worktree "${branchName}" di folder "${wtPath}"?`,
     'Hapus Worktree',
@@ -217,8 +299,11 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
 
   const res = await removeWorktree(wtPath, false)
   if (res === null) {
+    const errText = lastError.value || ''
+    const canOfferForce = /modified or untracked|contains modified|not empty|use --force|dirty/i.test(errText)
+    if (!canOfferForce) return
     const forceConfirmed = await showAppConfirm(
-      `Worktree "${branchName}" tidak bisa dihapus secara aman (kemungkinan masih ada perubahan belum di-commit atau file untracked).\n\nPaksa hapus worktree beserta seluruh perubahan di "${wtPath}"?`,
+      `Worktree "${branchName}" masih memiliki perubahan belum di-commit atau file untracked.\n\nPaksa hapus worktree beserta seluruh perubahan di "${wtPath}"?`,
       'Paksa Hapus Worktree',
       'destructive',
       'Paksa Hapus'
@@ -235,11 +320,10 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
     <div
       v-if="open"
       class="fixed inset-0 z-[120] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 font-sans select-none"
-      @click="emit('update:open', false)"
+      @mousedown.self="closeModal"
     >
       <div
         class="bg-[#181924] border border-border rounded-xl p-4 w-full max-w-lg shadow-2xl space-y-3.5 animate-in zoom-in-95 duration-100"
-        @click.stop
       >
         <!-- Modal Header -->
         <div class="flex items-center justify-between border-b border-border/50 pb-2.5">
@@ -251,7 +335,7 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
             <UiTooltip text="Fetch branch & commit terbaru dari remote GitHub" side="bottom">
               <button
                 class="px-2 py-1 hover:bg-white/10 rounded-md text-muted-foreground hover:text-foreground transition-colors cursor-pointer flex items-center gap-1 text-[11px]"
-                :disabled="isFetchingModal"
+                :disabled="isFetchingModal || isBusy"
                 @click="handleFetchRemote"
               >
                 <RefreshCw :class="['w-3.5 h-3.5', isFetchingModal ? 'animate-spin text-primary' : '']" />
@@ -260,7 +344,7 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
             </UiTooltip>
             <button
               class="p-1 hover:bg-white/10 rounded-md text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-              @click="emit('update:open', false)"
+              @click="closeModal"
             >
               <X class="w-4 h-4" />
             </button>
@@ -307,7 +391,7 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
               @keydown.enter="handleCreateBranch"
             />
             <button
-              :disabled="!newBranchName.trim() || isCreatingBranch"
+              :disabled="!newBranchName.trim() || isCreatingBranch || isBusy"
               class="px-3.5 py-1.5 bg-primary hover:bg-primary/90 text-primary-foreground text-xs rounded-lg font-medium transition-colors disabled:opacity-40 flex-shrink-0 whitespace-nowrap shadow-sm cursor-pointer"
               @click="handleCreateBranch"
             >
@@ -328,7 +412,8 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
               ]"
             >
               <div
-                class="flex items-center gap-2 min-w-0 flex-1 pr-2 cursor-pointer"
+                class="flex items-center gap-2 min-w-0 flex-1 pr-2"
+                :class="b === gitBranch ? 'cursor-default' : 'cursor-pointer'"
                 :title="b === gitBranch ? 'Branch aktif saat ini' : `Klik untuk switch ke branch ${b}`"
                 @click="handleSwitchBranch(b)"
               >
@@ -345,7 +430,8 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
               <!-- Quick Action: Buka di Worktree & Terminal Baru -->
               <UiTooltip text="Buka branch ini di Terminal Worktree baru (tanpa ganti branch aktif)" side="left">
                 <button
-                  class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-primary/20 text-primary hover:text-primary/90 transition-all flex items-center gap-1 text-[10px] font-sans font-medium cursor-pointer"
+                  :disabled="isAddingWorktree || isBusy"
+                  class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-primary/20 text-primary hover:text-primary/90 transition-all flex items-center gap-1 text-[10px] font-sans font-medium cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                   @click.stop="handleQuickOpenBranchInWorktree(b)"
                 >
                   <Split class="w-3 h-3" />
@@ -414,7 +500,8 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
 
                   <UiTooltip v-if="!wt.is_main" text="Hapus worktree ini dari disk" side="top">
                     <button
-                      class="p-1 rounded hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 transition-colors cursor-pointer"
+                      :disabled="isBusy"
+                      class="p-1 rounded hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       @click="handleRemoveWorktree(wt.path, wt.branch)"
                     >
                       <Trash2 class="w-3.5 h-3.5" />
@@ -480,7 +567,7 @@ const handleRemoveWorktree = async (wtPath: string, branchName: string) => {
             </div>
 
             <button
-              :disabled="(!selectedWorktreeBranch && !newWorktreeBranchName.trim()) || !customWorktreeName.trim() || isAddingWorktree"
+              :disabled="isWorktreeSubmitDisabled"
               class="w-full py-1.5 px-3 bg-primary hover:bg-primary/90 text-primary-foreground text-xs rounded-lg font-medium transition-colors disabled:opacity-40 flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
               @click="handleCreateWorktreeSubmit"
             >

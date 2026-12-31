@@ -1,8 +1,8 @@
 <script setup lang="ts">
+import { invoke } from '@tauri-apps/api/core'
 import {
   FolderKanban,
   FolderOpen,
-  Folder,
   Plus,
   RefreshCw,
   ChevronLeft,
@@ -13,8 +13,6 @@ import {
   Columns2,
   Rows2,
   LayoutGrid as GridIcon,
-  Sparkles,
-  Command,
   Copy,
   Scissors,
   ClipboardPaste,
@@ -34,13 +32,6 @@ import {
   RotateCcw,
   UploadCloud,
   DownloadCloud,
-  FileCode,
-  FileText,
-  FileJson,
-  FileSpreadsheet,
-  File,
-  Image,
-  Layers,
   History,
   Minus,
   List,
@@ -56,6 +47,8 @@ import {
 import type { FileEntry } from '~/types/terminal'
 import type { GitTreeNode } from '~/components/GitFileTreeItem.vue'
 import SidebarSearchPane from '~/components/SidebarSearchPane.vue'
+import { getFileIcon } from '~/utils/fileIcons'
+import { getParentDirPath } from '~/composables/useProjectExplorer'
 
 const {
   activeWorkstation,
@@ -119,13 +112,24 @@ const {
   isEntryOrChildrenChanged,
   loadExpandedFolders,
   collapseAllFolders: collapseAllFoldersAction,
-  refreshExplorerTree
+  refreshExplorerTree,
+  refreshFolder,
+  explorerDirtyFolders
 } = useProjectExplorer()
 
-const { openFile, openGitDiffTab } = useEditorStore()
+const { openFile, openGitDiffTab, reloadFileIfClean, closeFilesMatching } = useEditorStore()
 const { showAppAlert, showAppConfirm, showAppPrompt, dialog: appDialog } = useAppDialog()
 const { copyToClipboard } = useTauriPty()
 const { runningCount: actionsRunningCount } = useGitHubActions()
+const {
+  showGitBranchModal,
+  showGitGraphModal,
+  showGitStashModal,
+  showBranchCompareModal,
+  showGitActionsModal,
+  openBranchModal: openSharedBranchModal
+} = useGitModals()
+const { hasAnyModal } = useModalStack()
 
 const emit = defineEmits<{
   (e: 'open-presets'): void
@@ -147,12 +151,39 @@ const isCommitting = ref(false)
 const isPushing = ref(false)
 const isPulling = ref(false)
 const commitResultMsg = ref<string | null>(null)
-const showBranchPicker = ref(false)
-const showGitGraphModal = ref(false)
-const showBranchCompareModal = ref(false)
-const showGitActionsModal = ref(false)
 const showCommitHistory = ref(false)
 const gitViewMode = ref<'tree' | 'list'>('tree')
+const GIT_LIST_PAGE_SIZE = 200
+const stagedListLimit = ref(GIT_LIST_PAGE_SIZE)
+const unstagedListLimit = ref(GIT_LIST_PAGE_SIZE)
+const untrackedListLimit = ref(GIT_LIST_PAGE_SIZE)
+
+const decorateGitListItem = (item: { path: string; name: string; status: string; is_staged?: boolean; is_untracked?: boolean }) => ({
+  item,
+  dirPath: item.path.includes('/') ? item.path.substring(0, item.path.lastIndexOf('/')) : '',
+  iconMeta: getFileIcon(item.name)
+})
+
+const stagedListItems = computed(() =>
+  (gitOverview.value.staged || []).slice(0, stagedListLimit.value).map(decorateGitListItem)
+)
+const stagedRemaining = computed(() =>
+  Math.max(0, (gitOverview.value.staged?.length || 0) - stagedListLimit.value)
+)
+
+const unstagedListItems = computed(() =>
+  (gitOverview.value.unstaged || []).slice(0, unstagedListLimit.value).map(decorateGitListItem)
+)
+const unstagedRemaining = computed(() =>
+  Math.max(0, (gitOverview.value.unstaged?.length || 0) - unstagedListLimit.value)
+)
+
+const untrackedListItems = computed(() =>
+  (gitOverview.value.untracked || []).slice(0, untrackedListLimit.value).map(decorateGitListItem)
+)
+const untrackedRemaining = computed(() =>
+  Math.max(0, (gitOverview.value.untracked?.length || 0) - untrackedListLimit.value)
+)
 
 // Helper untuk membangun struktur folder tree dari daftar Git File Entry (O(N) dengan Map)
 const buildGitTree = (files: { path: string; name: string; status: string; is_staged?: boolean; is_untracked?: boolean }[]): GitTreeNode[] => {
@@ -295,20 +326,21 @@ const handlePasteEntry = async (targetEntry?: FileEntry | null) => {
   if (targetEntry) {
     targetFolder = targetEntry.is_dir
       ? targetEntry.path
-      : targetEntry.path.substring(0, Math.max(targetEntry.path.lastIndexOf('\\'), targetEntry.path.lastIndexOf('/')))
+      : getParentDirPath(targetEntry.path)
   }
   if (!targetFolder) return
   const ok = await pasteToTarget(targetFolder)
-  if (ok) {
-    await loadProjectFiles()
+  if (ok && normRepoKey(targetFolder) === normRepoKey(activeWorkstation.value?.folderPath)) {
+    await loadRootEntriesOnly()
   }
 }
 
 const handleDuplicateEntry = async (entry?: FileEntry | null) => {
   if (!entry) return
+  const parentDir = getParentDirPath(entry.path)
   const ok = await duplicateEntry(entry)
-  if (ok) {
-    await loadProjectFiles()
+  if (ok && normRepoKey(parentDir) === normRepoKey(activeWorkstation.value?.folderPath)) {
+    await loadRootEntriesOnly()
   }
 }
 
@@ -321,7 +353,10 @@ const handleRootHeaderDragOver = (e: DragEvent) => {
   isRootHeaderDragOver.value = true
 }
 
-const handleRootHeaderDragLeave = () => {
+const handleRootHeaderDragLeave = (e: DragEvent) => {
+  const current = e.currentTarget as HTMLElement | null
+  const related = e.relatedTarget as Node | null
+  if (current && related && current.contains(related)) return
   isRootHeaderDragOver.value = false
 }
 
@@ -329,12 +364,14 @@ const handleRootHeaderDrop = async (e: DragEvent) => {
   if (!activeWorkstation.value?.folderPath) return
   e.preventDefault()
   isRootHeaderDragOver.value = false
+  const isDirRaw = e.dataTransfer?.getData('application/x-mytermin-isdir')
+  if (isDirRaw !== '1' && isDirRaw !== '0') return
   const sourcePath = e.dataTransfer?.getData('text/plain')
   if (!sourcePath) return
 
-  const ok = await moveEntryToFolder(sourcePath, activeWorkstation.value.folderPath)
+  const ok = await moveEntryToFolder(sourcePath, activeWorkstation.value.folderPath, isDirRaw === '1')
   if (ok) {
-    await loadProjectFiles()
+    await loadRootEntriesOnly()
   }
 }
 
@@ -347,7 +384,10 @@ const handleContainerDragOver = (e: DragEvent) => {
   isContainerDragOver.value = true
 }
 
-const handleContainerDragLeave = () => {
+const handleContainerDragLeave = (e: DragEvent) => {
+  const current = e.currentTarget as HTMLElement | null
+  const related = e.relatedTarget as Node | null
+  if (current && related && current.contains(related)) return
   isContainerDragOver.value = false
 }
 
@@ -355,12 +395,14 @@ const handleContainerDrop = async (e: DragEvent) => {
   if (!activeWorkstation.value?.folderPath) return
   e.preventDefault()
   isContainerDragOver.value = false
+  const isDirRaw = e.dataTransfer?.getData('application/x-mytermin-isdir')
+  if (isDirRaw !== '1' && isDirRaw !== '0') return
   const sourcePath = e.dataTransfer?.getData('text/plain')
   if (!sourcePath) return
 
-  const ok = await moveEntryToFolder(sourcePath, activeWorkstation.value.folderPath)
+  const ok = await moveEntryToFolder(sourcePath, activeWorkstation.value.folderPath, isDirRaw === '1')
   if (ok) {
-    await loadProjectFiles()
+    await loadRootEntriesOnly()
   }
 }
 
@@ -378,11 +420,12 @@ const handleContainerContextMenu = (e: MouseEvent) => {
 const hasBlockingModalOpen = () => {
   return (
     appDialog.value.isOpen ||
-    showBranchPicker.value ||
+    hasAnyModal() ||
+    showGitBranchModal.value ||
     showGitGraphModal.value ||
     showBranchCompareModal.value ||
     showGitActionsModal.value ||
-    showStashModal.value
+    showGitStashModal.value
   )
 }
 
@@ -453,6 +496,8 @@ const handleContextMenuDismiss = () => {
 
 let activeResizeMove: ((e: MouseEvent) => void) | null = null
 let activeResizeUp: (() => void) | null = null
+let activeResizeBlur: (() => void) | null = null
+let activeResizeKeydown: ((e: KeyboardEvent) => void) | null = null
 
 const cleanupSidebarResizeListeners = () => {
   if (activeResizeMove) {
@@ -462,6 +507,14 @@ const cleanupSidebarResizeListeners = () => {
   if (activeResizeUp) {
     window.removeEventListener('mouseup', activeResizeUp)
     activeResizeUp = null
+  }
+  if (activeResizeBlur) {
+    window.removeEventListener('blur', activeResizeBlur)
+    activeResizeBlur = null
+  }
+  if (activeResizeKeydown) {
+    window.removeEventListener('keydown', activeResizeKeydown)
+    activeResizeKeydown = null
   }
   isResizingSidebar.value = false
 }
@@ -499,6 +552,48 @@ const showCommitResult = (msg: string) => {
   }, 2500)
 }
 
+const getSepForPath = (p: string) => (p.includes('\\') || /^[a-zA-Z]:/.test(p) ? '\\' : '/')
+
+const joinEntryPath = (dir: string, leaf: string) => {
+  const cleanDir = dir.replace(/[\\/]+$/, '')
+  const sep = getSepForPath(dir)
+  return `${cleanDir}${sep}${leaf}`
+}
+
+const validateEntryName = (raw: string): string | null => {
+  const name = raw.trim()
+  if (!name) return 'Nama tidak boleh kosong.'
+  if (name === '.' || name === '..') return 'Nama "." atau ".." tidak diizinkan.'
+  if (/[\\/]/.test(name)) return 'Nama tidak boleh mengandung slash (/ atau \\).'
+  if (/[<>:"|?*\x00-\x1f]/.test(name)) return 'Nama mengandung karakter yang tidak valid (< > : " | ? *).'
+  if (/[. ]$/.test(name)) return 'Nama tidak boleh diakhiri titik atau spasi.'
+  return null
+}
+
+const loadRootEntriesOnly = async () => {
+  const currentPath = activeWorkstation.value?.folderPath
+  const seq = ++loadFilesSeq
+  if (!currentPath) {
+    rootEntries.value = []
+    lastLoadedFolder = ''
+    isLoadingRoot.value = false
+    return
+  }
+  const targetKey = normRepoKey(currentPath)
+  isLoadingRoot.value = true
+  try {
+    const entries = await readDirectory(currentPath)
+    if (seq !== loadFilesSeq || normRepoKey(activeWorkstation.value?.folderPath) !== targetKey) {
+      return
+    }
+    rootEntries.value = entries
+  } finally {
+    if (seq === loadFilesSeq) {
+      isLoadingRoot.value = false
+    }
+  }
+}
+
 const loadProjectFiles = async () => {
   const currentPath = activeWorkstation.value?.folderPath
   const seq = ++loadFilesSeq
@@ -525,17 +620,21 @@ const loadProjectFiles = async () => {
   if (seq !== loadFilesSeq || normRepoKey(activeWorkstation.value?.folderPath) !== targetKey) {
     return
   }
-  // Refresh git status di background tanpa memblokir render pohon berkas
   refreshGitStatus().catch(() => {})
 }
 
 watch(
   () => activeWorkstation.value?.folderPath,
   async (newPath) => {
-    if (newPath && newPath === lastLoadedFolder) {
+    const nextKey = normRepoKey(newPath)
+    if (nextKey && nextKey === lastLoadedFolder) {
       return
     }
-    lastLoadedFolder = newPath || ''
+    lastLoadedFolder = nextKey
+    searchQuery.value = ''
+    stagedListLimit.value = GIT_LIST_PAGE_SIZE
+    unstagedListLimit.value = GIT_LIST_PAGE_SIZE
+    untrackedListLimit.value = GIT_LIST_PAGE_SIZE
     if (newPath) {
       await loadExpandedFolders(newPath)
     }
@@ -544,12 +643,26 @@ watch(
   { immediate: true }
 )
 
+// Targeted root invalidation: reload root hanya saat isi root berubah
+watch(
+  () => {
+    const key = normRepoKey(activeWorkstation.value?.folderPath)
+    return key ? (explorerDirtyFolders.value[key] || 0) : 0
+  },
+  async (ver, prev) => {
+    if (ver === prev || !activeWorkstation.value?.folderPath) return
+    await loadRootEntriesOnly()
+  }
+)
+
 const handleOpenFolder = async () => {
   const folder = await pickFolder()
   if (folder) {
-    lastLoadedFolder = ''
+    const prevKey = normRepoKey(activeWorkstation.value?.folderPath)
     await setWorkstationFolder(folder)
-    await loadProjectFiles()
+    if (normRepoKey(folder) === prevKey) {
+      await loadProjectFiles()
+    }
   }
 }
 
@@ -588,8 +701,13 @@ const handleCommit = async () => {
 const handleOpenDiff = async (relPath: string) => {
   const root = activeWorkstation.value?.folderPath
   if (!root) return
-  const fullPath = `${root.replace(/[\\/]+$/, '')}/${relPath.replace(/^[\\/]+/, '')}`.replace(/\//g, '\\')
-  const indexContent = await getFileIndex(relPath)
+  const sep = getSepForPath(root)
+  const fullPath = `${root.replace(/[\\/]+$/, '')}${sep}${relPath.replace(/^[\\/]+/, '').replace(/[\\/]/g, sep)}`
+  const normRel = relPath.replace(/\\/g, '/').toLowerCase()
+  const isUntracked = (gitOverview.value.untracked || []).some(
+    u => u.path.replace(/\\/g, '/').toLowerCase() === normRel
+  )
+  const indexContent = isUntracked ? '' : await getFileIndex(relPath)
   await openGitDiffTab(fullPath, relPath, indexContent)
 }
 
@@ -623,24 +741,19 @@ const handlePull = async () => {
   }
 }
 
-const branchModalTab = ref<'branches' | 'worktrees'>('branches')
-
 const openBranchModal = async () => {
-  branchModalTab.value = 'branches'
   await fetchBranches()
-  showBranchPicker.value = true
+  openSharedBranchModal('branches')
 }
 
 const openWorktreesModal = async () => {
-  branchModalTab.value = 'worktrees'
   await fetchBranches()
-  showBranchPicker.value = true
+  openSharedBranchModal('worktrees')
 }
 
 const isFetchingGit = ref(false)
 const isAmending = ref(false)
 const isUndoing = ref(false)
-const showStashModal = ref(false)
 const { fetchAll, refreshAheadBehind, aheadBehind, amendCommit, undoLastCommit } = useGitExtras()
 
 const handleFetch = async () => {
@@ -688,36 +801,24 @@ const handleUndoCommit = async () => {
 const handleStageFolder = async (files: string[]) => {
   const root = activeWorkstation.value?.folderPath
   if (!root || files.length === 0) return
-  const { invoke } = await import('@tauri-apps/api/core')
-  const errors: string[] = []
-  for (const filePath of files) {
-    try {
-      await invoke('git_stage', { repoPath: root, relPath: filePath })
-    } catch (err: any) {
-      errors.push(`${filePath}: ${err?.message || err}`)
-    }
-  }
-  await refreshGitStatus()
-  if (errors.length > 0) {
-    await showAppAlert(`Beberapa file gagal di-stage:\n${errors.slice(0, 5).join('\n')}`, 'Git Stage Error')
+  try {
+    await invoke('git_stage_many', { repoPath: root, relPaths: files })
+  } catch (err: any) {
+    await showAppAlert(`Gagal stage folder:\n${err?.message || err}`, 'Git Stage Error')
+  } finally {
+    await refreshGitStatus()
   }
 }
 
 const handleUnstageFolder = async (files: string[]) => {
   const root = activeWorkstation.value?.folderPath
   if (!root || files.length === 0) return
-  const { invoke } = await import('@tauri-apps/api/core')
-  const errors: string[] = []
-  for (const filePath of files) {
-    try {
-      await invoke('git_unstage', { repoPath: root, relPath: filePath })
-    } catch (err: any) {
-      errors.push(`${filePath}: ${err?.message || err}`)
-    }
-  }
-  await refreshGitStatus()
-  if (errors.length > 0) {
-    await showAppAlert(`Beberapa file gagal di-unstage:\n${errors.slice(0, 5).join('\n')}`, 'Git Unstage Error')
+  try {
+    await invoke('git_unstage_many', { repoPath: root, relPaths: files })
+  } catch (err: any) {
+    await showAppAlert(`Gagal unstage folder:\n${err?.message || err}`, 'Git Unstage Error')
+  } finally {
+    await refreshGitStatus()
   }
 }
 
@@ -732,19 +833,33 @@ const handleDiscardFolder = async (payload: { folderName: string; files: { path:
   )
   if (!confirmed) return
 
-  const { invoke } = await import('@tauri-apps/api/core')
-  const errors: string[] = []
-  for (const file of payload.files) {
-    try {
-      await invoke('git_discard', { repoPath: root, relPath: file.path, isUntracked: file.isUntracked })
-    } catch (err: any) {
-      errors.push(`${file.path}: ${err?.message || err}`)
+  const sep = getSepForPath(root)
+  const normRoot = root.replace(/[\\/]+$/, '')
+  const hasUntracked = payload.files.some(f => f.isUntracked)
+
+  try {
+    await invoke('git_discard_many', {
+      repoPath: root,
+      items: payload.files.map(f => ({ path: f.path, is_untracked: f.isUntracked }))
+    })
+    const reloadPromises: Promise<unknown>[] = []
+    for (const file of payload.files) {
+      const fullPath = `${normRoot}${sep}${file.path.replace(/[\\/]/g, sep)}`
+      if (file.isUntracked) {
+        closeFilesMatching(fullPath)
+        refreshFolder(getParentDirPath(fullPath))
+      } else {
+        reloadPromises.push(reloadFileIfClean(fullPath))
+      }
     }
-  }
-  await refreshGitStatus()
-  await scanProjectFiles(true)
-  if (errors.length > 0) {
-    await showAppAlert(`Beberapa file gagal di-discard:\n${errors.slice(0, 5).join('\n')}`, 'Git Discard Error')
+    await Promise.all(reloadPromises)
+    if (hasUntracked) {
+      scanProjectFiles(true).catch(() => {})
+    }
+  } catch (err: any) {
+    await showAppAlert(`Gagal discard folder:\n${err?.message || err}`, 'Git Discard Error')
+  } finally {
+    await refreshGitStatus()
   }
 }
 
@@ -766,12 +881,19 @@ const handleNewFile = async (parentPath?: string) => {
     'Buat File Baru',
     'Buat'
   )
-  if (!name || !name.trim()) return
+  if (name === null) return
+  const validationError = validateEntryName(name)
+  if (validationError) {
+    await showAppAlert(validationError, 'Nama File Tidak Valid')
+    return
+  }
 
-  const fullPath = `${root.replace(/[\\/]+$/, '')}/${name.trim()}`.replace(/\//g, '\\')
+  const fullPath = joinEntryPath(root, name.trim())
   const ok = await createFile(fullPath)
   if (ok) {
-    await loadProjectFiles()
+    if (normRepoKey(root) === normRepoKey(activeWorkstation.value?.folderPath)) {
+      await loadRootEntriesOnly()
+    }
     await openFile(fullPath)
   }
 }
@@ -786,12 +908,17 @@ const handleNewFolder = async (parentPath?: string) => {
     'Buat Folder Baru',
     'Buat'
   )
-  if (!name || !name.trim()) return
+  if (name === null) return
+  const validationError = validateEntryName(name)
+  if (validationError) {
+    await showAppAlert(validationError, 'Nama Folder Tidak Valid')
+    return
+  }
 
-  const fullPath = `${root.replace(/[\\/]+$/, '')}/${name.trim()}`.replace(/\//g, '\\')
+  const fullPath = joinEntryPath(root, name.trim())
   const ok = await createFolder(fullPath)
-  if (ok) {
-    await loadProjectFiles()
+  if (ok && normRepoKey(root) === normRepoKey(activeWorkstation.value?.folderPath)) {
+    await loadRootEntriesOnly()
   }
 }
 
@@ -807,13 +934,20 @@ const handleRenameEntry = async (entry: FileEntry) => {
     'Ubah Nama',
     'Ubah'
   )
-  if (!newName || !newName.trim() || newName.trim() === entry.name) return
+  if (newName === null) return
+  const trimmed = newName.trim()
+  if (trimmed === entry.name) return
+  const validationError = validateEntryName(trimmed)
+  if (validationError) {
+    await showAppAlert(validationError, 'Nama Tidak Valid')
+    return
+  }
 
-  const parentDir = entry.path.substring(0, Math.max(entry.path.lastIndexOf('\\'), entry.path.lastIndexOf('/')))
-  const newPath = `${parentDir}/${newName.trim()}`.replace(/\//g, '\\')
+  const parentDir = getParentDirPath(entry.path)
+  const newPath = joinEntryPath(parentDir, trimmed)
   const ok = await renamePath(entry.path, newPath)
-  if (ok) {
-    await loadProjectFiles()
+  if (ok && normRepoKey(parentDir) === normRepoKey(activeWorkstation.value?.folderPath)) {
+    await loadRootEntriesOnly()
   }
 }
 
@@ -827,9 +961,10 @@ const handleDeleteEntry = async (entry: FileEntry) => {
   )
   if (!ok) return
 
+  const parentDir = getParentDirPath(entry.path)
   const success = await deletePath(entry.path)
-  if (success) {
-    await loadProjectFiles()
+  if (success && normRepoKey(parentDir) === normRepoKey(activeWorkstation.value?.folderPath)) {
+    await loadRootEntriesOnly()
   }
 }
 
@@ -868,24 +1003,27 @@ const handleAddToGitignore = async (entry?: FileEntry | null) => {
     rel += '/'
   }
 
-  const gitignorePath = `${root}\\.gitignore`
+  const gitignorePath = joinEntryPath(root, '.gitignore')
   try {
-    const { invoke } = await import('@tauri-apps/api/core')
+    const exists = await invoke<boolean>('path_exists', { path: gitignorePath })
     let currentContent = ''
-    try {
+    if (exists) {
+      // Jangan menimpa .gitignore jika read gagal karena error tak terduga (mis. permission/encoding)
       currentContent = await invoke<string>('read_file_content', { path: gitignorePath })
-    } catch {
-      currentContent = ''
     }
 
-    const lines = currentContent.split('\n').map(l => l.trim())
+    const eol = currentContent.includes('\r\n') ? '\r\n' : '\n'
+    const lines = currentContent.split(/\r?\n/).map(l => l.trim())
     if (!lines.includes(rel)) {
+      const separator = !currentContent ? '' : /\r?\n$/.test(currentContent) ? '' : eol
       const newContent = currentContent
-        ? `${currentContent.trimEnd()}\n${rel}\n`
-        : `${rel}\n`
+        ? `${currentContent}${separator}${rel}${eol}`
+        : `${rel}${eol}`
       await invoke('save_file_content', { path: gitignorePath, content: newContent })
       await refreshGitStatus()
-      await loadProjectFiles()
+      if (!exists) {
+        await loadRootEntriesOnly()
+      }
     }
   } catch (err: any) {
     console.error('Failed to update .gitignore:', err)
@@ -913,20 +1051,6 @@ const handleTreeContextAction = (payload: { action: string; entry: FileEntry; x:
   }
 }
 
-const getFileIcon = (filename: string) => {
-  const ext = filename.split('.').pop()?.toLowerCase() || ''
-  if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) return { icon: FileCode, color: 'text-amber-400' }
-  if (['vue', 'svelte'].includes(ext)) return { icon: FileCode, color: 'text-emerald-400' }
-  if (['rs'].includes(ext)) return { icon: FileCode, color: 'text-orange-400' }
-  if (['py'].includes(ext)) return { icon: FileCode, color: 'text-yellow-300' }
-  if (['go'].includes(ext)) return { icon: FileCode, color: 'text-cyan-400' }
-  if (['json', 'yaml', 'yml', 'toml'].includes(ext)) return { icon: FileJson, color: 'text-yellow-400' }
-  if (['md', 'txt', 'log'].includes(ext)) return { icon: FileText, color: 'text-sky-400' }
-  if (['png', 'jpg', 'jpeg', 'svg', 'ico', 'webp'].includes(ext)) return { icon: Image, color: 'text-pink-400' }
-  if (['css', 'scss', 'less'].includes(ext)) return { icon: FileSpreadsheet, color: 'text-blue-400' }
-  return { icon: File, color: 'text-muted-foreground' }
-}
-
 const filteredEntries = computed(() => {
   let list = rootEntries.value
   if (filterOnlyGitChanges.value && activeWorkstation.value.folderPath) {
@@ -949,10 +1073,11 @@ const startRename = (termId: string, currentTitle: string) => {
 }
 
 const finishRename = (termId: string) => {
+  if (editingTermId.value !== termId) return
+  editingTermId.value = null
   if (editingTitle.value.trim()) {
     renameTerminal(termId, editingTitle.value.trim())
   }
-  editingTermId.value = null
 }
 
 // Sidebar Resizing
@@ -984,6 +1109,10 @@ const startSidebarResize = (e: MouseEvent) => {
 
   activeResizeMove = (moveEvent: MouseEvent) => {
     if (!isResizingSidebar.value) return
+    if (moveEvent.buttons === 0) {
+      cleanupSidebarResizeListeners()
+      return
+    }
     const deltaX = moveEvent.clientX - startX
     const targetWidth = Math.min(Math.max(startWidth + deltaX, MIN_SIDEBAR_WIDTH), MAX_SIDEBAR_WIDTH)
     sidebarWidth.value = Math.round(targetWidth)
@@ -996,8 +1125,20 @@ const startSidebarResize = (e: MouseEvent) => {
     cleanupSidebarResizeListeners()
   }
 
+  activeResizeBlur = () => {
+    cleanupSidebarResizeListeners()
+  }
+
+  activeResizeKeydown = (keyEvent: KeyboardEvent) => {
+    if (keyEvent.key === 'Escape') {
+      cleanupSidebarResizeListeners()
+    }
+  }
+
   window.addEventListener('mousemove', activeResizeMove)
   window.addEventListener('mouseup', activeResizeUp)
+  window.addEventListener('blur', activeResizeBlur)
+  window.addEventListener('keydown', activeResizeKeydown)
 }
 
 const resetSidebarWidth = () => {
@@ -1320,19 +1461,17 @@ const resetSidebarWidth = () => {
               >
                 <div class="min-w-0 flex-1 pr-1">
                   <div class="text-xs font-medium text-foreground truncate">{{ rec.name }}</div>
-                  <UiTooltip :text="rec.path" side="right" class="contents">
-                    <div class="text-[10px] text-muted-foreground/60 truncate font-mono">
-                      {{ rec.path }}
-                    </div>
-                  </UiTooltip>
+                  <div :title="rec.path" class="text-[10px] text-muted-foreground/60 truncate font-mono">
+                    {{ rec.path }}
+                  </div>
                 </div>
-                <UiTooltip text="Hapus dari Riwayat" side="left">
-
-                  <button class="p-1 rounded hover:bg-destructive/20 text-muted-foreground hover:text-destructive opacity-0 group-hover:opacity-100 transition-opacity" @click.stop="removeRecentProject(rec.path)">
+                <button
+                  title="Hapus dari Riwayat"
+                  class="p-1 rounded hover:bg-destructive/20 text-muted-foreground hover:text-destructive opacity-0 group-hover:opacity-100 transition-opacity"
+                  @click.stop="removeRecentProject(rec.path)"
+                >
                   <X class="w-3 h-3" />
                 </button>
-
-                </UiTooltip>
               </div>
             </div>
           </div>
@@ -1348,7 +1487,7 @@ const resetSidebarWidth = () => {
           :root-path="activeWorkstation.folderPath"
           @select-file="handleSelectFile"
           @open-terminal-here="handleOpenTerminalAtFolder"
-          @refresh-tree="loadProjectFiles"
+          @refresh-tree="loadRootEntriesOnly"
           @action-context="handleTreeContextAction"
         />
       </div>
@@ -1437,7 +1576,7 @@ const resetSidebarWidth = () => {
             </UiTooltip>
 
             <UiTooltip text="Kelola Stash & Tag" side="bottom">
-              <button class="p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-colors" @click="showStashModal = true">
+              <button class="p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-colors" @click="showGitStashModal = true">
                 <Archive class="w-3.5 h-3.5 text-amber-400" />
               </button>
             </UiTooltip>
@@ -1537,39 +1676,41 @@ const resetSidebarWidth = () => {
 
           <!-- List View -->
           <div v-else class="space-y-0.5 font-mono">
-            <UiTooltip
-              v-for="item in gitOverview.staged"
-              :key="`staged-${item.path}`"
-              :text="`Klik untuk melihat Diff: ${item.path}`"
-              side="right"
-              class="contents"
+            <div
+              v-for="row in stagedListItems"
+              :key="`staged-${row.item.path}`"
+              :title="`Klik untuk melihat Diff: ${row.item.path}`"
+              class="group flex items-center justify-between p-1 rounded hover:bg-[#181924] cursor-pointer text-xs transition-colors"
+              @click="handleOpenDiff(row.item.path)"
             >
-              <div
-                class="group flex items-center justify-between p-1 rounded hover:bg-[#181924] cursor-pointer text-xs transition-colors"
-                @click="handleOpenDiff(item.path)"
-              >
-                <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                  <component :is="getFileIcon(item.name).icon" :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(item.name).color]" />
-                  <span class="truncate text-foreground text-[11px]">{{ item.name }}</span>
-                  <span class="truncate text-muted-foreground/60 text-[9px] font-mono">{{ item.path.includes('/') ? item.path.substring(0, item.path.lastIndexOf('/')) : '' }}</span>
-                </div>
+              <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                <component :is="row.iconMeta.icon" :class="['w-3.5 h-3.5 flex-shrink-0', row.iconMeta.color]" />
+                <span class="truncate text-foreground text-[11px]">{{ row.item.name }}</span>
+                <span class="truncate text-muted-foreground/60 text-[9px] font-mono">{{ row.dirPath }}</span>
+              </div>
 
-                <div class="relative flex items-center justify-end min-w-[24px] flex-shrink-0">
-                  <span class="text-[9px] font-bold px-1 rounded bg-green-500/20 text-green-400 group-hover:hidden">
-                    {{ item.status }}
-                  </span>
-                  <div class="hidden group-hover:flex items-center gap-1">
-                    <UiTooltip text="Batalkan Approve (Unstage File)" side="left">
-
-                      <button class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-foreground transition-colors cursor-pointer" @click.stop="unstageFile(item.path)">
-                      <Minus class="w-3 h-3" />
-                    </button>
-
-                    </UiTooltip>
-                  </div>
+              <div class="relative flex items-center justify-end min-w-[24px] flex-shrink-0">
+                <span class="text-[9px] font-bold px-1 rounded bg-green-500/20 text-green-400 group-hover:hidden">
+                  {{ row.item.status }}
+                </span>
+                <div class="hidden group-hover:flex items-center gap-1">
+                  <button
+                    title="Batalkan Approve (Unstage File)"
+                    class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                    @click.stop="unstageFile(row.item.path)"
+                  >
+                    <Minus class="w-3 h-3" />
+                  </button>
                 </div>
               </div>
-            </UiTooltip>
+            </div>
+            <button
+              v-if="stagedRemaining > 0"
+              class="w-full text-left py-1 px-1.5 text-[10px] text-primary hover:underline cursor-pointer"
+              @click="stagedListLimit += GIT_LIST_PAGE_SIZE"
+            >
+              Tampilkan lebih banyak... ({{ stagedRemaining }} lagi)
+            </button>
           </div>
         </div>
 
@@ -1578,6 +1719,15 @@ const resetSidebarWidth = () => {
           <div class="flex items-center justify-between text-[10px] font-bold uppercase text-muted-foreground tracking-wider flex-shrink-0">
             <span>Changes ({{ gitOverview.unstaged.length + gitOverview.untracked.length }})</span>
             <div v-if="gitOverview.unstaged.length + gitOverview.untracked.length > 0" class="flex items-center gap-1.5">
+              <UiTooltip text="Mulai review diff file berubah pertama" side="left">
+                <button
+                  class="hover:text-amber-200 text-[10px] flex items-center gap-0.5 p-0.5 text-amber-300 transition-colors cursor-pointer"
+                  @click="() => { const first = gitOverview.unstaged[0]?.path || gitOverview.untracked[0]?.path; if (first) handleOpenDiff(first) }"
+                >
+                  <GitCompare class="w-3 h-3 text-amber-400" />
+                  <span>Review</span>
+                </button>
+              </UiTooltip>
               <UiTooltip text="Batalkan Semua Perubahan (Reject All)" side="left">
                 <button
                   class="hover:text-destructive text-[10px] flex items-center gap-0.5 p-0.5 text-muted-foreground transition-colors"
@@ -1622,88 +1772,92 @@ const resetSidebarWidth = () => {
             <!-- List View -->
             <template v-else>
               <!-- Unstaged Tracked Changes -->
-              <UiTooltip
-                v-for="item in gitOverview.unstaged"
-                :key="`unstaged-${item.path}`"
-                :text="`Klik untuk melihat Diff: ${item.path}`"
-                side="right"
-                class="contents"
+              <div
+                v-for="row in unstagedListItems"
+                :key="`unstaged-${row.item.path}`"
+                :title="`Klik untuk melihat Diff: ${row.item.path}`"
+                class="group flex items-center justify-between p-1 rounded hover:bg-[#181924] cursor-pointer text-xs transition-colors"
+                @click="handleOpenDiff(row.item.path)"
               >
-                <div
-                  class="group flex items-center justify-between p-1 rounded hover:bg-[#181924] cursor-pointer text-xs transition-colors"
-                  @click="handleOpenDiff(item.path)"
-                >
-                  <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                    <component :is="getFileIcon(item.name).icon" :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(item.name).color]" />
-                    <span class="truncate text-foreground text-[11px]">{{ item.name }}</span>
-                    <span class="truncate text-muted-foreground/60 text-[9px] font-mono">{{ item.path.includes('/') ? item.path.substring(0, item.path.lastIndexOf('/')) : '' }}</span>
-                  </div>
+                <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                  <component :is="row.iconMeta.icon" :class="['w-3.5 h-3.5 flex-shrink-0', row.iconMeta.color]" />
+                  <span class="truncate text-foreground text-[11px]">{{ row.item.name }}</span>
+                  <span class="truncate text-muted-foreground/60 text-[9px] font-mono">{{ row.dirPath }}</span>
+                </div>
 
-                  <div class="relative flex items-center justify-end min-w-[24px] flex-shrink-0">
-                    <span class="text-[9px] font-bold px-1 rounded bg-amber-400/20 text-amber-400 group-hover:hidden">
-                      {{ item.status }}
-                    </span>
-                    <div class="hidden group-hover:flex items-center gap-1">
-                      <UiTooltip text="Approve (Stage File)" side="left">
-
-                        <button class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-emerald-400 transition-colors cursor-pointer" @click.stop="stageFile(item.path)">
-                        <Check class="w-3 h-3" />
-                      </button>
-
-                      </UiTooltip>
-                      <UiTooltip text="Reject (Discard Perubahan)" side="left">
-
-                        <button class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer" @click.stop="discardFile(item.path, false)">
-                        <RotateCcw class="w-3 h-3" />
-                      </button>
-
-                      </UiTooltip>
-                    </div>
+                <div class="relative flex items-center justify-end min-w-[24px] flex-shrink-0">
+                  <span class="text-[9px] font-bold px-1 rounded bg-amber-400/20 text-amber-400 group-hover:hidden">
+                    {{ row.item.status }}
+                  </span>
+                  <div class="hidden group-hover:flex items-center gap-1">
+                    <button
+                      title="Approve (Stage File)"
+                      class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-emerald-400 transition-colors cursor-pointer"
+                      @click.stop="stageFile(row.item.path)"
+                    >
+                      <Check class="w-3 h-3" />
+                    </button>
+                    <button
+                      title="Reject (Discard Perubahan)"
+                      class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
+                      @click.stop="discardFile(row.item.path, false)"
+                    >
+                      <RotateCcw class="w-3 h-3" />
+                    </button>
                   </div>
                 </div>
-              </UiTooltip>
+              </div>
+              <button
+                v-if="unstagedRemaining > 0"
+                class="w-full text-left py-1 px-1.5 text-[10px] text-primary hover:underline cursor-pointer"
+                @click="unstagedListLimit += GIT_LIST_PAGE_SIZE"
+              >
+                Tampilkan lebih banyak... ({{ unstagedRemaining }} lagi)
+              </button>
 
               <!-- Untracked Files -->
-              <UiTooltip
-                v-for="item in gitOverview.untracked"
-                :key="`untracked-${item.path}`"
-                :text="`Untracked: ${item.path}`"
-                side="right"
-                class="contents"
+              <div
+                v-for="row in untrackedListItems"
+                :key="`untracked-${row.item.path}`"
+                :title="`Untracked: ${row.item.path}`"
+                class="group flex items-center justify-between p-1 rounded hover:bg-[#181924] cursor-pointer text-xs transition-colors"
+                @click="handleOpenDiff(row.item.path)"
               >
-                <div
-                  class="group flex items-center justify-between p-1 rounded hover:bg-[#181924] cursor-pointer text-xs transition-colors"
-                  @click="handleOpenDiff(item.path)"
-                >
-                  <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                    <component :is="getFileIcon(item.name).icon" :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(item.name).color]" />
-                    <span class="truncate text-emerald-400 text-[11px]">{{ item.name }}</span>
-                    <span class="truncate text-muted-foreground/60 text-[9px] font-mono">{{ item.path.includes('/') ? item.path.substring(0, item.path.lastIndexOf('/')) : '' }}</span>
-                  </div>
+                <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                  <component :is="row.iconMeta.icon" :class="['w-3.5 h-3.5 flex-shrink-0', row.iconMeta.color]" />
+                  <span class="truncate text-emerald-400 text-[11px]">{{ row.item.name }}</span>
+                  <span class="truncate text-muted-foreground/60 text-[9px] font-mono">{{ row.dirPath }}</span>
+                </div>
 
-                  <div class="relative flex items-center justify-end min-w-[24px] flex-shrink-0">
-                    <span class="text-[9px] font-bold px-1 rounded bg-emerald-400/20 text-emerald-400 group-hover:hidden">
-                      U
-                    </span>
-                    <div class="hidden group-hover:flex items-center gap-1">
-                      <UiTooltip text="Approve (Stage File)" side="left">
-
-                        <button class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-emerald-400 transition-colors cursor-pointer" @click.stop="stageFile(item.path)">
-                        <Check class="w-3 h-3" />
-                      </button>
-
-                      </UiTooltip>
-                      <UiTooltip text="Reject (Hapus File Untracked)" side="left">
-
-                        <button class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer" @click.stop="discardFile(item.path, true)">
-                        <Trash2 class="w-3 h-3" />
-                      </button>
-
-                      </UiTooltip>
-                    </div>
+                <div class="relative flex items-center justify-end min-w-[24px] flex-shrink-0">
+                  <span class="text-[9px] font-bold px-1 rounded bg-emerald-400/20 text-emerald-400 group-hover:hidden">
+                    U
+                  </span>
+                  <div class="hidden group-hover:flex items-center gap-1">
+                    <button
+                      title="Approve (Stage File)"
+                      class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-emerald-400 transition-colors cursor-pointer"
+                      @click.stop="stageFile(row.item.path)"
+                    >
+                      <Check class="w-3 h-3" />
+                    </button>
+                    <button
+                      title="Reject (Hapus File Untracked)"
+                      class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
+                      @click.stop="discardFile(row.item.path, true)"
+                    >
+                      <Trash2 class="w-3 h-3" />
+                    </button>
                   </div>
                 </div>
-              </UiTooltip>
+              </div>
+              <button
+                v-if="untrackedRemaining > 0"
+                class="w-full text-left py-1 px-1.5 text-[10px] text-primary hover:underline cursor-pointer"
+                @click="untrackedListLimit += GIT_LIST_PAGE_SIZE"
+              >
+                Tampilkan lebih banyak... ({{ untrackedRemaining }} lagi)
+              </button>
             </template>
           </div>
         </div>
@@ -1841,18 +1995,7 @@ const resetSidebarWidth = () => {
       </div>
     </div>
 
-    <!-- Git Branch Selection / Creation Modal -->
-    <GitBranchModal v-model:open="showBranchPicker" :default-tab="branchModalTab" />
-
-    <!-- Visual Git Commit Graph Modal -->
-    <GitGraphModal v-model:open="showGitGraphModal" />
-<GitStashModal v-model:open="showStashModal" />
-
-    <!-- Visual Branch Compare & Diff Modal -->
-    <BranchCompareModal v-model:open="showBranchCompareModal" />
-
-    <!-- GitHub Actions Modal -->
-    <GitActionsModal v-model:open="showGitActionsModal" @open-settings="(tab?: string) => emit('open-settings', tab)" />
+    <!-- Git modals mounted once in app.vue via useGitModals() -->
 
     <!-- Tree Node Right-Click Context Menu -->
     <Teleport to="body">
@@ -2045,17 +2188,17 @@ const resetSidebarWidth = () => {
       </div>
     </Teleport>
 
-    <!-- Draggable Sidebar Resizer Handle -->
+    <!-- Draggable Sidebar Resizer Handle (outside padding box so it never overlaps the scrollbar) -->
     <div
       v-if="isSidebarOpen"
-      class="absolute -right-1.5 top-0 bottom-0 w-3 z-30 cursor-col-resize select-none flex items-center justify-center group/resizer"
+      class="absolute left-full top-0 bottom-0 w-1.5 z-30 cursor-col-resize select-none flex items-center justify-start group/resizer"
       title="Geser untuk mengatur lebar sidebar (Double-click untuk reset)"
       @mousedown="startSidebarResize"
       @dblclick="resetSidebarWidth"
     >
       <div
-        class="w-0.5 h-full transition-colors rounded-full"
-        :class="isResizingSidebar ? 'bg-primary w-1' : 'bg-transparent group-hover/resizer:bg-primary/50'"
+        class="h-full transition-colors rounded-full"
+        :class="isResizingSidebar ? 'bg-primary w-1' : 'w-0.5 bg-transparent group-hover/resizer:bg-primary/50'"
       />
     </div>
 

@@ -1,5 +1,6 @@
 import type { TerminalTab, WorkspacePreset, LayoutType, TerminalSettings, Workstation, PresetWorkstationConfig } from '~/types/terminal'
 import { isRecordable } from '~/utils/commandHistory'
+import { isCwdInsideProject } from '~/utils/msysPath'
 
 const STORAGE_KEY = 'mytermin_session_v5'
 const CUSTOM_PRESETS_KEY = 'mytermin_custom_presets_v1'
@@ -8,14 +9,41 @@ let saveNotificationTimer: ReturnType<typeof setTimeout> | null = null
 
 const generateUid = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
-const defaultBuiltInPresets: WorkspacePreset[] = []
+const defaultBuiltInPresets: WorkspacePreset[] = [
+  {
+    id: 'vibe-coding-cli',
+    name: 'Vibe Coding (AI CLI + Dev)',
+    description: 'Layout terminal-first: AI Agent CLI dominan (62%) berdampingan dengan Dev Server & Git (38%).',
+    layout: 'split-h',
+    terminalSplitPercent: 62,
+    editorPosition: 'right',
+    editorSplitPercent: 38,
+    icon: 'bot',
+    terminals: [
+      { title: 'AI Agent CLI' },
+      { title: 'Dev Server / Git' }
+    ]
+  },
+  {
+    id: 'vibe-coding-solo',
+    name: 'AI Agent Focus (Solo CLI)',
+    description: 'Satu terminal penuh untuk fokus vibe coding dengan AI Agent CLI.',
+    layout: 'single',
+    editorPosition: 'right',
+    editorSplitPercent: 38,
+    icon: 'sparkles',
+    terminals: [
+      { title: 'AI Agent CLI' }
+    ]
+  }
+]
 
-const createDefaultWorkstation = (id = 'ws-1', name = 'Workstation 1'): Workstation => ({
+const createDefaultWorkstation = (id = 'ws-1', name = 'Workstation 1', termId = 'term-1'): Workstation => ({
   id,
   name,
   layout: 'grid-2x2',
-  activeTerminalId: 'term-1',
-  terminals: [{ id: 'term-1', title: 'Terminal 1' }]
+  activeTerminalId: termId,
+  terminals: [{ id: termId, title: 'Terminal 1' }]
 })
 
 export const useWorkspaceStore = () => {
@@ -29,6 +57,8 @@ export const useWorkspaceStore = () => {
   const sessionReady = useState<boolean>('workspace-session-ready', () => false)
 
   const backgroundAlerts = useState<Record<string, 'running' | 'completed'>>('workspace-alerts', () => ({}))
+  // Track running processes independently of tab visibility so active tabs also trigger close confirmation
+  const runningPanes = useState<Record<string, boolean>>('workspace-running-panes', () => ({}))
   const customPresets = useState<WorkspacePreset[]>('workspace-custom-presets', () => [])
   const hiddenBuiltinPresets = useState<string[]>('workspace-hidden-builtin-presets', () => [])
   const saveNotification = useState<string | null>('save-notification', () => null)
@@ -109,8 +139,13 @@ export const useWorkspaceStore = () => {
   const doSaveSession = (showNotification = false) => {
     if (typeof window === 'undefined') return
     try {
+      // Omit initialCommand so preset scripts never re-run on restart
+      const sanitizedWorkstations = workstations.value.map(ws => ({
+        ...ws,
+        terminals: ws.terminals.map(({ initialCommand: _initialCommand, ...rest }) => rest)
+      }))
       const data = {
-        workstations: workstations.value,
+        workstations: sanitizedWorkstations,
         activeWorkstationId: activeWorkstationId.value,
         isSidebarOpen: isSidebarOpen.value,
         savedAt: new Date().toISOString()
@@ -216,7 +251,9 @@ export const useWorkspaceStore = () => {
     // Konfirmasi bila ada proses terminal yang masih berjalan di workstation ini
     const targetWs = workstations.value[idx]
     if (!targetWs) return
-    const hasRunning = targetWs.terminals.some(t => backgroundAlerts.value[t.id] === 'running')
+    const hasRunning = targetWs.terminals.some(
+      t => Boolean(runningPanes.value[t.id]) || backgroundAlerts.value[t.id] === 'running'
+    )
     if (hasRunning) {
       const { showAppConfirm } = useAppDialog()
       const ok = await showAppConfirm(
@@ -241,6 +278,7 @@ export const useWorkspaceStore = () => {
       killPty(t.id).catch(() => {})
       clearStatus(t.id)
       clearTerminalAlert(t.id)
+      setTerminalRunning(t.id, false)
     }
 
     const { removeWorkstationEditor } = useEditorStore()
@@ -248,7 +286,8 @@ export const useWorkspaceStore = () => {
 
     workstations.value.splice(currentIdx, 1)
     if (workstations.value.length === 0) {
-      const fresh = createDefaultWorkstation()
+      // Always assign fresh unique IDs so Vue never reuses a dying TerminalPane instance
+      const fresh = createDefaultWorkstation(generateUid('ws'), 'Workstation 1', generateUid('term'))
       workstations.value = [fresh]
       activeWorkstationId.value = fresh.id
     } else if (activeWorkstationId.value === wsId) {
@@ -433,46 +472,77 @@ export const useWorkspaceStore = () => {
       if (rawV5) {
         const parsed = JSON.parse(rawV5)
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.workstations) && parsed.workstations.length > 0) {
+          let needsSave = false
           // Self-healing: Deduplicate workstation IDs if they were duplicated
           const seenWsIds = new Set<string>()
-          parsed.workstations.forEach((ws: Workstation, i: number) => {
+          const validWorkstations: Workstation[] = []
+          parsed.workstations.forEach((ws: any, i: number) => {
+            if (!ws || typeof ws !== 'object' || Array.isArray(ws)) {
+              needsSave = true
+              return
+            }
             if (!ws.id || seenWsIds.has(ws.id)) {
               ws.id = generateUid(`ws-${i + 1}`)
+              needsSave = true
             }
             seenWsIds.add(ws.id)
 
             // Deduplicate terminal IDs
             const seenTermIds = new Set<string>()
             if (Array.isArray(ws.terminals)) {
+              ws.terminals = ws.terminals.filter((t: any) => {
+                if (!t || typeof t !== 'object' || Array.isArray(t)) {
+                  needsSave = true
+                  return false
+                }
+                return true
+              })
               ws.terminals.forEach((t: TerminalTab, tIdx: number) => {
                 if (!t.id || seenTermIds.has(t.id)) {
                   t.id = generateUid(`term-${tIdx + 1}`)
+                  needsSave = true
                 }
                 seenTermIds.add(t.id)
+                if ('initialCommand' in t) {
+                  delete t.initialCommand
+                  needsSave = true
+                }
                 // Self-healing: terminal tanpa cwd dipulihkan ke folder project
                 // agar spawn PTY tidak jatuh ke cwd proses aplikasi (home user).
-                if (ws.folderPath && (!t.cwd || !isPathInsideProject(t.cwd, ws.folderPath))) {
+                if (ws.folderPath && (!t.cwd || !isCwdInsideProject(t.cwd, ws.folderPath))) {
                   t.cwd = ws.folderPath
+                  needsSave = true
                 }
               })
             } else {
               ws.terminals = []
+              needsSave = true
             }
-            if (!ws.terminals.some(t => t.id === ws.activeTerminalId)) {
+            if (!ws.terminals.some((t: TerminalTab) => t.id === ws.activeTerminalId)) {
               ws.activeTerminalId = ws.terminals[0]?.id || ''
+              needsSave = true
             }
+            validWorkstations.push(ws as Workstation)
           })
 
-          workstations.value = parsed.workstations
-          activeWorkstationId.value = parsed.workstations.some((w: Workstation) => w.id === parsed.activeWorkstationId)
-            ? parsed.activeWorkstationId
-            : parsed.workstations[0].id
+          if (validWorkstations.length > 0) {
+            workstations.value = validWorkstations
+            const resolvedActiveWsId = validWorkstations.some((w: Workstation) => w.id === parsed.activeWorkstationId)
+              ? parsed.activeWorkstationId
+              : validWorkstations[0]!.id
+            if (resolvedActiveWsId !== parsed.activeWorkstationId) {
+              needsSave = true
+            }
+            activeWorkstationId.value = resolvedActiveWsId
 
-          if (typeof parsed.isSidebarOpen === 'boolean') {
-            isSidebarOpen.value = parsed.isSidebarOpen
+            if (typeof parsed.isSidebarOpen === 'boolean') {
+              isSidebarOpen.value = parsed.isSidebarOpen
+            }
+            if (needsSave) {
+              saveSession(false)
+            }
+            return
           }
-          saveSession(false)
-          return
         }
       }
 
@@ -639,8 +709,9 @@ export const useWorkspaceStore = () => {
     const { ws, term, idx } = found
     if (!force && term.isPinned) return
 
+    const { initialCommand: _initialCommand, ...termWithoutInitial } = term
     closedTerminalsHistory.value.push({
-      terminal: { ...term },
+      terminal: termWithoutInitial,
       wsId: ws.id
     })
     if (closedTerminalsHistory.value.length > 20) {
@@ -652,6 +723,7 @@ export const useWorkspaceStore = () => {
     killPty(termId).catch(() => {})
     clearStatus(termId)
     clearTerminalAlert(termId)
+    setTerminalRunning(termId, false)
 
     ws.terminals.splice(idx, 1)
     if (ws.terminals.length === 0) {
@@ -733,13 +805,15 @@ export const useWorkspaceStore = () => {
           killPty(t.id).catch(() => {})
           clearStatus(t.id)
           clearTerminalAlert(t.id)
+          setTerminalRunning(t.id, false)
         }
       }
     }
 
     if (preset.workstations && preset.workstations.length > 0) {
       const createdWorkstations: Workstation[] = preset.workstations.map((wsConfig, wsIdx) => {
-        const termList: TerminalTab[] = wsConfig.terminals.map((t, idx) => ({
+        const rawTerms = Array.isArray(wsConfig.terminals) ? wsConfig.terminals : []
+        const termList: TerminalTab[] = rawTerms.map((t, idx) => ({
           id: generateUid(`term-${idx + 1}`),
           title: t.title,
           initialCommand: t.command,
@@ -750,6 +824,7 @@ export const useWorkspaceStore = () => {
           id: generateUid(`ws-${wsIdx + 1}`),
           name: wsConfig.name || `Workstation ${wsIdx + 1}`,
           layout: wsConfig.layout || 'grid-2x2',
+          terminalSplitPercent: wsConfig.terminalSplitPercent ?? preset.terminalSplitPercent,
           folderPath: wsConfig.folderPath,
           activeTerminalId: termList[0]?.id || '',
           terminals: termList
@@ -763,6 +838,14 @@ export const useWorkspaceStore = () => {
       }
       const firstWsCreated = createdWorkstations[0]
       if (firstWsCreated) activeWorkstationId.value = firstWsCreated.id
+      if (preset.editorPosition || typeof preset.editorSplitPercent === 'number') {
+        const { editorPosition, editorSplitPercent, saveLayoutPrefs } = useEditorStore()
+        if (preset.editorPosition) editorPosition.value = preset.editorPosition
+        if (typeof preset.editorSplitPercent === 'number') {
+          editorSplitPercent.value = Math.min(Math.max(Math.round(preset.editorSplitPercent), 15), 85)
+        }
+        saveLayoutPrefs()
+      }
       saveSession(false)
       return
     }
@@ -780,6 +863,7 @@ export const useWorkspaceStore = () => {
       id: generateUid('ws'),
       name: preset.name,
       layout: preset.layout,
+      terminalSplitPercent: preset.terminalSplitPercent,
       folderPath: preset.folderPath,
       activeTerminalId: termList[0]?.id || '',
       terminals: termList
@@ -791,6 +875,14 @@ export const useWorkspaceStore = () => {
       workstations.value = [singleWs]
     }
     activeWorkstationId.value = singleWs.id
+    if (preset.editorPosition || typeof preset.editorSplitPercent === 'number') {
+      const { editorPosition, editorSplitPercent, saveLayoutPrefs } = useEditorStore()
+      if (preset.editorPosition) editorPosition.value = preset.editorPosition
+      if (typeof preset.editorSplitPercent === 'number') {
+        editorSplitPercent.value = Math.min(Math.max(Math.round(preset.editorSplitPercent), 15), 85)
+      }
+      saveLayoutPrefs()
+    }
     saveSession(false)
   }
 
@@ -814,7 +906,7 @@ export const useWorkspaceStore = () => {
           name: p.name,
           folderPath: p.folderPath,
           layout: p.layout,
-          terminals: p.terminals.map(t => ({
+          terminals: (Array.isArray(p.terminals) ? p.terminals : []).map(t => ({
             title: t.title,
             command: t.command,
             shell: t.shell,
@@ -835,7 +927,7 @@ export const useWorkspaceStore = () => {
       ...baseWithoutWorkstations,
       id: `startup-${Date.now()}`,
       layout: first.layout,
-      terminals: selected.flatMap(p => p.terminals.map(t => ({
+      terminals: selected.flatMap(p => (Array.isArray(p.terminals) ? p.terminals : []).map(t => ({
         title: t.title,
         command: t.command,
         shell: t.shell,
@@ -852,13 +944,33 @@ export const useWorkspaceStore = () => {
         delete copy[termId]
         backgroundAlerts.value = copy
       }
-    } else {
+    } else if (backgroundAlerts.value[termId] !== status) {
       backgroundAlerts.value = { ...backgroundAlerts.value, [termId]: status }
     }
   }
 
   const clearTerminalAlert = (termId: string) => {
     setTerminalAlert(termId, null)
+  }
+
+  const setTerminalRunning = (termId: string, running: boolean) => {
+    if (!running) {
+      if (runningPanes.value[termId]) {
+        const copy = { ...runningPanes.value }
+        delete copy[termId]
+        runningPanes.value = copy
+      }
+    } else if (!runningPanes.value[termId]) {
+      runningPanes.value = { ...runningPanes.value, [termId]: true }
+    }
+  }
+
+  const clearTerminalInitialCommand = (termId: string) => {
+    const found = findWorkstationByTerminalId(termId)
+    if (found && found.term.initialCommand !== undefined) {
+      delete found.term.initialCommand
+      saveSession(false)
+    }
   }
 
   const setTerminalColor = (termId: string, color?: string) => {
@@ -892,6 +1004,7 @@ export const useWorkspaceStore = () => {
     presets: allPresets,
     customPresets,
     saveNotification,
+    showSaveNotification,
     sessionReady,
     initFromStorage,
     loadCustomPresets,
@@ -914,8 +1027,11 @@ export const useWorkspaceStore = () => {
     applyPreset,
     applyStartupPreset,
     backgroundAlerts,
+    runningPanes,
     setTerminalAlert,
     clearTerminalAlert,
+    setTerminalRunning,
+    clearTerminalInitialCommand,
     setTerminalColor,
     togglePinTerminal,
     isBroadcastInput,

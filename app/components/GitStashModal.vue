@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { shallowRef } from 'vue'
 import { Archive, GitBranch, ArrowDownToLine, Upload, Trash2, Eye, Plus, Loader2 } from 'lucide-vue-next'
 
 interface Props {
@@ -15,55 +16,71 @@ const { showAppPrompt, showAppConfirm } = useAppDialog()
 const { copyToClipboard } = useTauriPty()
 
 const activeTab = ref<'stash' | 'tag'>('stash')
-const preview = ref<{ selector: string; patch: string } | null>(null)
+const preview = shallowRef<{ selector: string; patch: string } | null>(null)
 const selectedDiffFile = ref<string | null>(null)
 const newTag = ref('')
 const MAX_DIFF_LINES = 1000
+let previewSeq = 0
 
 interface StashDiffFile {
   name: string
   additions: number
   deletions: number
-  patch: string
+  lines: string[]
 }
 
-const parsedDiffFiles = computed<StashDiffFile[]>(() => {
-  if (!preview.value?.patch) return []
+const parseDiffSinglePass = (patch: string): { files: StashDiffFile[]; allLines: string[]; totalAdditions: number; totalDeletions: number } => {
+  if (!patch) return { files: [], allLines: [], totalAdditions: 0, totalDeletions: 0 }
+  const allLines = patch.split('\n')
   const files: StashDiffFile[] = []
-  const rawFiles = preview.value.patch.split(/^diff --git /m)
+  let current: StashDiffFile | null = null
+  let totalAdditions = 0
+  let totalDeletions = 0
 
-  for (const block of rawFiles) {
-    if (!block.trim()) continue
-    const firstLine = block.split('\n')[0] || ''
-    const match = firstLine.match(/^a\/.+? b\/(.+)$/)
-    const name = match?.[1]?.trim() || firstLine.trim()
-
-    let adds = 0
-    let dels = 0
-    for (const line of block.split('\n')) {
-      if (line.startsWith('+') && !line.startsWith('+++')) adds++
-      else if (line.startsWith('-') && !line.startsWith('---')) dels++
+  for (const line of allLines) {
+    if (line.startsWith('diff --git ')) {
+      const header = line.slice('diff --git '.length)
+      const splitIdx = header.lastIndexOf(' b/')
+      const fallbackName = splitIdx !== -1 ? header.slice(splitIdx + 3).trim() : header.trim()
+      current = {
+        name: fallbackName,
+        additions: 0,
+        deletions: 0,
+        lines: [line]
+      }
+      files.push(current)
+      continue
     }
 
-    files.push({
-      name,
-      additions: adds,
-      deletions: dels,
-      patch: `diff --git ${block}`
-    })
-  }
-  return files
-})
+    if (!current) continue
+    current.lines.push(line)
 
-const totalAdditions = computed(() => parsedDiffFiles.value.reduce((acc, f) => acc + f.additions, 0))
-const totalDeletions = computed(() => parsedDiffFiles.value.reduce((acc, f) => acc + f.deletions, 0))
+    if (line.startsWith('+++ b/')) {
+      current.name = line.slice('+++ b/'.length).trim()
+    } else if (line.startsWith('--- a/') && line !== '--- /dev/null' && !current.lines.some(l => l.startsWith('+++ b/'))) {
+      current.name = line.slice('--- a/'.length).trim()
+    } else if (line.startsWith('+') && !line.startsWith('+++')) {
+      current.additions++
+      totalAdditions++
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      current.deletions++
+      totalDeletions++
+    }
+  }
+
+  return { files, allLines, totalAdditions, totalDeletions }
+}
+
+const parsedPreview = computed(() => parseDiffSinglePass(preview.value?.patch || ''))
+const parsedDiffFiles = computed<StashDiffFile[]>(() => parsedPreview.value.files)
+const totalAdditions = computed(() => parsedPreview.value.totalAdditions)
+const totalDeletions = computed(() => parsedPreview.value.totalDeletions)
 
 const rawDiffLines = computed(() => {
-  const targetPatch = selectedDiffFile.value
-    ? parsedDiffFiles.value.find(f => f.name === selectedDiffFile.value)?.patch || ''
-    : preview.value?.patch || ''
-
-  return targetPatch.split('\n')
+  if (selectedDiffFile.value) {
+    return parsedDiffFiles.value.find(f => f.name === selectedDiffFile.value)?.lines || []
+  }
+  return parsedPreview.value.allLines
 })
 
 const isDiffTruncated = computed(() => rawDiffLines.value.length > MAX_DIFF_LINES)
@@ -86,11 +103,17 @@ watch(
       refreshStashList()
       refreshTags()
     } else {
+      previewSeq++
       preview.value = null
       selectedDiffFile.value = null
     }
-  }
+  },
+  { immediate: true }
 )
+
+onBeforeUnmount(() => {
+  previewSeq++
+})
 
 const handleStashSave = async () => {
   const message = await showAppPrompt(
@@ -112,29 +135,35 @@ const handleStashDrop = async (selector: string, message: string) => {
     'Hapus'
   )
   if (!confirmed) return
-  if (preview.value?.selector === selector) {
+  const res = await stashDrop(selector)
+  if (res !== null && preview.value?.selector === selector) {
+    previewSeq++
     preview.value = null
     selectedDiffFile.value = null
   }
-  await stashDrop(selector)
 }
 
 const handlePreview = async (selector: string) => {
   if (preview.value?.selector === selector) {
+    previewSeq++
     preview.value = null
     selectedDiffFile.value = null
     return
   }
+  const seq = ++previewSeq
   selectedDiffFile.value = null
   const patch = await stashShow(selector)
+  if (seq !== previewSeq || !props.open || patch === null) return
   preview.value = { selector, patch }
 }
 
 const handleCreateTag = async () => {
   const name = newTag.value.trim()
-  if (!name) return
-  await createTag(name)
-  newTag.value = ''
+  if (!name || isBusy.value) return
+  const res = await createTag(name)
+  if (res !== null) {
+    newTag.value = ''
+  }
 }
 </script>
 
@@ -289,7 +318,7 @@ const handleCreateTag = async () => {
                     item.type === 'hunk' ? 'bg-sky-500/10 text-sky-400 font-semibold text-[10px] my-0.5' :
                     item.type === 'header' ? 'text-muted-foreground/60 text-[10px] italic' : 'text-foreground/80'
                   ]"
-                >{{ item.line }}</div>
+                >{{ item.line || ' ' }}</div>
                 <div
                   v-if="isDiffTruncated"
                   class="mt-1 px-2 py-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-sans"

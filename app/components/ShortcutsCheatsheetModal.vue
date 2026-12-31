@@ -2,6 +2,8 @@
 import { computed, ref, watch, nextTick, onBeforeUnmount } from 'vue'
 import { Keyboard, Search, Settings, X } from 'lucide-vue-next'
 import { useSettingsStore } from '~/composables/useSettingsStore'
+import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
 
 const props = defineProps<{
   open: boolean
@@ -12,15 +14,20 @@ const emit = defineEmits<{
   (e: 'open-keybindings'): void
 }>()
 
+const MODAL_ID = 'shortcuts-cheatsheet-modal'
 const { settings } = useSettingsStore()
+const { dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
 
 const query = ref('')
 const inputRef = ref<HTMLInputElement | null>(null)
 
 const handleEscapeKey = (e: KeyboardEvent) => {
-  if (!props.open) return
+  if (!props.open || !isTopModal(MODAL_ID) || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing) return
   if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
     emit('update:open', false)
   }
 }
@@ -28,24 +35,27 @@ const handleEscapeKey = (e: KeyboardEvent) => {
 watch(
   () => props.open,
   (val) => {
-    if (typeof window !== 'undefined') {
-      if (val) {
-        window.addEventListener('keydown', handleEscapeKey)
-      } else {
-        window.removeEventListener('keydown', handleEscapeKey)
-      }
-    }
     if (val) {
+      pushModal(MODAL_ID, () => emit('update:open', false))
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleEscapeKey, true)
+      }
       query.value = ''
       nextTick(() => inputRef.value?.focus())
+    } else {
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleEscapeKey, true)
+      }
     }
   },
   { immediate: true }
 )
 
 onBeforeUnmount(() => {
+  removeModal(MODAL_ID)
   if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleEscapeKey)
+    window.removeEventListener('keydown', handleEscapeKey, true)
   }
 })
 
@@ -97,6 +107,7 @@ const groups = computed<ShortcutGroup[]>(() => [
       { keys: ['Ctrl+F'], label: 'Cari di File' },
       { keys: ['Ctrl+H'], label: 'Cari & Ganti di File' },
       { keys: ['Ctrl+R'], label: 'Muat Ulang File dari Disk (Reload)' },
+      { keys: ['Ctrl+Alt+L'], label: 'Kirim Referensi @path:baris ke Terminal Aktif' },
       { keys: ['Ctrl+W'], label: 'Tutup Tab File' }
     ]
   },
@@ -175,12 +186,11 @@ const totalCount = computed(() =>
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-[105] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 font-sans select-none"
-      @click="emit('update:open', false)"
+      class="fixed inset-0 z-[130] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 font-sans select-none"
+      @mousedown.self="emit('update:open', false)"
     >
       <div
         class="bg-[#12131a] border border-border w-full max-w-2xl rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] animate-in zoom-in-95 duration-100"
-        @click.stop
       >
         <!-- Header -->
         <div class="flex items-center justify-between px-5 py-3.5 border-b border-border bg-[#181924]">

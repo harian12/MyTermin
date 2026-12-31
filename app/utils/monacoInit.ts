@@ -6,9 +6,14 @@ import htmlWorker from 'monaco-editor/language/html/html.worker?worker'
 import tsWorker from 'monaco-editor/language/typescript/ts.worker?worker'
 import { initTypeScriptDefaults } from '~/utils/monacoTypeScriptManager'
 
-export default defineNuxtPlugin(() => {
+const INIT_FLAG = '__myterminMonacoInitialized'
+
+export function ensureMonacoInitialized() {
   if (typeof window === 'undefined') return
   const target = (typeof self !== 'undefined' ? self : window) as any
+  if (target[INIT_FLAG]) return
+  target[INIT_FLAG] = true
+
   target.MonacoEnvironment = {
     getWorker(_: unknown, label: string) {
       if (label === 'json') {
@@ -66,13 +71,13 @@ export default defineNuxtPlugin(() => {
       }
     })
   } catch (err) {
-    console.warn('[Monaco Plugin] Failed to define theme:', err)
+    console.warn('[Monaco Init] Failed to define theme:', err)
   }
 
   // Terapkan modern TypeScript compiler options & eager model sync
   try {
     initTypeScriptDefaults()
   } catch (err) {
-    console.warn('[Monaco Plugin] Failed to initialize TS defaults:', err)
+    console.warn('[Monaco Init] Failed to initialize TS defaults:', err)
   }
-})
+}

@@ -48,7 +48,10 @@ export function applyChangeToOriginal(
 
   const modInsertLines = change.modified.isEmpty
     ? []
-    : modLines.slice(change.modified.startLineNumber - 1, change.modified.endLineNumberExclusive - 1)
+    : modLines.slice(
+        Math.max(0, change.modified.startLineNumber - 1),
+        Math.max(0, change.modified.endLineNumberExclusive - 1)
+      )
 
   const newOrigLines = [...origLines]
   newOrigLines.splice(origStart, origDeleteCount, ...modInsertLines)
@@ -77,7 +80,10 @@ export function discardChangeFromModified(
 
   const origInsertLines = change.original.isEmpty
     ? []
-    : origLines.slice(change.original.startLineNumber - 1, change.original.endLineNumberExclusive - 1)
+    : origLines.slice(
+        Math.max(0, change.original.startLineNumber - 1),
+        Math.max(0, change.original.endLineNumberExclusive - 1)
+      )
 
   const newModLines = [...modLines]
   newModLines.splice(modStart, modDeleteCount, ...origInsertLines)

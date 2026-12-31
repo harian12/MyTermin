@@ -34,8 +34,12 @@ const ANSI_KEYS: { key: keyof CustomTheme['theme']; label: string }[] = [
   { key: 'brightWhite', label: 'Bright White' }
 ]
 
-const HEX_6_RE = /^#[0-9a-fA-F]{6}$/
-const safeHex = (val: string | undefined, fallback: string) => (val && HEX_6_RE.test(val) ? val : fallback)
+const HEX_RE = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/
+const safeHex = (val: string | undefined, fallback: string) => (val && HEX_RE.test(val) ? val : fallback)
+const toHex6 = (val: string | undefined): string => {
+  const safe = safeHex(val, '#000000')
+  return safe.slice(0, 7)
+}
 
 const buildTokyoNightColors = (): CustomTheme['theme'] => {
   const base = TERMINAL_THEMES.tokyoNight?.theme || {}
@@ -84,19 +88,50 @@ const theme = computed<CustomTheme>(() => {
   }
 })
 
-const patch = (key: keyof CustomTheme['theme'], value: string) => {
-  if (!HEX_6_RE.test(value)) return
+let pendingColorPatch: Partial<CustomTheme['theme']> = {}
+let colorDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+const flushColorPatch = () => {
+  if (colorDebounceTimer) {
+    clearTimeout(colorDebounceTimer)
+    colorDebounceTimer = null
+  }
+  if (Object.keys(pendingColorPatch).length === 0) return
+  const merged = { ...theme.value.theme, ...pendingColorPatch }
+  pendingColorPatch = {}
   emit('update:modelValue', {
     ...theme.value,
-    theme: { ...theme.value.theme, [key]: value }
+    theme: merged
   })
 }
 
+const patch = (key: keyof CustomTheme['theme'], value: string) => {
+  if (!HEX_RE.test(value)) return
+  const current = pendingColorPatch[key] ?? theme.value.theme[key]
+  // Preserve alpha channel when picking a 6-digit color from <input type="color"> on an 8-digit hex value
+  const nextVal = value.length === 7 && current && current.length === 9
+    ? `${value}${current.slice(7)}`
+    : value
+  pendingColorPatch[key] = nextVal
+  if (colorDebounceTimer) clearTimeout(colorDebounceTimer)
+  colorDebounceTimer = setTimeout(flushColorPatch, 60)
+}
+
+onBeforeUnmount(() => {
+  flushColorPatch()
+})
+
 const patchName = (name: string) => {
+  flushColorPatch()
   emit('update:modelValue', { ...theme.value, name })
 }
 
 const resetToTokyoNight = () => {
+  if (colorDebounceTimer) {
+    clearTimeout(colorDebounceTimer)
+    colorDebounceTimer = null
+  }
+  pendingColorPatch = {}
   emit('update:modelValue', {
     key: 'custom',
     name: 'Tokyo Night (Custom)',
@@ -106,7 +141,7 @@ const resetToTokyoNight = () => {
 
 // Hitung rasio kontras WCAG 2.1 antara foreground dan background
 const relativeLuminance = (hex: string): number => {
-  const clean = safeHex(hex, '#000000').slice(1)
+  const clean = toHex6(hex).slice(1)
   const channels = [0, 2, 4].map((offset) => {
     const c = parseInt(clean.slice(offset, offset + 2), 16) / 255
     return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
@@ -169,7 +204,7 @@ const contrastInfo = computed(() => {
         <span> main</span>
         <span :style="{ color: theme.theme.cyan }">() {'{'}</span>
         <span :style="{ color: theme.theme.brightWhite }"> println</span>
-        <span :style="{ color: theme.theme.brightBlack }">("</span>
+        <span :style="{ color: theme.theme.brightBlack }">(</span>
         <span :style="{ color: theme.theme.brightGreen }">"hello"</span>
         <span :style="{ color: theme.theme.brightBlack }">);</span>
         <span :style="{ color: theme.theme.cyan }"> {'}'}</span>
@@ -188,7 +223,7 @@ const contrastInfo = computed(() => {
         <input
           type="color"
           class="h-5 w-5 shrink-0 cursor-pointer rounded border border-border/50 bg-transparent p-0"
-          :value="theme.theme[item.key]"
+          :value="toHex6(theme.theme[item.key])"
           @input="patch(item.key, ($event.target as HTMLInputElement).value)"
         >
         <span class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground">{{ item.label }}</span>

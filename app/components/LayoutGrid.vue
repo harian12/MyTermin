@@ -25,6 +25,8 @@ import {
 import type { LayoutType, TerminalTab } from '~/types/terminal'
 import { useEditorStore } from '~/composables/useEditorStore'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
+import { useModalStack } from '~/composables/useModalStack'
+import { useAppDialog } from '~/composables/useAppDialog'
 
 const {
   workstations,
@@ -50,6 +52,11 @@ const { pickFolder, setWorkstationFolder, recentProjects } = useProjectExplorer(
 const { statuses, formatDuration } = useShellIntegration()
 const { isShortcut } = useSettingsStore()
 const { tasks, loadTasks, runTask } = useTaskRunner()
+const { hasAnyModal } = useModalStack()
+const { dialog: appDialog } = useAppDialog()
+const { isOpen: isCommandPaletteOpen } = useCommandPalette()
+const { isPaletteOpen: isHistoryPaletteOpen } = useCommandHistory()
+const appAnyModalOpen = useState<boolean>('app-any-modal-open', () => false)
 
 // Panel Tasks & Unified Search memakai state global supaya tombol toolbar,
 // shortcut keyboard, dan modal selalu sinkron.
@@ -98,7 +105,18 @@ const jumpToBufferLine = (termId: string, line: number) => {
 
 // Shortcut level LayoutGrid: panel Tasks, unified search, dan run task.
 // Forwarding dari xterm sudah terjadi di attachCustomKeyEventHandler TerminalPane.
+const hasOpenModal = () => (
+  hasAnyModal() ||
+  appDialog.value.isOpen ||
+  appAnyModalOpen.value ||
+  isUnifiedSearchOpen.value ||
+  isCommandPaletteOpen.value ||
+  isHistoryPaletteOpen.value
+)
+
 function onGridShortcut(e: KeyboardEvent) {
+  if (hasOpenModal()) return
+
   if (isShortcut(e, 'taskPanel')) {
     e.preventDefault()
     isTaskPanelOpen.value = !isTaskPanelOpen.value
@@ -172,16 +190,21 @@ const handleTabPointerDown = (e: PointerEvent, index: number, termId: string) =>
   startX.value = e.clientX
   hasMoved.value = false
 
-  // Cache tab rects at drag start to avoid layout thrashing during pointermove
-  const cachedRects: { left: number; right: number; idx: number }[] = []
-  document.querySelectorAll<HTMLElement>('[data-term-tab-index]').forEach((el) => {
-    const rect = el.getBoundingClientRect()
-    cachedRects.push({
-      left: rect.left,
-      right: rect.right,
-      idx: Number(el.getAttribute('data-term-tab-index'))
+  // Cache tab rects at drag start and re-measure on nextTick after swaps
+  let cachedRects: { left: number; right: number; idx: number }[] = []
+  const measureTabRects = () => {
+    const next: { left: number; right: number; idx: number }[] = []
+    document.querySelectorAll<HTMLElement>('[data-term-tab-index]').forEach((el) => {
+      const rect = el.getBoundingClientRect()
+      next.push({
+        left: rect.left,
+        right: rect.right,
+        idx: Number(el.getAttribute('data-term-tab-index'))
+      })
     })
-  })
+    cachedRects = next
+  }
+  measureTabRects()
 
   const handlePointerMove = (moveEvt: PointerEvent) => {
     const deltaX = Math.abs(moveEvt.clientX - startX.value)
@@ -197,6 +220,9 @@ const handleTabPointerDown = (e: PointerEvent, index: number, termId: string) =>
         if (currentDragIndex.value !== null && currentDragIndex.value !== slot.idx) {
           moveTerminalTab(currentDragIndex.value, slot.idx)
           currentDragIndex.value = slot.idx
+          nextTick(() => {
+            if (isDraggingTab.value) measureTabRects()
+          })
         }
         break
       }
@@ -237,11 +263,17 @@ const startRenameTab = (term: TerminalTab) => {
   })
 }
 
-const finishRenameTab = (termId: string) => {
-  if (editingTitle.value.trim()) {
-    renameTerminal(termId, editingTitle.value.trim())
-  }
+const cancelRenameTab = () => {
   editingTermId.value = null
+}
+
+const finishRenameTab = (termId: string) => {
+  if (editingTermId.value !== termId) return
+  const nextTitle = editingTitle.value.trim()
+  editingTermId.value = null
+  if (nextTitle) {
+    renameTerminal(termId, nextTitle)
+  }
 }
 
 const allWorkstationTerminals = computed(() => {
@@ -265,6 +297,7 @@ const isDraggingTerminalSplit = ref(false)
 let splitDragRafId: number | null = null
 let activeSplitMove: ((e: MouseEvent) => void) | null = null
 let activeSplitUp: (() => void) | null = null
+let activeSplitBlur: (() => void) | null = null
 
 const cleanupSplitDragListeners = () => {
   if (splitDragRafId !== null) {
@@ -279,6 +312,10 @@ const cleanupSplitDragListeners = () => {
     window.removeEventListener('mouseup', activeSplitUp)
     activeSplitUp = null
   }
+  if (activeSplitBlur) {
+    window.removeEventListener('blur', activeSplitBlur)
+    activeSplitBlur = null
+  }
   isDraggingTerminalSplit.value = false
 }
 
@@ -290,8 +327,16 @@ const startTerminalSplitDrag = (e: MouseEvent) => {
   let lastClientX = e.clientX
   let lastClientY = e.clientY
 
+  const finishDrag = () => {
+    cleanupSplitDragListeners()
+    saveSession(false)
+  }
+
   const onMouseMove = (moveEvt: MouseEvent) => {
-    if (!isDraggingTerminalSplit.value) return
+    if (!isDraggingTerminalSplit.value || moveEvt.buttons === 0) {
+      finishDrag()
+      return
+    }
     lastClientX = moveEvt.clientX
     lastClientY = moveEvt.clientY
     if (splitDragRafId !== null) return
@@ -313,14 +358,19 @@ const startTerminalSplitDrag = (e: MouseEvent) => {
   }
 
   const onMouseUp = () => {
-    cleanupSplitDragListeners()
-    saveSession(false)
+    finishDrag()
+  }
+
+  const onBlur = () => {
+    finishDrag()
   }
 
   activeSplitMove = onMouseMove
   activeSplitUp = onMouseUp
+  activeSplitBlur = onBlur
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
+  window.addEventListener('blur', onBlur)
 }
 
 onBeforeUnmount(() => {
@@ -523,7 +573,8 @@ const gridClass = computed(() => {
             v-model="editingTitle"
             type="text"
             class="px-1 py-0.2 text-xs bg-background border border-primary rounded text-foreground outline-none w-28 font-mono"
-            @keydown.enter="finishRenameTab(term.id)"
+            @keydown.enter.prevent="finishRenameTab(term.id)"
+            @keydown.esc.stop.prevent="cancelRenameTab"
             @blur="finishRenameTab(term.id)"
             @click.stop
           />

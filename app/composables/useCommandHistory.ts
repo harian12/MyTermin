@@ -88,6 +88,14 @@ export const useCommandHistory = () => {
     isPaletteOpen.value = !isPaletteOpen.value
   }
 
+  const flushHistorySave = () => {
+    if (saveHistoryTimer) {
+      clearTimeout(saveHistoryTimer)
+      saveHistoryTimer = null
+      doSaveToStorage()
+    }
+  }
+
   // Load once on client (module-level guard prevents re-reading localStorage when empty)
   if (typeof window !== 'undefined' && !initialized) {
     initFromStorage()
@@ -99,6 +107,7 @@ export const useCommandHistory = () => {
     recordCommand,
     clearHistory,
     removeEntry,
+    flushHistorySave,
     openPalette,
     closePalette,
     togglePalette

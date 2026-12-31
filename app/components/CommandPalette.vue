@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { invoke } from '@tauri-apps/api/core'
 import {
   Search,
   Terminal as TerminalIcon,
@@ -11,13 +12,10 @@ import {
   Plus,
   Trash2,
   Copy,
-  Folder,
   FolderKanban,
   Palette,
   Play,
-  RotateCcw,
   Save,
-  Check,
   BookmarkPlus,
   Download,
   AppWindow,
@@ -30,6 +28,8 @@ import {
 import { TERMINAL_THEMES } from '~/composables/useThemes'
 import { useEditorStore } from '~/composables/useEditorStore'
 import { restartTypeScriptServer } from '~/utils/monacoTypeScriptManager'
+
+const MODAL_ID = 'command-palette'
 
 const emit = defineEmits<{
   (e: 'open-settings'): void
@@ -45,21 +45,24 @@ const {
   addWorkstation,
   terminals,
   activeTerminalId,
-  currentLayout,
   presets,
   addTerminal,
   duplicateTerminal,
   removeTerminal,
   setLayout,
   applyPreset,
-  saveSession,
-  clearSavedSession
+  saveSession
 } = useWorkspaceStore()
 
 const { isOpen, closePalette } = useCommandPalette()
-const { createScratchpadFile, activeFile, editorNotification } = useEditorStore()
+const { createScratchpadFile, activeFile, showNotification } = useEditorStore()
 const { settings, updateSettings } = useSettingsStore()
 const { writePty, isTauri } = useTauriPty()
+const { pushModal, removeModal, isTopModal } = useModalStack()
+
+// Hoist useState ke top-level agar tidak dipanggil di dalam callback action()
+const taskPanelOpen = useState<boolean>('layout-task-panel-open', () => false)
+const unifiedSearchOpen = useState<boolean>('layout-unified-search-open', () => false)
 
 const searchQuery = ref('')
 const selectedIndex = ref(0)
@@ -112,7 +115,6 @@ const allCommands = computed<CommandItem[]>(() => {
     action: async () => {
       if (isTauri.value) {
         try {
-          const { invoke } = await import('@tauri-apps/api/core')
           await invoke('open_new_window', { blank: true })
         } catch (e) {
           console.error('Failed to open new blank window:', e)
@@ -158,10 +160,7 @@ const allCommands = computed<CommandItem[]>(() => {
           activeFile.value?.path,
           activeFile.value?.content
         )
-        editorNotification.value = res.message
-        setTimeout(() => {
-          editorNotification.value = null
-        }, 4500)
+        showNotification(res.message, 4500)
       }
     },
     {
@@ -287,7 +286,6 @@ const allCommands = computed<CommandItem[]>(() => {
     }
   )
 
-  // Tambahkan semua preset (custom & built-in) ke list command — buka sebagai workstation baru agar aman
   presets.value.forEach((p) => {
     list.push({
       id: `apply-preset-${p.id}`,
@@ -331,8 +329,7 @@ const allCommands = computed<CommandItem[]>(() => {
       category: 'System',
       icon: ListTodo,
       action: () => {
-        const open = useState<boolean>('layout-task-panel-open', () => false)
-        open.value = !open.value
+        taskPanelOpen.value = !taskPanelOpen.value
       }
     },
     {
@@ -342,8 +339,7 @@ const allCommands = computed<CommandItem[]>(() => {
       category: 'System',
       icon: SearchIcon,
       action: () => {
-        const open = useState<boolean>('layout-unified-search-open', () => false)
-        open.value = true
+        unifiedSearchOpen.value = true
       }
     }
   )
@@ -412,9 +408,11 @@ const handleKeyDown = (e: KeyboardEvent) => {
         (selectedIndex.value - 1 + filteredCommands.value.length) % filteredCommands.value.length
     }
   } else if (e.key === 'Enter') {
+    if (e.isComposing) return
     e.preventDefault()
     executeSelected()
   } else if (e.key === 'Escape') {
+    if (!isTopModal(MODAL_ID)) return
     e.preventDefault()
     closePalette()
   }
@@ -427,6 +425,7 @@ watch(
     if (val) {
       searchQuery.value = ''
       selectedIndex.value = 0
+      pushModal(MODAL_ID, closePalette)
       if (typeof window !== 'undefined') {
         window.addEventListener('keydown', handleKeyDown)
       }
@@ -436,14 +435,19 @@ watch(
           inputRef.value?.focus()
         }, 50)
       })
-    } else if (typeof window !== 'undefined') {
-      window.removeEventListener('keydown', handleKeyDown)
+    } else {
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleKeyDown)
+      }
     }
-  }
+  },
+  { immediate: true }
 )
 
 onBeforeUnmount(() => {
   clearFocusTimer()
+  removeModal(MODAL_ID)
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', handleKeyDown)
   }
@@ -479,90 +483,92 @@ const selectItem = (idx: number) => {
 </script>
 
 <template>
-  <div
-    v-if="isOpen"
-    class="fixed inset-0 z-[100] flex items-start justify-center pt-20 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
-    @click="closePalette"
-  >
+  <Teleport to="body">
     <div
-      class="w-full max-w-xl bg-[#14151f] border border-border/80 rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-150"
-      @click.stop
+      v-if="isOpen"
+      class="fixed inset-0 z-[100] flex items-start justify-center pt-20 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
+      @click="closePalette"
     >
-      <!-- Search Input Header -->
-      <div class="flex items-center gap-3 px-4 py-3 border-b border-border/60 bg-[#181926]">
-        <Search class="w-4 h-4 text-muted-foreground flex-shrink-0" />
-        <input
-          ref="inputRef"
-          v-model="searchQuery"
-          type="text"
-          placeholder="Type a command, tab, layout, or quick action... (e.g. opencode, grid, theme)"
-          class="flex-1 bg-transparent border-none text-sm text-foreground placeholder:text-muted-foreground outline-none font-medium"
-        />
-        <kbd class="px-2 py-0.5 rounded bg-muted/60 text-[10px] font-mono text-muted-foreground border border-border/40">
-          ESC to close
-        </kbd>
-      </div>
-
-      <!-- Command List View -->
-      <div ref="listContainerRef" class="max-h-80 overflow-y-auto p-1.5 space-y-1">
-        <div v-if="filteredCommands.length === 0" class="p-6 text-center text-xs text-muted-foreground">
-          No matching commands found for "{{ searchQuery }}"
+      <div
+        class="w-full max-w-xl bg-[#14151f] border border-border/80 rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-150"
+        @click.stop
+      >
+        <!-- Search Input Header -->
+        <div class="flex items-center gap-3 px-4 py-3 border-b border-border/60 bg-[#181926]">
+          <Search class="w-4 h-4 text-muted-foreground flex-shrink-0" />
+          <input
+            ref="inputRef"
+            v-model="searchQuery"
+            type="text"
+            placeholder="Type a command, tab, layout, or quick action... (e.g. opencode, grid, theme)"
+            class="flex-1 bg-transparent border-none text-sm text-foreground placeholder:text-muted-foreground outline-none font-medium"
+          />
+          <kbd class="px-2 py-0.5 rounded bg-muted/60 text-[10px] font-mono text-muted-foreground border border-border/40">
+            ESC to close
+          </kbd>
         </div>
 
-        <template v-else>
-          <div
-            v-for="(cmd, idx) in filteredCommands"
-            :key="cmd.id"
-            data-palette-item
-            :class="[
-              'flex items-center justify-between px-3 py-2 rounded-lg text-xs cursor-pointer transition-colors',
-              selectedIndex === idx
-                ? 'bg-primary/20 text-white border border-primary/40'
-                : 'text-muted-foreground hover:bg-white/5 hover:text-foreground border border-transparent'
-            ]"
-            @mouseenter="selectedIndex = idx"
-            @click="selectItem(idx)"
-          >
-            <div class="flex items-center gap-3 min-w-0">
-              <component
-                :is="cmd.icon"
-                :class="[
-                  'w-4 h-4 flex-shrink-0',
-                  selectedIndex === idx ? 'text-white' : 'text-muted-foreground'
-                ]"
-              />
-              <div class="flex flex-col min-w-0">
-                <span class="font-medium truncate text-foreground/90">{{ cmd.title }}</span>
-                <span v-if="cmd.subtitle" class="text-[10px] text-muted-foreground truncate">{{ cmd.subtitle }}</span>
-              </div>
-            </div>
+        <!-- Command List View -->
+        <div ref="listContainerRef" class="max-h-80 overflow-y-auto p-1.5 space-y-1">
+          <div v-if="filteredCommands.length === 0" class="p-6 text-center text-xs text-muted-foreground">
+            No matching commands found for "{{ searchQuery }}"
+          </div>
 
-            <span
+          <template v-else>
+            <div
+              v-for="(cmd, idx) in filteredCommands"
+              :key="cmd.id"
+              data-palette-item
               :class="[
-                'text-[10px] px-1.5 py-0.5 rounded uppercase font-mono flex-shrink-0',
+                'flex items-center justify-between px-3 py-2 rounded-lg text-xs cursor-pointer transition-colors',
                 selectedIndex === idx
-                  ? 'bg-primary/30 text-white font-semibold'
-                  : 'bg-muted/40 text-muted-foreground'
+                  ? 'bg-primary/20 text-white border border-primary/40'
+                  : 'text-muted-foreground hover:bg-white/5 hover:text-foreground border border-transparent'
               ]"
+              @mouseenter="selectedIndex = idx"
+              @click="selectItem(idx)"
             >
-              {{ cmd.category }}
+              <div class="flex items-center gap-3 min-w-0">
+                <component
+                  :is="cmd.icon"
+                  :class="[
+                    'w-4 h-4 flex-shrink-0',
+                    selectedIndex === idx ? 'text-white' : 'text-muted-foreground'
+                  ]"
+                />
+                <div class="flex flex-col min-w-0">
+                  <span class="font-medium truncate text-foreground/90">{{ cmd.title }}</span>
+                  <span v-if="cmd.subtitle" class="text-[10px] text-muted-foreground truncate">{{ cmd.subtitle }}</span>
+                </div>
+              </div>
+
+              <span
+                :class="[
+                  'text-[10px] px-1.5 py-0.5 rounded uppercase font-mono flex-shrink-0',
+                  selectedIndex === idx
+                    ? 'bg-primary/30 text-white font-semibold'
+                    : 'bg-muted/40 text-muted-foreground'
+                ]"
+              >
+                {{ cmd.category }}
+              </span>
+            </div>
+          </template>
+        </div>
+
+        <!-- Footer Quick Tips -->
+        <div class="flex items-center justify-between px-4 py-2 bg-[#101118] border-t border-border/40 text-[11px] text-muted-foreground select-none">
+          <div class="flex items-center gap-3">
+            <span class="flex items-center gap-1">
+              <kbd class="bg-muted px-1.5 py-0.5 rounded text-[10px] text-foreground font-mono">↑↓</kbd> Navigate
+            </span>
+            <span class="flex items-center gap-1">
+              <kbd class="bg-muted px-1.5 py-0.5 rounded text-[10px] text-foreground font-mono">↵</kbd> Select
             </span>
           </div>
-        </template>
-      </div>
-
-      <!-- Footer Quick Tips -->
-      <div class="flex items-center justify-between px-4 py-2 bg-[#101118] border-t border-border/40 text-[11px] text-muted-foreground select-none">
-        <div class="flex items-center gap-3">
-          <span class="flex items-center gap-1">
-            <kbd class="bg-muted px-1.5 py-0.5 rounded text-[10px] text-foreground font-mono">↑↓</kbd> Navigate
-          </span>
-          <span class="flex items-center gap-1">
-            <kbd class="bg-muted px-1.5 py-0.5 rounded text-[10px] text-foreground font-mono">↵</kbd> Select
-          </span>
+          <span class="font-mono text-[10px] opacity-70">MyTermin Command Palette</span>
         </div>
-        <span class="font-mono text-[10px] opacity-70">MyTermin Command Palette</span>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>

@@ -2413,12 +2413,13 @@ dependencies = [
 
 [[package]]
 name = "mytermin"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "arboard",
  "clipboard-win",
  "crossbeam-channel",
  "portable-pty",
+ "regex",
  "rfd",
  "serde",
  "serde_json",

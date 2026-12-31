@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { ref, computed, watch, onUnmounted } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import {
   PlayCircle,
   Play,
   Pause,
-  Activity,
   CheckCircle2,
   XCircle,
   Clock,
@@ -21,14 +20,13 @@ import {
   ChevronRight,
   ChevronDown,
   Layers,
-  ShieldAlert,
-  Radio
+  ShieldAlert
 } from 'lucide-vue-next'
 import { useGitHubActions } from '~/composables/useGitHubActions'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
-import type { GitHubActionRun, GitHubActionJob } from '~/types/terminal'
+import { useModalStack } from '~/composables/useModalStack'
 
 interface Props {
   open: boolean
@@ -68,13 +66,31 @@ const {
   openInBrowser
 } = useGitHubActions()
 
-const { gitBranch, gitBranchesList, fetchBranches } = useProjectExplorer()
+const { gitBranchesList, fetchBranches } = useProjectExplorer()
 const { activeWorkstation } = useWorkspaceStore()
-const { showAppConfirm, showAppAlert } = useAppDialog()
+const { showAppConfirm, showAppAlert, dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
+
+const MODAL_ID = 'git-actions-modal'
+let openSeq = 0
 
 const searchQuery = ref('')
 const statusFilter = ref<'all' | 'running' | 'success' | 'failure'>('all')
 const expandedJobs = ref<Record<string | number, boolean>>({})
+
+const closeModal = () => {
+  emit('update:open', false)
+}
+
+const handleEscapeKey = (e: KeyboardEvent) => {
+  if (!props.open || !isTopModal(MODAL_ID) || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeModal()
+  }
+}
 
 const toggleJobExpand = (jobId: string | number) => {
   expandedJobs.value[jobId] = !expandedJobs.value[jobId]
@@ -88,6 +104,7 @@ watch(
   (nextRepo, prevRepo) => {
     if (nextRepo === prevRepo) return
     expandedJobs.value = {}
+    activeBranchFilter.value = 'all'
     resetRepoState()
   }
 )
@@ -95,17 +112,26 @@ watch(
 watch(
   () => props.open,
   async (isOpen) => {
+    const seq = ++openSeq
     if (isOpen) {
-      await fetchBranches()
-      await detectRepo()
-      if (gitBranch.value) {
-        activeBranchFilter.value = 'all'
+      pushModal(MODAL_ID, closeModal)
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleEscapeKey, true)
       }
+      await fetchBranches()
+      if (seq !== openSeq || !props.open) return
+      await detectRepo()
+      if (seq !== openSeq || !props.open) return
       await fetchRuns(activeBranchFilter.value)
+      if (seq !== openSeq || !props.open) return
       if (autoRefreshEnabled.value) {
         startPolling(6)
       }
     } else {
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleEscapeKey, true)
+      }
       stopPolling()
     }
   },
@@ -121,7 +147,12 @@ const toggleLivePolling = () => {
   }
 }
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
+  openSeq++
+  removeModal(MODAL_ID)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleEscapeKey, true)
+  }
   stopPolling()
 })
 
@@ -134,7 +165,7 @@ const handleBranchChange = async (event: Event) => {
 const handleRefresh = async () => {
   isSyncingLive.value = true
   try {
-    await fetchRuns(activeBranchFilter.value)
+    await fetchRuns(activeBranchFilter.value, false, true)
     const now = new Date()
     lastSyncTime.value = now.toLocaleTimeString(undefined, {
       hour: '2-digit',
@@ -263,11 +294,10 @@ const handleCancel = async () => {
     <div
       v-if="open"
       class="fixed inset-0 z-[120] bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 font-sans select-none"
-      @click="emit('update:open', false)"
+      @mousedown.self="closeModal"
     >
       <div
         class="bg-[#12131a] border border-border w-full max-w-6xl h-[88vh] rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-100"
-        @click.stop
       >
         <!-- Modal Header -->
         <div class="flex flex-wrap items-center justify-between px-4 py-3 border-b border-border/80 bg-[#161722] gap-3 shrink-0">
@@ -297,10 +327,7 @@ const handleCancel = async () => {
                   v-if="runningCount > 0"
                   class="flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 font-medium ml-1"
                 >
-                  <span class="relative flex h-2 w-2 shrink-0">
-                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
-                    <span class="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
-                  </span>
+                  <span class="inline-flex rounded-full h-2 w-2 bg-sky-400 shrink-0"></span>
                   <span>{{ runningCount }} Running</span>
                 </span>
               </div>
@@ -347,7 +374,7 @@ const handleCancel = async () => {
                 v-else-if="isPollingActive"
                 class="flex items-center gap-1 font-mono text-[11px] text-emerald-400 font-medium"
               >
-                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
                 {{ pollCountdown }}s
               </span>
               <span
@@ -420,10 +447,7 @@ const handleCancel = async () => {
                   :class="statusFilter === 'running' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'bg-background/40 text-muted-foreground hover:text-foreground border border-border/30'"
                   @click="statusFilter = 'running'"
                 >
-                  <span v-if="runningCount > 0" class="relative flex h-2 w-2 shrink-0">
-                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
-                    <span class="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
-                  </span>
+                  <span v-if="runningCount > 0" class="inline-flex rounded-full h-2 w-2 bg-sky-400 shrink-0"></span>
                   <span>Running ({{ runningCount }})</span>
                 </button>
 
@@ -561,7 +585,7 @@ const handleCancel = async () => {
                   <!-- Browser Link & Controls -->
                   <div class="flex items-center gap-1.5 shrink-0">
                     <button
-                      v-if="selectedRun.status === 'in_progress'"
+                      v-if="['in_progress', 'queued'].includes(selectedRun.status)"
                       class="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 text-xs flex items-center gap-1 cursor-pointer transition-colors"
                       :disabled="isActionBusy"
                       @click="handleCancel"
@@ -596,7 +620,7 @@ const handleCancel = async () => {
                     :class="{
                       'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': selectedRun.conclusion === 'success',
                       'bg-rose-500/10 text-rose-400 border border-rose-500/20': selectedRun.conclusion === 'failure',
-                      'bg-sky-500/10 text-sky-400 border border-sky-500/20 animate-pulse': selectedRun.status === 'in_progress',
+                      'bg-sky-500/10 text-sky-400 border border-sky-500/20': selectedRun.status === 'in_progress',
                       'bg-amber-500/10 text-amber-400 border border-amber-500/20': selectedRun.status === 'queued',
                       'bg-muted/40 text-muted-foreground border border-border/40': !['success', 'failure'].includes(selectedRun.conclusion || '') && !['in_progress', 'queued'].includes(selectedRun.status)
                     }"
@@ -632,7 +656,7 @@ const handleCancel = async () => {
                     <span>Jobs & Steps ({{ jobs.length }})</span>
                   </div>
                   <div class="flex items-center gap-2">
-                    <span v-if="isLoadingJobs || isSyncingLive" class="text-[11px] text-sky-400 animate-pulse flex items-center gap-1">
+                    <span v-if="isLoadingJobs || isSyncingLive" class="text-[11px] text-sky-400 flex items-center gap-1">
                       <Loader2 class="w-3 h-3 animate-spin" />
                       {{ isSyncingLive ? 'Syncing...' : 'Memuat status jobs...' }}
                     </span>

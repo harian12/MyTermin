@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Rocket, FolderOpen, Terminal, ListTodo, Bell, Keyboard, ArrowRight, Check } from 'lucide-vue-next'
+import { FolderOpen, Terminal, ListTodo, Bell, Keyboard, ArrowRight, Check } from 'lucide-vue-next'
 import { TERMINAL_THEMES } from '~/composables/useThemes'
 
 interface Props {
@@ -17,6 +17,7 @@ const { pickFolder, setWorkstationFolder } = useProjectExplorer()
 const { getAvailableShells } = useTauriPty()
 
 const shells = ref<{ name: string; path: string }[]>([])
+const isFinishing = ref(false)
 const selectedTheme = ref(settings.value.theme)
 const selectedShell = ref(settings.value.defaultShell)
 const enableShellIntegration = ref(settings.value.shellIntegration !== false)
@@ -25,20 +26,19 @@ const chosenFolder = ref('')
 
 watch(
   () => props.open,
-  (isOpen) => {
+  async (isOpen) => {
     if (!isOpen) return
     selectedTheme.value = settings.value.theme
     selectedShell.value = settings.value.defaultShell
     enableShellIntegration.value = settings.value.shellIntegration !== false
     enableNotifications.value = settings.value.enableNotifications !== false
     chosenFolder.value = ''
+    if (shells.value.length === 0) {
+      shells.value = await getAvailableShells()
+    }
   },
   { immediate: true }
 )
-
-onMounted(async () => {
-  shells.value = await getAvailableShells()
-})
 
 const pickProject = async () => {
   const folder = await pickFolder()
@@ -46,32 +46,38 @@ const pickProject = async () => {
 }
 
 const finish = async () => {
-  updateSettings({
-    theme: selectedTheme.value,
-    defaultShell: selectedShell.value,
-    shellIntegration: enableShellIntegration.value,
-    enableNotifications: enableNotifications.value,
-    firstRunDone: true
-  })
+  if (isFinishing.value) return
+  isFinishing.value = true
+  try {
+    updateSettings({
+      theme: selectedTheme.value,
+      defaultShell: selectedShell.value,
+      shellIntegration: enableShellIntegration.value,
+      enableNotifications: enableNotifications.value,
+      firstRunDone: true
+    })
 
-  if (chosenFolder.value) {
-    await setWorkstationFolder(chosenFolder.value)
-    // Perbarui cwd terminal default yang sudah ada daripada menduplikasi tab baru
-    const firstTerm = terminals.value[0]
-    if (terminals.value.length === 1 && firstTerm && !firstTerm.cwd) {
-      firstTerm.cwd = chosenFolder.value
+    if (chosenFolder.value) {
+      await setWorkstationFolder(chosenFolder.value)
+      // Perbarui cwd terminal default yang sudah ada daripada menduplikasi tab baru
+      const firstTerm = terminals.value[0]
+      if (terminals.value.length === 1 && firstTerm && !firstTerm.cwd) {
+        firstTerm.cwd = chosenFolder.value
+      } else if (terminals.value.length === 0) {
+        addTerminal({ cwd: chosenFolder.value })
+      }
     } else if (terminals.value.length === 0) {
-      addTerminal({ cwd: chosenFolder.value })
+      addTerminal()
     }
-  } else if (terminals.value.length === 0) {
-    addTerminal()
-  }
 
-  if (enableNotifications.value) {
-    await requestDesktopNotification()
-  }
+    if (enableNotifications.value) {
+      await requestDesktopNotification()
+    }
 
-  emit('update:open', false)
+    emit('update:open', false)
+  } finally {
+    isFinishing.value = false
+  }
 }
 
 const FEATURES = [
@@ -157,12 +163,13 @@ const FEATURES = [
             variant="ghost"
             size="sm"
             class="h-8 text-xs text-muted-foreground"
+            :disabled="isFinishing"
             @click="() => { updateSettings({ firstRunDone: true }); emit('update:open', false) }"
           >
             Lewati
           </UiButton>
-          <UiButton size="sm" class="h-8 gap-1.5 text-xs" @click="finish">
-            <span>Mulai Sekarang</span>
+          <UiButton size="sm" class="h-8 gap-1.5 text-xs" :disabled="isFinishing" @click="finish">
+            <span>{{ isFinishing ? 'Menyiapkan...' : 'Mulai Sekarang' }}</span>
             <ArrowRight class="h-3.5 w-3.5" />
           </UiButton>
         </div>

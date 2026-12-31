@@ -5,6 +5,59 @@ const CONFIG_DIR = '.mytermin'
 const CONFIG_FILE = 'project.json'
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+const normalizeRootKey = (p?: string | null) => (p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+const joinRoot = (root: string, leaf: string) => {
+  const cleanRoot = root.replace(/[\\/]+$/, '')
+  const sep = cleanRoot.includes('\\') || /^[a-zA-Z]:/.test(cleanRoot) ? '\\' : '/'
+  return `${cleanRoot}${sep}${leaf}`
+}
+
+// Module-level sequence guards & timer singleton agar lintas komponen tidak race / duplikat
+let loadTasksSeq = 0
+let loadConfigSeq = 0
+let saveStateTimer: ReturnType<typeof setTimeout> | null = null
+
+const parseEnvLine = (line: string): { key: string; value: string } | null => {
+  let trimmed = line.trim()
+  if (!trimmed || trimmed.startsWith('#')) return null
+  if (/^export\s+/.test(trimmed)) {
+    trimmed = trimmed.replace(/^export\s+/, '').trim()
+  }
+  const eq = trimmed.indexOf('=')
+  if (eq <= 0) return null
+  const key = trimmed.slice(0, eq).trim()
+  if (!key) return null
+
+  const rawValue = trimmed.slice(eq + 1).trim()
+  if (rawValue.startsWith('"')) {
+    let out = ''
+    let closed = false
+    for (let i = 1; i < rawValue.length; i++) {
+      const ch = rawValue[i]!
+      if (ch === '\\' && i + 1 < rawValue.length) {
+        const next = rawValue[i + 1]!
+        out += next === 'n' ? '\n' : next === 'r' ? '\r' : next === 't' ? '\t' : next
+        i++
+      } else if (ch === '"') {
+        closed = true
+        break
+      } else {
+        out += ch
+      }
+    }
+    return { key, value: closed ? out : rawValue.slice(1) }
+  }
+  if (rawValue.startsWith("'")) {
+    const endQuote = rawValue.indexOf("'", 1)
+    const value = endQuote >= 1 ? rawValue.slice(1, endQuote) : rawValue.slice(1)
+    return { key, value }
+  }
+
+  // Unquoted value: potong inline comment `# ...` yang didahului spasi
+  const commentIdx = rawValue.search(/\s+#/)
+  const value = commentIdx >= 0 ? rawValue.slice(0, commentIdx).trim() : rawValue
+  return { key, value }
+}
 
 // Task yang dibaca dari package.json / Makefile / justfile oleh backend Rust.
 export const useTaskRunner = () => {
@@ -27,28 +80,37 @@ export const useTaskRunner = () => {
 
   const loadTasks = async (root?: string, force = false) => {
     if (!root) {
+      loadTasksSeq++
       tasks.value = []
       tasksRoot.value = ''
       lastError.value = null
+      isLoading.value = false
       return
     }
-    if (!force && tasksRoot.value === root && tasks.value.length > 0) return
+    const targetKey = normalizeRootKey(root)
+    if (!force && normalizeRootKey(tasksRoot.value) === targetKey && tasks.value.length > 0) return
+    const seq = ++loadTasksSeq
     isLoading.value = true
     lastError.value = null
     try {
       if (!isTauri()) {
+        if (seq !== loadTasksSeq) return
         tasks.value = []
         tasksRoot.value = root
         return
       }
       const result = await invoke<TaskDefinition[]>('discover_tasks', { rootPath: root })
+      if (seq !== loadTasksSeq) return
       tasks.value = result || []
       tasksRoot.value = root
     } catch (e) {
+      if (seq !== loadTasksSeq) return
       lastError.value = e instanceof Error ? e.message : String(e)
       tasks.value = []
     } finally {
-      isLoading.value = false
+      if (seq === loadTasksSeq) {
+        isLoading.value = false
+      }
     }
   }
 
@@ -88,17 +150,21 @@ export const useProjectConfig = () => {
   const envEntries = useState<EnvEntry[]>('project-env-entries', () => [])
   const saveState = useState<'idle' | 'saving' | 'saved' | 'error'>('project-config-save-state', () => 'idle')
 
-  const configDirPath = (root: string) => `${root.replace(/[\\/]+$/, '')}\\${CONFIG_DIR}`
-  const fullConfigPath = (root: string) => `${configDirPath(root)}\\${CONFIG_FILE}`
+  const configDirPath = (root: string) => joinRoot(root, CONFIG_DIR)
+  const fullConfigPath = (root: string) => joinRoot(configDirPath(root), CONFIG_FILE)
 
   const loadConfig = async (root?: string) => {
+    const seq = ++loadConfigSeq
     if (!root || !isTauri()) {
       config.value = null
+      configPath.value = ''
+      envEntries.value = []
       return null
     }
     const path = fullConfigPath(root)
     try {
       const raw = await invoke<string>('read_file_content', { path })
+      if (seq !== loadConfigSeq) return null
       const parsed = JSON.parse(raw) as ProjectConfig
       config.value = parsed
       configPath.value = path
@@ -109,6 +175,7 @@ export const useProjectConfig = () => {
       }))
       return parsed
     } catch {
+      if (seq !== loadConfigSeq) return null
       // Project tanpa .mytermin/project.json bukan error.
       config.value = null
       configPath.value = path
@@ -133,8 +200,10 @@ export const useProjectConfig = () => {
       })
       configPath.value = fullConfigPath(root)
       saveState.value = 'saved'
-      setTimeout(() => {
+      if (saveStateTimer) clearTimeout(saveStateTimer)
+      saveStateTimer = setTimeout(() => {
         saveState.value = 'idle'
+        saveStateTimer = null
       }, 2000)
       return true
     } catch (e) {
@@ -145,11 +214,16 @@ export const useProjectConfig = () => {
   }
 
   const setEnvValue = (key: string, value: string) => {
-    const existing = envEntries.value.find(e => e.key === key)
+    const trimmedKey = key.trim()
+    if (!trimmedKey) return
+    const existing = envEntries.value.find(e => e.key === trimmedKey)
     if (existing) {
       existing.value = value
     } else {
-      envEntries.value = [...envEntries.value, { key, value, isSecret: /secret|token|key|password/i.test(key) }]
+      envEntries.value = [
+        ...envEntries.value,
+        { key: trimmedKey, value, isSecret: /secret|token|key|password/i.test(trimmedKey) }
+      ]
     }
   }
 
@@ -166,30 +240,33 @@ export const useProjectConfig = () => {
     return out
   })
 
-  // .env project dibaca agar nilainya bisa dipakai tanpa mengetik ulang.
+  // .env project dibaca dan digabungkan (merge) ke envEntries agar entry project.json tidak hilang.
   const loadEnvFile = async (root: string) => {
-    if (!root || !isTauri()) return
+    if (!root || !isTauri()) return []
+    const seq = loadConfigSeq
     for (const candidate of ['.env', '.env.local', '.env.development']) {
       try {
-        const raw = await invoke<string>('read_file_content', { path: `${root}\\${candidate}` })
+        const raw = await invoke<string>('read_file_content', { path: joinRoot(root, candidate) })
+        if (seq !== loadConfigSeq) return []
         const parsed: EnvEntry[] = []
         for (const line of raw.split(/\r?\n/)) {
-          const trimmed = line.trim()
-          if (!trimmed || trimmed.startsWith('#')) continue
-          const eq = trimmed.indexOf('=')
-          if (eq <= 0) continue
-          const key = trimmed.slice(0, eq).trim()
-          let value = trimmed.slice(eq + 1).trim()
-          if (
-            (value.startsWith('"') && value.endsWith('"')) ||
-            (value.startsWith("'") && value.endsWith("'"))
-          ) {
-            value = value.slice(1, -1)
-          }
-          parsed.push({ key, value, isSecret: /secret|token|key|password/i.test(key) })
+          const item = parseEnvLine(line)
+          if (!item) continue
+          parsed.push({
+            key: item.key,
+            value: item.value,
+            isSecret: /secret|token|key|password/i.test(item.key)
+          })
         }
         if (parsed.length > 0) {
-          envEntries.value = parsed
+          const merged = new Map<string, EnvEntry>()
+          for (const entry of envEntries.value) {
+            merged.set(entry.key, entry)
+          }
+          for (const entry of parsed) {
+            merged.set(entry.key, entry)
+          }
+          envEntries.value = Array.from(merged.values())
           if (config.value) config.value.envFile = candidate
           return parsed
         }
@@ -205,20 +282,37 @@ export const useProjectConfig = () => {
     if (!root || !isTauri()) return []
     let ignore = ''
     try {
-      ignore = await invoke<string>('read_file_content', { path: `${root}\\.gitignore` })
+      ignore = await invoke<string>('read_file_content', { path: joinRoot(root, '.gitignore') })
     } catch {
       return envEntries.value.filter(e => e.isSecret).map(e => e.key)
     }
+    const ignoreLines = ignore
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(line => line.length > 0 && !line.startsWith('#'))
+
+    const envIgnored = ignoreLines.some(clean => (
+      clean === '.env' ||
+      clean === '/.env' ||
+      clean === '*.env' ||
+      clean === '**/.env' ||
+      clean === '*' ||
+      clean === '/*'
+    ))
+    if (envIgnored) return []
+
     return envEntries.value
       .filter(e => e.isSecret)
-      .filter(e => !ignore.split(/\r?\n/).some(line => {
-        const clean = line.trim()
-        return clean.startsWith('.env') || clean.includes(`${e.key}=`) || clean === '*'
-      }))
+      .filter(e => !ignoreLines.some(clean => clean.includes(`${e.key}=`)))
       .map(e => e.key)
   }
 
   const reset = () => {
+    loadConfigSeq++
+    if (saveStateTimer) {
+      clearTimeout(saveStateTimer)
+      saveStateTimer = null
+    }
     config.value = null
     configPath.value = ''
     envEntries.value = []

@@ -34,12 +34,14 @@ import {
   Folder,
   ExternalLink,
   Pilcrow,
-  RotateCw
+  RotateCw,
+  AtSign
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useEditorStore, type OpenFileItem } from '~/composables/useEditorStore'
 import { useSettingsStore } from '~/composables/useSettingsStore'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
+import { useModalStack } from '~/composables/useModalStack'
 import { formatCode } from '~/utils/formatter'
 import { detectConflicts, resolveAllConflicts } from '~/utils/mergeConflict'
 import { parseMarkdown } from '~/utils/markdownParser'
@@ -59,15 +61,17 @@ const {
   splitEditorRatio,
   viewportMode,
   splitOrientation,
+  editorPosition,
   isAutoSave,
   isWordWrap,
   lastFocusedPane,
-  isEditorVisible,
+  sendContextToActiveTerminal,
   editorNotification,
   showNotification,
   unsavedConfirmFile,
   saveFile,
   saveAll,
+  saveEditorSession,
   updateContent,
   toggleEditorPaneSplit,
   closeFile,
@@ -101,8 +105,10 @@ const {
 } = useProjectExplorer()
 const { settings, updateSettings } = useSettingsStore()
 const { activeWorkstation } = useWorkspaceStore()
+const { hasAnyModal } = useModalStack()
 
 // Breadcrumb Logic
+let breadcrumbReqSeq = 0
 const breadcrumbPopover = ref<{
   path: string
   entries: any[]
@@ -110,74 +116,182 @@ const breadcrumbPopover = ref<{
   left: number
 } | null>(null)
 
+const getFileIcon = (filename: string) => {
+  if (filename.startsWith('Draft-')) return { icon: FileEdit, color: 'text-purple-400' }
+  const ext = filename.split('.').pop()?.toLowerCase() || ''
+  if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) return { icon: FileCode, color: 'text-amber-400' }
+  if (['vue', 'svelte'].includes(ext)) return { icon: FileCode, color: 'text-emerald-400' }
+  if (['rs'].includes(ext)) return { icon: FileCode, color: 'text-orange-400' }
+  if (['py'].includes(ext)) return { icon: FileCode, color: 'text-yellow-300' }
+  if (['go'].includes(ext)) return { icon: FileCode, color: 'text-cyan-400' }
+  if (['json', 'yaml', 'yml', 'toml'].includes(ext)) return { icon: FileJson, color: 'text-yellow-400' }
+  if (['md', 'txt', 'log'].includes(ext)) return { icon: FileText, color: 'text-sky-400' }
+  if (['png', 'jpg', 'jpeg', 'svg', 'ico', 'webp'].includes(ext)) return { icon: Image, color: 'text-pink-400' }
+  if (['css', 'scss', 'less'].includes(ext)) return { icon: FileSpreadsheet, color: 'text-blue-400' }
+  return { icon: File, color: 'text-muted-foreground' }
+}
+
+const tabItems = computed(() =>
+  openFiles.value.map((file) => ({
+    file,
+    iconInfo: getFileIcon(file.name)
+  }))
+)
+
+const nonDiffOpenFiles = computed(() => openFiles.value.filter(f => !f.isDiff))
+const resolvedSecondaryFile = computed(() =>
+  secondaryFile.value && !secondaryFile.value.isDiff ? secondaryFile.value : null
+)
+
 const breadcrumbSegments = computed(() => {
   if (!activeFile.value || !activeFile.value.path) return []
-  let basePath = activeWorkstation.value?.folderPath || ''
+
+  if (activeFile.value.isScratchpad) {
+    return [
+      {
+        name: 'Scratchpad',
+        isFolder: false,
+        fullPath: '',
+        isLast: false,
+        iconInfo: { icon: FileEdit, color: 'text-purple-400' }
+      },
+      {
+        name: activeFile.value.name,
+        isFolder: false,
+        fullPath: '',
+        isLast: true,
+        iconInfo: getFileIcon(activeFile.value.name)
+      }
+    ]
+  }
 
   const fullPath = activeFile.value.path.replace(/\\/g, '/')
-  basePath = basePath.replace(/\\/g, '/').replace(/\/+$/, '')
+  const basePath = (activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
 
-  let relativePath = fullPath
-  if (basePath && fullPath.toLowerCase().startsWith(`${basePath.toLowerCase()}/`)) {
-    relativePath = fullPath.substring(basePath.length + 1)
-  } else if (basePath && fullPath.toLowerCase() === basePath.toLowerCase()) {
-    relativePath = ''
+  const isInsideWorkspace = Boolean(
+    basePath &&
+    (fullPath.toLowerCase().startsWith(`${basePath.toLowerCase()}/`) || fullPath.toLowerCase() === basePath.toLowerCase())
+  )
+
+  const segments: Array<{
+    name: string
+    isFolder: boolean
+    fullPath: string
+    isLast?: boolean
+    iconInfo?: { icon: any; color: string }
+  }> = []
+
+  if (isInsideWorkspace) {
+    const relativePath = fullPath.toLowerCase() === basePath.toLowerCase()
+      ? ''
+      : fullPath.substring(basePath.length + 1)
+    const parts = relativePath.split('/').filter(Boolean)
+    const rootName = basePath.split('/').pop() || 'Project'
+    segments.push({ name: rootName, isFolder: true, fullPath: basePath })
+
+    let currentPath = basePath
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!
+      currentPath += `/${part}`
+      const isLast = i === parts.length - 1
+      segments.push({
+        name: part,
+        isFolder: !isLast,
+        fullPath: currentPath,
+        isLast,
+        iconInfo: isLast ? getFileIcon(part) : undefined
+      })
+    }
+    return segments
   }
 
-  const parts = relativePath.split('/').filter(Boolean)
-  const segments = []
+  // File outside active workspace: build segments from its own root
+  const driveMatch = fullPath.match(/^([a-zA-Z]:)(?:\/(.*))?$/)
+  if (driveMatch) {
+    const drive = driveMatch[1]!
+    const parts = (driveMatch[2] || '').split('/').filter(Boolean)
+    segments.push({ name: drive, isFolder: true, fullPath: `${drive}/` })
+    let currentPath = drive
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!
+      currentPath += `/${part}`
+      const isLast = i === parts.length - 1
+      segments.push({
+        name: part,
+        isFolder: !isLast,
+        fullPath: currentPath,
+        isLast,
+        iconInfo: isLast ? getFileIcon(part) : undefined
+      })
+    }
+    return segments
+  }
 
-  const rootName = basePath ? basePath.split('/').pop() || 'Project' : 'Project'
-  segments.push({
-    name: rootName,
-    isFolder: true,
-    fullPath: basePath
-  })
-
-  let currentPath = basePath
+  const isPosixAbs = fullPath.startsWith('/')
+  const parts = fullPath.split('/').filter(Boolean)
+  let currentPath = isPosixAbs ? '' : ''
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]!
-    currentPath += `/${part}`
-    const isFolder = i < parts.length - 1
+    currentPath = isPosixAbs ? `${currentPath}/${part}` : (currentPath ? `${currentPath}/${part}` : part)
+    const isLast = i === parts.length - 1
     segments.push({
       name: part,
-      isFolder,
+      isFolder: !isLast,
       fullPath: currentPath,
-      isLast: i === parts.length - 1
+      isLast,
+      iconInfo: isLast ? getFileIcon(part) : undefined
     })
   }
-
   return segments
+})
+
+const breadcrumbPopoverItems = computed(() => {
+  if (!breadcrumbPopover.value) return []
+  return breadcrumbPopover.value.entries.map((entry: any) => ({
+    entry,
+    iconInfo: entry.is_dir ? null : getFileIcon(entry.name)
+  }))
 })
 
 const showBreadcrumbMenu = async (e: MouseEvent, segment: any) => {
   e.stopPropagation()
   if (!segment.isFolder || !segment.fullPath) return
-  
+
+  const target = e.currentTarget as HTMLElement
+  const rect = target.getBoundingClientRect()
+  const seq = ++breadcrumbReqSeq
+
   try {
     const { readDirectory } = useProjectExplorer()
     const entries = await readDirectory(segment.fullPath)
+    if (seq !== breadcrumbReqSeq) return
+
     entries.sort((a: any, b: any) => {
       if (a.is_dir && !b.is_dir) return -1
       if (!a.is_dir && b.is_dir) return 1
       return a.name.localeCompare(b.name)
     })
-    
-    const target = e.currentTarget as HTMLElement
-    const rect = target.getBoundingClientRect()
-    
+
+    const estimatedWidth = 260
+    const estimatedHeight = Math.min(300, Math.max(48, entries.length * 30 + 12))
+    const maxLeft = Math.max(8, window.innerWidth - estimatedWidth - 8)
+    const maxTop = Math.max(8, window.innerHeight - estimatedHeight - 8)
+
     breadcrumbPopover.value = {
       path: segment.fullPath,
       entries,
-      top: rect.bottom + 4,
-      left: rect.left
+      top: Math.min(Math.max(8, rect.bottom + 4), maxTop),
+      left: Math.min(Math.max(8, rect.left), maxLeft)
     }
   } catch (err) {
-    console.error('Failed to read directory:', err)
+    if (seq === breadcrumbReqSeq) {
+      console.error('Failed to read directory:', err)
+    }
   }
 }
 
 const closeBreadcrumbMenu = () => {
+  breadcrumbReqSeq++
   breadcrumbPopover.value = null
 }
 
@@ -203,7 +317,23 @@ const hasMoved = ref(false)
 let activeTabPointerCleanup: (() => void) | null = null
 let activeTabResetTimer: ReturnType<typeof setTimeout> | null = null
 let activePaneSplitCleanup: (() => void) | null = null
+let splitDragRafId: number | null = null
 let copiedResetTimer: ReturnType<typeof setTimeout> | null = null
+let markdownPreviewTimer: ReturnType<typeof setTimeout> | null = null
+
+const measureTabRects = (): Array<{ idx: number; left: number; right: number }> => {
+  const result: Array<{ idx: number; left: number; right: number }> = []
+  const tabElements = document.querySelectorAll<HTMLElement>('[data-editor-tab-index]')
+  tabElements.forEach((el) => {
+    const rect = el.getBoundingClientRect()
+    result.push({
+      idx: Number(el.getAttribute('data-editor-tab-index')),
+      left: rect.left,
+      right: rect.right
+    })
+  })
+  return result
+}
 
 const handleTabPointerDown = (e: PointerEvent, index: number, fileId: string) => {
   if (e.button !== 0) return
@@ -219,6 +349,7 @@ const handleTabPointerDown = (e: PointerEvent, index: number, fileId: string) =>
   currentDragIndex.value = index
   startX.value = e.clientX
   hasMoved.value = false
+  let cachedRects = measureTabRects()
 
   const handlePointerMove = (moveEvt: PointerEvent) => {
     const deltaX = Math.abs(moveEvt.clientX - startX.value)
@@ -229,17 +360,18 @@ const handleTabPointerDown = (e: PointerEvent, index: number, fileId: string) =>
 
     if (!isDraggingTab.value) return
 
-    const tabElements = document.querySelectorAll<HTMLElement>('[data-editor-tab-index]')
-    tabElements.forEach((el) => {
-      const rect = el.getBoundingClientRect()
-      const idx = Number(el.getAttribute('data-editor-tab-index'))
-      if (moveEvt.clientX >= rect.left && moveEvt.clientX <= rect.right) {
-        if (currentDragIndex.value !== null && currentDragIndex.value !== idx) {
-          moveFileTab(currentDragIndex.value, idx)
-          currentDragIndex.value = idx
+    for (const item of cachedRects) {
+      if (moveEvt.clientX >= item.left && moveEvt.clientX <= item.right) {
+        if (currentDragIndex.value !== null && currentDragIndex.value !== item.idx) {
+          moveFileTab(currentDragIndex.value, item.idx)
+          currentDragIndex.value = item.idx
+          nextTick(() => {
+            cachedRects = measureTabRects()
+          })
         }
+        break
       }
-    })
+    }
   }
 
   const cleanup = () => {
@@ -310,30 +442,51 @@ const startPaneSplitDrag = (e: MouseEvent) => {
     activePaneSplitCleanup = null
   }
 
+  let latestClientX = e.clientX
+
   const onMouseMove = (moveEvt: MouseEvent) => {
     if (!isDraggingPaneSplit.value) return
-    const container = document.getElementById('split-editor-container')
-    if (!container) return
-    const rect = container.getBoundingClientRect()
-    const relX = moveEvt.clientX - rect.left
-    const percent = Math.min(Math.max((relX / rect.width) * 100, 20), 80)
-    splitEditorRatio.value = Math.round(percent)
+    if (moveEvt.buttons === 0) {
+      cleanup()
+      return
+    }
+    latestClientX = moveEvt.clientX
+    if (splitDragRafId !== null) return
+    splitDragRafId = requestAnimationFrame(() => {
+      splitDragRafId = null
+      const container = document.getElementById('split-editor-container')
+      if (!container) return
+      const rect = container.getBoundingClientRect()
+      if (rect.width <= 0) return
+      const relX = latestClientX - rect.left
+      const percent = Math.min(Math.max((relX / rect.width) * 100, 20), 80)
+      splitEditorRatio.value = Math.round(percent)
+    })
+  }
+
+  const onKeyDown = (evt: KeyboardEvent) => {
+    if (evt.key === 'Escape') cleanup()
   }
 
   const cleanup = () => {
+    if (splitDragRafId !== null) {
+      cancelAnimationFrame(splitDragRafId)
+      splitDragRafId = null
+    }
     isDraggingPaneSplit.value = false
     window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
+    window.removeEventListener('mouseup', cleanup)
+    window.removeEventListener('blur', cleanup)
+    window.removeEventListener('keydown', onKeyDown)
     activePaneSplitCleanup = null
-  }
-
-  const onMouseUp = () => {
-    cleanup()
+    saveEditorSession(true)
   }
 
   activePaneSplitCleanup = cleanup
   window.addEventListener('mousemove', onMouseMove)
-  window.addEventListener('mouseup', onMouseUp)
+  window.addEventListener('mouseup', cleanup)
+  window.addEventListener('blur', cleanup)
+  window.addEventListener('keydown', onKeyDown)
 }
 
 // Tab Context Menu State
@@ -435,22 +588,16 @@ onBeforeUnmount(() => {
     clearTimeout(copiedResetTimer)
     copiedResetTimer = null
   }
+  if (splitDragRafId !== null) {
+    cancelAnimationFrame(splitDragRafId)
+    splitDragRafId = null
+  }
+  if (markdownPreviewTimer) {
+    clearTimeout(markdownPreviewTimer)
+    markdownPreviewTimer = null
+  }
+  breadcrumbReqSeq++
 })
-
-const getFileIcon = (filename: string) => {
-  if (filename.startsWith('Draft-')) return { icon: FileEdit, color: 'text-purple-400' }
-  const ext = filename.split('.').pop()?.toLowerCase() || ''
-  if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) return { icon: FileCode, color: 'text-amber-400' }
-  if (['vue', 'svelte'].includes(ext)) return { icon: FileCode, color: 'text-emerald-400' }
-  if (['rs'].includes(ext)) return { icon: FileCode, color: 'text-orange-400' }
-  if (['py'].includes(ext)) return { icon: FileCode, color: 'text-yellow-300' }
-  if (['go'].includes(ext)) return { icon: FileCode, color: 'text-cyan-400' }
-  if (['json', 'yaml', 'yml', 'toml'].includes(ext)) return { icon: FileJson, color: 'text-yellow-400' }
-  if (['md', 'txt', 'log'].includes(ext)) return { icon: FileText, color: 'text-sky-400' }
-  if (['png', 'jpg', 'jpeg', 'svg', 'ico', 'webp'].includes(ext)) return { icon: Image, color: 'text-pink-400' }
-  if (['css', 'scss', 'less'].includes(ext)) return { icon: FileSpreadsheet, color: 'text-blue-400' }
-  return { icon: File, color: 'text-muted-foreground' }
-}
 
 const activeFileConflicts = computed(() => {
   if (!activeFile.value || activeFile.value.isDiff) return []
@@ -599,8 +746,10 @@ const handleApproveDiff = async () => {
   if (!rel || isReviewProcessing.value) return
   isReviewProcessing.value = true
   try {
+    monacoDiffRef.value?.flushContent?.()
     if (activeFile.value?.isDirty) {
-      await saveFile()
+      const saved = await saveFile(activeFile.value.id)
+      if (!saved) return
     }
     const success = await stageFile(rel)
     if (success) {
@@ -619,8 +768,10 @@ const handleApproveAndNext = async () => {
   if (!rel || isReviewProcessing.value) return
   isReviewProcessing.value = true
   try {
+    monacoDiffRef.value?.flushContent?.()
     if (activeFile.value?.isDirty) {
-      await saveFile()
+      const saved = await saveFile(activeFile.value.id)
+      if (!saved) return
     }
     const success = await stageFile(rel)
     if (success) {
@@ -749,11 +900,13 @@ const handleDiscardHunk = async (change: DetailedLineRangeMapping) => {
   if (!rel || !targetFile || activeDiffStatus.value?.type === 'staged' || isReviewProcessing.value) return
   isReviewProcessing.value = true
   try {
+    monacoDiffRef.value?.flushContent?.()
     const orig = targetFile.diffOriginalContent || ''
     const mod = targetFile.content || ''
     const newMod = discardChangeFromModified(mod, change, orig)
     updateContent(targetFile.id, newMod)
-    await saveFile(targetFile.id)
+    const saved = await saveFile(targetFile.id)
+    if (!saved) return
     showNotification(`Hunk dibatalkan (Reverted): ${rel}`, 2000)
     await refreshGitStatus()
   } finally {
@@ -762,6 +915,7 @@ const handleDiscardHunk = async (change: DetailedLineRangeMapping) => {
 }
 
 const handleStageFocusedHunk = () => {
+  if (activeDiffStatus.value?.type === 'staged') return
   const hunk = fileHunks.value[focusedHunkIndex.value]
   if (hunk) {
     handleStageHunk(hunk.change)
@@ -769,6 +923,7 @@ const handleStageFocusedHunk = () => {
 }
 
 const handleDiscardFocusedHunk = () => {
+  if (activeDiffStatus.value?.type === 'staged') return
   const hunk = fileHunks.value[focusedHunkIndex.value]
   if (hunk) {
     handleDiscardHunk(hunk.change)
@@ -785,11 +940,12 @@ watch(
 
 const handleDiffKeydown = (e: KeyboardEvent) => {
   if (!activeFile.value?.isDiff || lastFocusedPane.value !== 'editor') return
+  if (hasAnyModal()) return
 
   const target = e.target as HTMLElement | null
   // Jangan mencuri shortcut dari terminal, modal/dialog, atau input luar editor diff
   if (target) {
-    if (target.closest('.xterm') || target.closest('[role="dialog"]') || target.closest('.z-\\[100\\]')) {
+    if (target.closest('.xterm') || target.closest('[role="dialog"]')) {
       return
     }
     if ((target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') && !target.closest('.monaco-diff-editor')) {
@@ -815,8 +971,11 @@ const handleDiffKeydown = (e: KeyboardEvent) => {
     return
   }
 
+  // Guard AltGr (Ctrl+Alt / Meta+Alt) so international typing never triggers destructive actions
+  if (!e.altKey || e.ctrlKey || e.metaKey) return
+
   // Alt+A: Approve entire file
-  if (e.altKey && (e.key === 'a' || e.key === 'A')) {
+  if (e.key === 'a' || e.key === 'A') {
     e.preventDefault()
     e.stopPropagation()
     if (activeDiffStatus.value?.type !== 'staged') {
@@ -826,7 +985,7 @@ const handleDiffKeydown = (e: KeyboardEvent) => {
   }
 
   // Alt+R: Reject entire file (Discard)
-  if (e.altKey && (e.key === 'r' || e.key === 'R')) {
+  if (e.key === 'r' || e.key === 'R') {
     e.preventDefault()
     e.stopPropagation()
     if (activeDiffStatus.value?.type !== 'staged') {
@@ -836,23 +995,27 @@ const handleDiffKeydown = (e: KeyboardEvent) => {
   }
 
   // Alt+S: Stage focused hunk
-  if (e.altKey && (e.key === 's' || e.key === 'S')) {
+  if (e.key === 's' || e.key === 'S') {
     e.preventDefault()
     e.stopPropagation()
-    handleStageFocusedHunk()
+    if (activeDiffStatus.value?.type !== 'staged') {
+      handleStageFocusedHunk()
+    }
     return
   }
 
   // Alt+D: Discard focused hunk
-  if (e.altKey && (e.key === 'd' || e.key === 'D')) {
+  if (e.key === 'd' || e.key === 'D') {
     e.preventDefault()
     e.stopPropagation()
-    handleDiscardFocusedHunk()
+    if (activeDiffStatus.value?.type !== 'staged') {
+      handleDiscardFocusedHunk()
+    }
     return
   }
 
   // Alt+[: Previous hunk
-  if (e.altKey && e.key === '[') {
+  if (e.key === '[') {
     e.preventDefault()
     e.stopPropagation()
     goToPrevHunk()
@@ -860,7 +1023,7 @@ const handleDiffKeydown = (e: KeyboardEvent) => {
   }
 
   // Alt+]: Next hunk
-  if (e.altKey && e.key === ']') {
+  if (e.key === ']') {
     e.preventDefault()
     e.stopPropagation()
     goToNextHunk()
@@ -868,7 +1031,7 @@ const handleDiffKeydown = (e: KeyboardEvent) => {
   }
 
   // Alt+ArrowLeft: Previous diff file
-  if (e.altKey && e.key === 'ArrowLeft') {
+  if (e.key === 'ArrowLeft') {
     e.preventDefault()
     e.stopPropagation()
     handlePrevDiff()
@@ -876,7 +1039,7 @@ const handleDiffKeydown = (e: KeyboardEvent) => {
   }
 
   // Alt+ArrowRight: Next diff file
-  if (e.altKey && e.key === 'ArrowRight') {
+  if (e.key === 'ArrowRight') {
     e.preventDefault()
     e.stopPropagation()
     handleNextDiff()
@@ -886,14 +1049,34 @@ const handleDiffKeydown = (e: KeyboardEvent) => {
 
 const isMarkdownPreviewOpen = ref(false)
 const isMarkdownFile = computed(() => Boolean(activeFile.value && !activeFile.value.isDiff && /\.(md|markdown)$/i.test(activeFile.value.name)))
-const renderedMarkdown = computed(() => isMarkdownFile.value && activeFile.value ? parseMarkdown(activeFile.value.content) : '')
+const renderedMarkdown = ref('')
 
-const lineCount = computed(() => {
-  if (!activeFile.value?.content) return 1
-  return activeFile.value.content.split('\n').length
-})
+watch(
+  [isMarkdownPreviewOpen, isMarkdownFile, () => activeFile.value?.id, () => activeFile.value?.content],
+  ([open, isMd, _id, content], prev) => {
+    const [prevOpen, _prevIsMd, prevId] = prev ?? []
+    if (markdownPreviewTimer) {
+      clearTimeout(markdownPreviewTimer)
+      markdownPreviewTimer = null
+    }
+    if (!open || !isMd || !content) {
+      renderedMarkdown.value = ''
+      return
+    }
+    if (!prevOpen || _id !== prevId) {
+      renderedMarkdown.value = parseMarkdown(content)
+      return
+    }
+    markdownPreviewTimer = setTimeout(() => {
+      markdownPreviewTimer = null
+      renderedMarkdown.value = parseMarkdown(content)
+    }, 200)
+  },
+  { immediate: true }
+)
 
 const copyAllCode = async () => {
+  monacoRef.value?.flushContent?.()
   if (!activeFile.value?.content) return
   try {
     await navigator.clipboard.writeText(activeFile.value.content)
@@ -908,21 +1091,35 @@ const copyAllCode = async () => {
   }
 }
 
-const handleFormat = async () => {
-  if (!activeFile.value || isFormatting.value) return
+const handleFormat = async (pane: 'primary' | 'secondary' = 'primary') => {
+  const editorRef = pane === 'secondary' ? secondaryMonacoRef.value : monacoRef.value
+  const targetFile = pane === 'secondary' ? resolvedSecondaryFile.value : activeFile.value
+  if (!targetFile || isFormatting.value) return
+
+  editorRef?.flushContent?.()
+  const targetId = targetFile.id
+  const targetPath = targetFile.path
+  const contentBefore = targetFile.content
   isFormatting.value = true
 
   try {
-    const res = await formatCode(activeFile.value.content, activeFile.value.path)
+    const res = await formatCode(contentBefore, targetPath)
+    const latest = openFiles.value.find(f => f.id === targetId)
+    if (!latest || latest.content !== contentBefore) {
+      return
+    }
     if (res.success && res.formatted !== undefined) {
-      updateContent(activeFile.value.id, res.formatted)
+      updateContent(targetId, res.formatted)
       showNotification('Kode diformat dengan Prettier', 2500)
     } else {
-      monacoRef.value?.format()
+      editorRef?.format()
       showNotification(res.error ? `Format: ${res.error}` : 'Format dengan Monaco', 2500)
     }
-  } catch (err: any) {
-    monacoRef.value?.format()
+  } catch {
+    const latest = openFiles.value.find(f => f.id === targetId)
+    if (latest && latest.content === contentBefore) {
+      editorRef?.format()
+    }
   } finally {
     isFormatting.value = false
   }
@@ -943,6 +1140,7 @@ const isTabTsOrJs = (name?: string) => {
 
 const handleRestartTs = async () => {
   if (isTsRestarting.value) return
+  monacoRef.value?.flushContent?.()
   isTsRestarting.value = true
   try {
     const res = await restartTypeScriptServer(
@@ -965,20 +1163,43 @@ const toggleFullscreenEditor = () => {
     viewportMode.value = 'editor-full'
   }
 }
+const handleSendContext = (selection?: { startLine: number; endLine: number }, target: 'primary' | 'secondary' = 'primary') => {
+  const file = target === 'secondary' ? resolvedSecondaryFile.value : activeFile.value
+  if (!file || file.isDiff || file.isScratchpad) return
+  let resolvedSelection = selection
+  if (!resolvedSelection) {
+    const ed = target === 'secondary' ? secondaryMonacoRef.value?.getEditor?.() : monacoRef.value?.getEditor?.()
+    const sel = ed?.getSelection?.()
+    if (sel && sel.startLineNumber !== sel.endLineNumber) {
+      resolvedSelection = { startLine: sel.startLineNumber, endLine: sel.endLineNumber }
+    } else if (sel && sel.startLineNumber > 1) {
+      resolvedSelection = { startLine: sel.startLineNumber, endLine: sel.startLineNumber }
+    }
+  }
+  void sendContextToActiveTerminal(file.path, resolvedSelection)
+}
+const handleReviewFirstUnreviewed = async () => {
+  const first = unreviewedDiffFiles.value[0]
+  if (!first) return
+  await openDiffForRelativePath(first)
+}
 const handleEditorPaneClick = () => {
   lastFocusedPane.value = 'editor'
 }
 const handleEditorPaneFocusIn = () => {
   lastFocusedPane.value = 'editor'
-  reloadOpenFilesFromDisk()
 }
 </script>
 
 <template>
   <div
-    v-if="isEditorVisible"
     id="code-editor-pane"
-    class="flex flex-col h-full w-full bg-[#12131a] border-r border-border/80 select-none overflow-hidden relative"
+    :class="[
+      'flex flex-col h-full w-full bg-[#12131a] select-none overflow-hidden relative',
+      splitOrientation === 'horizontal' && viewportMode === 'split'
+        ? (editorPosition === 'right' ? 'border-l border-border/80' : 'border-r border-border/80')
+        : ''
+    ]"
     @click="handleEditorPaneClick"
     @focusin="handleEditorPaneFocusIn"
   >
@@ -990,7 +1211,7 @@ const handleEditorPaneFocusIn = () => {
         @wheel="onTabStripWheel"
       >
         <UiTooltip
-          v-for="(file, index) in openFiles"
+          v-for="({ file, iconInfo }, index) in tabItems"
           :key="file.id"
           :text="file.path"
           side="bottom"
@@ -1000,7 +1221,7 @@ const handleEditorPaneFocusIn = () => {
             :data-editor-tab-index="index"
             :data-editor-tab-active="activeFileId === file.id ? 'true' : undefined"
             :class="[
-              'group flex shrink-0 items-center gap-1.5 px-3 py-1 text-xs rounded-t font-mono cursor-pointer border-t-2 transition-all select-none relative touch-none',
+              'group flex shrink-0 items-center gap-1.5 px-3 py-1 text-xs font-mono cursor-pointer border-t-2 transition-all select-none relative touch-none',
               activeFileId === file.id
                 ? 'bg-[#181924] text-foreground border-primary font-medium shadow-sm'
                 : 'text-muted-foreground hover:bg-[#14151f] hover:text-foreground border-transparent',
@@ -1013,8 +1234,8 @@ const handleEditorPaneFocusIn = () => {
             @contextmenu="handleTabContextMenu($event, file)"
           >
             <component
-              :is="getFileIcon(file.name).icon"
-              :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(file.name).color]"
+              :is="iconInfo.icon"
+              :class="['w-3.5 h-3.5 flex-shrink-0', iconInfo.color]"
             />
             <span class="truncate max-w-[140px]">{{ file.name }}</span>
             <span v-if="file.isScratchpad" class="text-[9px] px-1 py-0.2 rounded bg-purple-500/20 text-purple-300 font-sans font-semibold flex-shrink-0">Draf</span>
@@ -1224,7 +1445,7 @@ const handleEditorPaneFocusIn = () => {
           <button
             class="flex items-center gap-1 px-2 py-0.5 rounded bg-secondary/80 hover:bg-secondary text-foreground text-xs transition-colors font-medium"
             :disabled="isFormatting"
-            @click="handleFormat"
+            @click="handleFormat('primary')"
           >
             <Sparkles class="w-3 h-3 text-amber-400" />
             <span class="hidden sm:inline text-[11px]">Format</span>
@@ -1240,10 +1461,43 @@ const handleEditorPaneFocusIn = () => {
         >
           <button
             class="flex items-center gap-1 px-2 py-0.5 rounded bg-primary text-primary-foreground text-xs hover:bg-primary/90 transition-all font-medium"
-            @click="saveFile()"
+            @click="monacoRef?.flushContent?.(); saveFile(activeFile.id)"
           >
             <Save class="w-3 h-3" />
             <span>Save</span>
+          </button>
+        </UiTooltip>
+
+        <!-- Quick Review Changed Files Button (when viewing normal code after AI edits) -->
+        <UiTooltip
+          v-if="!activeFile.isDiff && unreviewedDiffFiles.length > 0"
+          :text="`Review ${unreviewedDiffFiles.length} file berubah dari Git (Diff)`"
+          side="bottom"
+          class="flex-shrink-0"
+        >
+          <button
+            class="flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-[11px] font-medium transition-colors cursor-pointer"
+            @click="handleReviewFirstUnreviewed"
+          >
+            <GitCompare class="w-3 h-3 text-amber-400" />
+            <span class="hidden sm:inline">Review</span>
+            <span class="font-mono text-[10px]">{{ unreviewedDiffFiles.length }}</span>
+          </button>
+        </UiTooltip>
+
+        <!-- Send @path:line Context Reference to Active AI Terminal -->
+        <UiTooltip
+          v-if="!activeFile.isDiff && !activeFile.isScratchpad"
+          text="Kirim referensi @path:baris ke Terminal Aktif (Ctrl+Alt+L)"
+          side="bottom"
+          class="flex-shrink-0"
+        >
+          <button
+            class="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-primary/20 text-muted-foreground hover:text-primary transition-colors cursor-pointer"
+            aria-label="Kirim referensi file ke terminal aktif"
+            @click="handleSendContext(undefined, 'primary')"
+          >
+            <AtSign class="w-3.5 h-3.5" />
           </button>
         </UiTooltip>
 
@@ -1358,8 +1612,9 @@ const handleEditorPaneFocusIn = () => {
             class="flex items-center gap-1 px-1.5 py-0.5 text-foreground font-medium"
           >
             <component
-              :is="getFileIcon(segment.name).icon"
-              :class="['w-3 h-3', getFileIcon(segment.name).color]"
+              v-if="segment.iconInfo"
+              :is="segment.iconInfo.icon"
+              :class="['w-3 h-3', segment.iconInfo.color]"
             />
             <span>{{ segment.name }}</span>
           </div>
@@ -1541,7 +1796,7 @@ const handleEditorPaneFocusIn = () => {
 
           <!-- Unstage Button if already staged -->
           <button
-            v-else
+            v-else-if="activeDiffStatus?.type === 'staged'"
             class="flex items-center gap-1 px-2.5 py-1 rounded bg-amber-950/70 hover:bg-amber-900 border border-amber-700/60 text-amber-200 hover:text-white font-medium text-[11px] transition-all cursor-pointer shadow-xs disabled:opacity-50"
             :disabled="isReviewProcessing"
             title="Batalkan approval (unstage file)"
@@ -1574,19 +1829,29 @@ const handleEditorPaneFocusIn = () => {
       <div id="split-editor-container" class="flex-1 w-full h-full overflow-hidden bg-[#0d0e14] flex flex-row relative">
         <!-- Left / Primary Editor Pane -->
         <div
-          :style="{ width: isEditorPaneSplit && secondaryFile ? `${splitEditorRatio}%` : '100%' }"
+          :style="{ width: isEditorPaneSplit && resolvedSecondaryFile ? `${splitEditorRatio}%` : '100%' }"
           class="h-full overflow-hidden relative transition-none flex-shrink-0"
         >
+          <!-- Lazy Loading State -->
+          <div
+            v-if="activeFile.needsLoad"
+            class="w-full h-full flex items-center justify-center text-xs text-muted-foreground font-mono"
+          >
+            Memuat {{ activeFile.name }}...
+          </div>
+
           <!-- Monaco Diff Editor Mode -->
           <MonacoDiffEditor
             ref="monacoDiffRef"
-            v-if="activeFile.isDiff"
+            v-else-if="activeFile.isDiff"
+            :key="activeFile.id"
             :original-value="activeFile.diffOriginalContent || ''"
             :modified-value="activeFile.content"
             :filename="activeFile.name"
+            :readonly="activeDiffStatus?.type === 'staged'"
             :render-side-by-side="renderDiffSideBySide"
             @update:modified-value="updateContent(activeFile.id, $event)"
-            @save="saveFile"
+            @save="saveFile(activeFile.id)"
             @approve="handleApproveDiff"
             @approve-and-next="handleApproveAndNext"
             @reject="handleRejectDiff"
@@ -1612,10 +1877,11 @@ const handleEditorPaneFocusIn = () => {
                 :file-path="activeFile.path"
                 :word-wrap="isWordWrap"
                 @update:model-value="updateContent(activeFile.id, $event)"
-                @save="saveFile"
-                @format="handleFormat"
+                @save="saveFile(activeFile.id)"
+                @format="handleFormat('primary')"
                 @restart-ts="handleRestartTs"
                 @toggle-word-wrap="isWordWrap = !isWordWrap"
+                @send-context="handleSendContext($event, 'primary')"
                 @blur="handleFocusLoss"
               />
             </div>
@@ -1629,7 +1895,7 @@ const handleEditorPaneFocusIn = () => {
 
         <!-- Draggable Resizer between Left & Right Editor Panes -->
         <div
-          v-if="isEditorPaneSplit && secondaryFile"
+          v-if="isEditorPaneSplit && resolvedSecondaryFile"
           class="w-1.5 h-full bg-border hover:bg-primary cursor-col-resize flex-shrink-0 transition-colors z-10 select-none flex items-center justify-center group"
           @mousedown="startPaneSplitDrag"
         >
@@ -1637,17 +1903,17 @@ const handleEditorPaneFocusIn = () => {
         </div>
 
         <!-- Right / Secondary Editor Pane (Split Editor 2 Files) -->
-        <template v-if="isEditorPaneSplit && secondaryFile">
+        <template v-if="isEditorPaneSplit && resolvedSecondaryFile">
           <div class="flex-1 h-full overflow-hidden flex flex-col relative bg-[#0b0c10] min-w-0">
             <!-- Secondary Pane Subheader / Selector -->
             <div class="flex items-center justify-between h-7 px-2 bg-[#090a0f] border-b border-border/60 text-xs">
               <select
-                :value="secondaryFileId"
+                :value="resolvedSecondaryFile.id"
                 class="bg-transparent border-none text-[11px] font-mono text-muted-foreground hover:text-foreground outline-none cursor-pointer max-w-[160px]"
                 @change="secondaryFileId = ($event.target as HTMLSelectElement).value"
               >
                 <option
-                  v-for="f in openFiles"
+                  v-for="f in nonDiffOpenFiles"
                   :key="f.id"
                   :value="f.id"
                   class="bg-[#12131a] text-foreground"
@@ -1665,16 +1931,25 @@ const handleEditorPaneFocusIn = () => {
               </UiTooltip>
             </div>
             <div class="flex-1 w-full h-full overflow-hidden relative">
+              <div
+                v-if="resolvedSecondaryFile.needsLoad"
+                class="w-full h-full flex items-center justify-center text-xs text-muted-foreground font-mono"
+              >
+                Memuat {{ resolvedSecondaryFile.name }}...
+              </div>
               <MonacoEditor
+                v-else
                 ref="secondaryMonacoRef"
-                :model-value="secondaryFile.content"
-                :filename="secondaryFile.name"
-                :file-path="secondaryFile.path"
+                :model-value="resolvedSecondaryFile.content"
+                :filename="resolvedSecondaryFile.name"
+                :file-path="resolvedSecondaryFile.path"
                 :word-wrap="isWordWrap"
-                @update:model-value="updateContent(secondaryFile.id, $event)"
-                @save="saveFile(secondaryFile.id)"
+                @update:model-value="updateContent(resolvedSecondaryFile.id, $event)"
+                @save="saveFile(resolvedSecondaryFile.id)"
+                @format="handleFormat('secondary')"
                 @restart-ts="handleRestartTs"
                 @toggle-word-wrap="isWordWrap = !isWordWrap"
+                @send-context="handleSendContext($event, 'secondary')"
                 @blur="handleFocusLoss"
               />
             </div>
@@ -1700,7 +1975,7 @@ const handleEditorPaneFocusIn = () => {
           (Empty folder)
         </div>
         <button
-          v-for="entry in breadcrumbPopover.entries"
+          v-for="{ entry, iconInfo } in breadcrumbPopoverItems"
           :key="entry.path"
           class="w-full flex items-center gap-2 px-2 py-1.5 rounded hover:bg-accent text-left transition-colors truncate"
           @click="handleBreadcrumbItemClick(entry)"
@@ -1709,10 +1984,10 @@ const handleEditorPaneFocusIn = () => {
             <Folder class="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />
             <span class="truncate">{{ entry.name }}</span>
           </template>
-          <template v-else>
+          <template v-else-if="iconInfo">
             <component
-              :is="getFileIcon(entry.name).icon"
-              :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(entry.name).color]"
+              :is="iconInfo.icon"
+              :class="['w-3.5 h-3.5 flex-shrink-0', iconInfo.color]"
             />
             <span class="truncate">{{ entry.name }}</span>
           </template>

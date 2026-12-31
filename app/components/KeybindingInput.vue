@@ -16,7 +16,7 @@ const emit = defineEmits<{
 const isRecording = ref(false)
 const rootEl = ref<HTMLElement | null>(null)
 
-const display = computed(() => (props.modelValue ? normalizeShortcut(props.modelValue) : 'Tidak ada'))
+const display = computed(() => (props.modelValue ? normalizeShortcut(props.modelValue) : (props.placeholder || 'Tidak ada')))
 
 const startRecording = () => {
   isRecording.value = true
@@ -32,7 +32,14 @@ const clear = () => {
 }
 
 const onKeydown = (e: KeyboardEvent) => {
-  if (!isRecording.value) return
+  if (!isRecording.value) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      e.stopPropagation()
+      startRecording()
+    }
+    return
+  }
   e.preventDefault()
   e.stopPropagation()
 

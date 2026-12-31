@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { Play, Copy, FileCode2, GitCompare, Terminal as TerminalIcon, TextSelect } from 'lucide-vue-next'
+import { useAppDialog } from '~/composables/useAppDialog'
 
 interface Props {
   open: boolean
 }
 
-defineProps<Props>()
+const props = defineProps<Props>()
 const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
 }>()
@@ -18,17 +19,21 @@ const AI_TOOLS = [
   { id: 'codex', label: 'Codex', command: 'codex' },
   { id: 'custom', label: 'Custom...', command: '' }
 ]
+const MAX_CLI_COMMAND_LENGTH = 7500
 
 const { settings, updateSettings } = useSettingsStore()
-const { activeWorkstation, addTerminal, saveNotification } = useWorkspaceStore()
+const { activeWorkstation, addTerminal, showSaveNotification } = useWorkspaceStore()
 const { activeFile } = useEditorStore()
 const { copyToClipboard } = useTauriPty()
 const { gitOverview } = useProjectExplorer()
 const { info, warn } = useDiagnostics()
+const { showAppConfirm } = useAppDialog()
 
 const tool = ref<string>(settings.value.aiTool || 'opencode')
 const prompt = ref('')
 const customCommand = ref(settings.value.aiCommand || '')
+const isPreviewOpen = ref(false)
+const capturedMonacoSelection = ref('')
 const contexts = reactive<Record<ContextKey, boolean>>({
   activeFile: true,
   selection: true,
@@ -36,19 +41,42 @@ const contexts = reactive<Record<ContextKey, boolean>>({
   cwd: true
 })
 
-let notifyTimer: ReturnType<typeof setTimeout> | null = null
 let settingsDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let isSyncingFromSettings = false
 
-const showNotice = (msg: string, durationMs = 2200) => {
-  saveNotification.value = msg
-  if (notifyTimer) clearTimeout(notifyTimer)
-  notifyTimer = setTimeout(() => {
-    saveNotification.value = null
-    notifyTimer = null
-  }, durationMs)
+const normPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+const readMonacoSelection = async (): Promise<string> => {
+  if (typeof window === 'undefined') return ''
+  try {
+    const monaco = await import('monaco-editor')
+    const editors = monaco.editor.getEditors()
+    const targetPath = activeFile.value?.path ? normPath(activeFile.value.path) : ''
+    let matchedEditor = targetPath
+      ? editors.find((ed) => {
+          const fsPath = ed.getModel()?.uri?.fsPath || ed.getModel()?.uri?.path || ''
+          return fsPath && normPath(fsPath) === targetPath
+        })
+      : undefined
+    if (!matchedEditor) {
+      matchedEditor = editors.find((ed) => ed.hasTextFocus()) || editors.find((ed) => {
+        const sel = ed.getSelection()
+        return sel && !sel.isEmpty()
+      })
+    }
+    const sel = matchedEditor?.getSelection()
+    const model = matchedEditor?.getModel()
+    if (sel && !sel.isEmpty() && model) {
+      return model.getValueInRange(sel).trim()
+    }
+  } catch {
+    // Fallback ke window.getSelection
+  }
+  return ''
 }
 
 const getSelectedText = () => {
+  if (capturedMonacoSelection.value) return capturedMonacoSelection.value
   const win = window as any
   return typeof win.getSelection === 'function' ? String(win.getSelection() || '').trim() : ''
 }
@@ -86,6 +114,11 @@ const buildPrompt = (): string => {
   return parts.join('\n\n')
 }
 
+const previewPromptText = computed(() => {
+  if (!isPreviewOpen.value) return ''
+  return buildPrompt() || '(kosong)'
+})
+
 const formatShellArg = (text: string, shellPath: string): string => {
   // Ratakan newline & karakter kontrol berbahaya agar argumen tidak memecah baris perintah PTY
   const cleaned = text.replace(/[\r\n]+/g, ' ').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim()
@@ -106,6 +139,14 @@ const formatShellArg = (text: string, shellPath: string): string => {
   return `'${cleaned.replace(/'/g, "'\\''")}'`
 }
 
+const persistAiSettings = () => {
+  const selectedTool = AI_TOOLS.find(t => t.id === tool.value)
+  updateSettings({
+    aiTool: tool.value,
+    aiCommand: tool.value === 'custom' ? customCommand.value : selectedTool?.command || ''
+  })
+}
+
 const runInNewTerminal = async () => {
   const selectedTool = AI_TOOLS.find(t => t.id === tool.value)
   const baseCommand = tool.value === 'custom' ? customCommand.value.trim() : selectedTool?.command || ''
@@ -117,8 +158,24 @@ const runInNewTerminal = async () => {
   const shellPath = settings.value.defaultShell || ''
   const fullCommand = composed ? `${baseCommand} ${formatShellArg(composed, shellPath)}` : baseCommand
 
+  if (fullCommand.length > MAX_CLI_COMMAND_LENGTH) {
+    const copyInstead = await showAppConfirm(
+      `Panjang perintah CLI mencapai ${fullCommand.length.toLocaleString()} karakter (melebihi batas aman ${MAX_CLI_COMMAND_LENGTH.toLocaleString()} karakter untuk cmd.exe / Windows CLI).\n\nSalin prompt ke clipboard lalu buka terminal AI tanpa argumen panjang?`,
+      'Prompt Terlalu Panjang',
+      'warning',
+      'Salin & Buka Terminal',
+      'Batal'
+    )
+    if (!copyInstead) return
+    await copyToClipboard(composed)
+    addTerminal({ title: `AI: ${selectedTool?.label || 'Custom'}`, command: baseCommand, cwd: activeWorkstation.value.folderPath })
+    showSaveNotification('Prompt disalin ke clipboard — paste di terminal AI', 3200)
+    emit('update:open', false)
+    return
+  }
+
   addTerminal({ title: `AI: ${selectedTool?.label || 'Custom'}`, command: fullCommand, cwd: activeWorkstation.value.folderPath })
-  showNotice(`Terminal AI (${selectedTool?.label || 'Custom'}) dibuka`, 2200)
+  showSaveNotification(`Terminal AI (${selectedTool?.label || 'Custom'}) dibuka`, 2200)
   info('ai-panel', fullCommand.slice(0, 120))
   emit('update:open', false)
 }
@@ -127,24 +184,39 @@ const copyPrompt = async () => {
   const composed = buildPrompt()
   if (!composed) return
   await copyToClipboard(composed)
-  showNotice('Prompt AI disalin ke clipboard', 2000)
+  showSaveNotification('Prompt AI disalin ke clipboard', 2000)
 }
 
+watch(
+  () => props.open,
+  async (isOpen) => {
+    if (!isOpen) return
+    isSyncingFromSettings = true
+    tool.value = settings.value.aiTool || 'opencode'
+    customCommand.value = settings.value.aiCommand || ''
+    isPreviewOpen.value = false
+    nextTick(() => {
+      isSyncingFromSettings = false
+    })
+    capturedMonacoSelection.value = await readMonacoSelection()
+  }
+)
+
 watch([tool, customCommand], () => {
+  if (isSyncingFromSettings) return
   if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer)
   settingsDebounceTimer = setTimeout(() => {
     settingsDebounceTimer = null
-    const selectedTool = AI_TOOLS.find(t => t.id === tool.value)
-    updateSettings({
-      aiTool: tool.value,
-      aiCommand: tool.value === 'custom' ? customCommand.value : selectedTool?.command || ''
-    })
+    persistAiSettings()
   }, 300)
 })
 
 onBeforeUnmount(() => {
-  if (notifyTimer) clearTimeout(notifyTimer)
-  if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer)
+  if (settingsDebounceTimer) {
+    clearTimeout(settingsDebounceTimer)
+    settingsDebounceTimer = null
+    persistAiSettings()
+  }
 })
 </script>
 
@@ -227,9 +299,12 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <details class="rounded-md border border-border/50 bg-muted/20 p-2.5">
+      <details
+        class="rounded-md border border-border/50 bg-muted/20 p-2.5"
+        @toggle="isPreviewOpen = ($event.target as HTMLDetailsElement).open"
+      >
         <summary class="cursor-pointer text-[11px] text-muted-foreground">Pratinjau prompt</summary>
-        <pre class="mt-2 max-h-32 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-foreground/80">{{ buildPrompt() || '(kosong)' }}</pre>
+        <pre v-if="isPreviewOpen" class="mt-2 max-h-32 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-foreground/80">{{ previewPromptText }}</pre>
       </details>
 
       <div class="flex justify-end gap-2">

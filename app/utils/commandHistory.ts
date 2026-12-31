@@ -15,7 +15,25 @@ export function clipCommand(cmd: string, max = 500): string {
 }
 
 function normCwd(cwd?: string): string {
-  return (cwd || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  let s = (cwd || '').trim().replace(/^["']+|["']+$/g, '').trim()
+  if (!s) return ''
+  if (/^[\\/]{2}[?.][\\/]UNC[\\/]/i.test(s)) {
+    s = '//' + s.slice(8)
+  } else if (/^[\\/]{2}[?.][\\/]/.test(s)) {
+    s = s.slice(4)
+  }
+  const isUnc = /^\\\\(?!\\)/.test(s) || /^\/\/(?!\/)/.test(s)
+  s = s.replace(/\\/g, '/').replace(/\/+/g, '/')
+  if (isUnc && !s.startsWith('//')) {
+    s = '/' + s
+  }
+  const wslMatch = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(s)
+  if (wslMatch && wslMatch[1]) {
+    const rest = (wslMatch[2] || '').replace(/\/+$/, '')
+    s = rest ? `${wslMatch[1]}:/${rest}` : `${wslMatch[1]}:`
+  }
+  if (s === '/') return '/'
+  return s.replace(/\/+$/, '').toLowerCase()
 }
 
 export function recordInto(
@@ -68,6 +86,7 @@ export function filterByScope(
   return entries.filter((e) => {
     if (!e.cwd) return false
     const eCwd = normCwd(e.cwd)
+    if (pFolder === '/') return eCwd.startsWith('/') && !eCwd.startsWith('//')
     return eCwd === pFolder || eCwd.startsWith(`${pFolder}/`)
   })
 }

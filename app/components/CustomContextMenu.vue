@@ -21,6 +21,10 @@ import {
   Pin
 } from 'lucide-vue-next'
 
+import { useSettingsStore } from '~/composables/useSettingsStore'
+import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
+
 const props = defineProps<{
   visible: boolean
   x: number
@@ -34,7 +38,19 @@ const emit = defineEmits<{
   (e: 'action', action: string): void
 }>()
 
+const MODAL_ID = 'custom-context-menu'
+const { settings } = useSettingsStore()
+const { dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
+
 const menuRef = ref<HTMLElement | null>(null)
+let listenersAttached = false
+
+const kb = (key: string, fallback: string) => {
+  const map = settings.value.keybindings as Record<string, string | undefined> | undefined
+  const val = map?.[key]
+  return val || fallback
+}
 
 // Adjust position to stay inside viewport
 const pos = ref({
@@ -43,7 +59,7 @@ const pos = ref({
 })
 
 const updatePosition = () => {
-  if (typeof window === 'undefined') return
+  if (!props.visible || typeof window === 'undefined') return
   const winWidth = window.innerWidth
   const winHeight = window.innerHeight
 
@@ -67,28 +83,20 @@ const updatePosition = () => {
   }
 }
 
-watch(
-  () => [props.visible, props.x, props.y],
-  async ([visible]) => {
-    if (visible) {
-      updatePosition()
-      await nextTick()
-      updatePosition()
-    }
-  },
-  { immediate: true }
-)
-
 const handleAction = (action: string) => {
   emit('action', action)
   emit('close')
 }
 
-// Click outside handler
-const handleClickOutside = (e: MouseEvent) => {
+const handlePointerOutside = (e: Event) => {
   if (menuRef.value && !menuRef.value.contains(e.target as Node)) {
     emit('close')
   }
+}
+
+const handleScrollDismiss = (e: Event) => {
+  if (menuRef.value && menuRef.value.contains(e.target as Node)) return
+  emit('close')
 }
 
 const handleResize = () => {
@@ -100,24 +108,66 @@ const handleBlur = () => {
 }
 
 const handleKeydown = (e: KeyboardEvent) => {
-  if (props.visible && e.key === 'Escape') {
+  if (!props.visible || !isTopModal(MODAL_ID) || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing) return
+  if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
     emit('close')
   }
 }
 
-onMounted(() => {
-  window.addEventListener('click', handleClickOutside)
+const attachListeners = () => {
+  if (listenersAttached || typeof window === 'undefined') return
+  window.addEventListener('pointerdown', handlePointerOutside, true)
+  window.addEventListener('contextmenu', handlePointerOutside, true)
+  window.addEventListener('scroll', handleScrollDismiss, true)
   window.addEventListener('blur', handleBlur)
   window.addEventListener('resize', handleResize)
-  window.addEventListener('keydown', handleKeydown)
-})
+  window.addEventListener('keydown', handleKeydown, true)
+  listenersAttached = true
+}
 
-onBeforeUnmount(() => {
-  window.removeEventListener('click', handleClickOutside)
+const detachListeners = () => {
+  if (!listenersAttached || typeof window === 'undefined') return
+  window.removeEventListener('pointerdown', handlePointerOutside, true)
+  window.removeEventListener('contextmenu', handlePointerOutside, true)
+  window.removeEventListener('scroll', handleScrollDismiss, true)
   window.removeEventListener('blur', handleBlur)
   window.removeEventListener('resize', handleResize)
-  window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('keydown', handleKeydown, true)
+  listenersAttached = false
+}
+
+watch(
+  () => props.visible,
+  (visible) => {
+    if (visible) {
+      pushModal(MODAL_ID, () => emit('close'))
+      attachListeners()
+    } else {
+      removeModal(MODAL_ID)
+      detachListeners()
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => [props.visible, props.x, props.y],
+  async ([visible]) => {
+    if (!visible) return
+    updatePosition()
+    await nextTick()
+    if (!props.visible) return
+    updatePosition()
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  removeModal(MODAL_ID)
+  detachListeners()
 })
 </script>
 
@@ -126,7 +176,7 @@ onBeforeUnmount(() => {
     v-if="visible"
     ref="menuRef"
     :style="pos"
-    class="fixed z-50 w-52 max-h-[calc(100vh-16px)] overflow-y-auto rounded-lg border border-border/80 bg-[#151622]/95 backdrop-blur-md p-1 shadow-2xl text-popover-foreground animate-in fade-in zoom-in-95 select-none"
+    class="fixed z-[110] w-52 max-h-[calc(100vh-16px)] overflow-y-auto rounded-lg border border-border/80 bg-[#151622]/95 backdrop-blur-md p-1 shadow-2xl text-popover-foreground animate-in fade-in zoom-in-95 select-none"
     @contextmenu.prevent
   >
     <!-- Terminal Clipboard Section -->
@@ -195,7 +245,7 @@ onBeforeUnmount(() => {
         <Search class="w-3.5 h-3.5 text-sky-400" />
         <span>Cari di Buffer</span>
       </div>
-      <kbd class="text-[10px] text-muted-foreground font-mono">Ctrl+F</kbd>
+      <kbd class="text-[10px] text-muted-foreground font-mono">{{ kb('searchBuffer', 'Ctrl+F') }}</kbd>
     </button>
 
     <button
@@ -219,7 +269,7 @@ onBeforeUnmount(() => {
         <Sparkles class="w-3.5 h-3.5 text-white" />
         <span>Command Palette</span>
       </div>
-      <kbd class="text-[10px] text-muted-foreground font-mono">Ctrl+K</kbd>
+      <kbd class="text-[10px] text-muted-foreground font-mono">{{ kb('commandPalette', 'Ctrl+K') }}</kbd>
     </button>
 
     <button
@@ -230,7 +280,7 @@ onBeforeUnmount(() => {
         <Plus class="w-3.5 h-3.5 text-blue-400" />
         <span>Tab Baru</span>
       </div>
-      <kbd class="text-[10px] text-muted-foreground font-mono">Ctrl+T</kbd>
+      <kbd class="text-[10px] text-muted-foreground font-mono">{{ kb('newTab', 'Ctrl+T') }}</kbd>
     </button>
 
     <button
@@ -251,7 +301,7 @@ onBeforeUnmount(() => {
         <CopyPlus class="w-3.5 h-3.5 text-purple-400" />
         <span>Duplikat Tab</span>
       </div>
-      <kbd class="text-[10px] text-muted-foreground font-mono">Ctrl+Shift+D</kbd>
+      <kbd class="text-[10px] text-muted-foreground font-mono">{{ kb('duplicateTab', 'Ctrl+Shift+D') }}</kbd>
     </button>
 
     <button
@@ -282,7 +332,7 @@ onBeforeUnmount(() => {
         <X class="w-3.5 h-3.5 text-red-400" />
         <span>Tutup Tab</span>
       </div>
-      <kbd class="text-[10px] text-muted-foreground font-mono">Ctrl+W</kbd>
+      <kbd class="text-[10px] text-muted-foreground font-mono">{{ kb('closeTab', 'Ctrl+W') }}</kbd>
     </button>
 
     <div class="h-px bg-border/50 my-1" />
@@ -292,13 +342,13 @@ onBeforeUnmount(() => {
       Warna Tab
     </div>
     <div class="flex items-center gap-1.5 px-2.5 py-1.5">
-      <button class="w-4 h-4 rounded-full bg-emerald-500 hover:ring-2 ring-emerald-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-emerald')" />
-      <button class="w-4 h-4 rounded-full bg-blue-500 hover:ring-2 ring-blue-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-blue')" />
-      <button class="w-4 h-4 rounded-full bg-amber-500 hover:ring-2 ring-amber-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-amber')" />
-      <button class="w-4 h-4 rounded-full bg-rose-500 hover:ring-2 ring-rose-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-rose')" />
-      <button class="w-4 h-4 rounded-full bg-purple-500 hover:ring-2 ring-purple-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-purple')" />
-      <button class="w-4 h-4 rounded-full bg-cyan-500 hover:ring-2 ring-cyan-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-cyan')" />
-      <button class="ml-auto w-4 h-4 rounded-full border border-border flex items-center justify-center hover:bg-muted transition-all cursor-pointer" @click="handleAction('color-none')">
+      <button title="Hijau (Emerald)" aria-label="Warna tab hijau" class="w-4 h-4 rounded-full bg-emerald-500 hover:ring-2 ring-emerald-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-emerald')" />
+      <button title="Biru (Blue)" aria-label="Warna tab biru" class="w-4 h-4 rounded-full bg-blue-500 hover:ring-2 ring-blue-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-blue')" />
+      <button title="Kuning (Amber)" aria-label="Warna tab kuning" class="w-4 h-4 rounded-full bg-amber-500 hover:ring-2 ring-amber-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-amber')" />
+      <button title="Merah (Rose)" aria-label="Warna tab merah" class="w-4 h-4 rounded-full bg-rose-500 hover:ring-2 ring-rose-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-rose')" />
+      <button title="Ungu (Purple)" aria-label="Warna tab ungu" class="w-4 h-4 rounded-full bg-purple-500 hover:ring-2 ring-purple-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-purple')" />
+      <button title="Cyan" aria-label="Warna tab cyan" class="w-4 h-4 rounded-full bg-cyan-500 hover:ring-2 ring-cyan-500/50 hover:scale-110 transition-all cursor-pointer" @click="handleAction('color-cyan')" />
+      <button title="Hapus warna tab" aria-label="Hapus warna tab" class="ml-auto w-4 h-4 rounded-full border border-border flex items-center justify-center hover:bg-muted transition-all cursor-pointer" @click="handleAction('color-none')">
         <X class="w-2.5 h-2.5 text-muted-foreground" />
       </button>
     </div>

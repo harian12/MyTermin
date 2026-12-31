@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import {
   Folder,
   FolderOpen,
@@ -9,14 +9,9 @@ import {
   Minus,
   Check,
   RotateCcw,
-  Trash2,
-  FileCode,
-  FileText,
-  FileJson,
-  FileSpreadsheet,
-  File,
-  Image as ImageIcon
+  Trash2
 } from 'lucide-vue-next'
+import { getFileIcon } from '~/utils/fileIcons'
 
 export interface GitTreeNode {
   name: string
@@ -47,6 +42,28 @@ const emit = defineEmits<{
   (e: 'unstage-folder', files: string[]): void
   (e: 'discard-folder', payload: { folderName: string; files: { path: string; isUntracked: boolean }[] }): void
 }>()
+
+const PAGE_SIZE = 200
+const visibleLimit = ref(PAGE_SIZE)
+
+// Hitung jumlah file dengan early-exit agar folder raksasa tidak membebani render awal
+const countLeafFiles = (treeNode: GitTreeNode, cap = 101): number => {
+  let count = 0
+  const stack: GitTreeNode[] = [treeNode]
+  while (stack.length > 0 && count < cap) {
+    const item = stack.pop()!
+    if (item.isDir) {
+      if (item.children) {
+        for (let i = item.children.length - 1; i >= 0; i--) {
+          stack.push(item.children[i]!)
+        }
+      }
+    } else {
+      count++
+    }
+  }
+  return count
+}
 
 // Collect all leaf files inside folder node
 const collectFolderFiles = (treeNode: GitTreeNode): { path: string; isUntracked: boolean }[] => {
@@ -91,53 +108,27 @@ const handleFolderDiscard = () => {
   }
 }
 
-const isExpanded = ref(true)
+// Auto-collapse subtree yang sangat besar (>100 file) agar tidak membekukan DOM
+const isExpanded = ref(props.node.isDir ? countLeafFiles(props.node, 101) <= 100 : false)
+const fileIcon = computed(() => getFileIcon(props.node.name))
+
+const visibleChildren = computed(() => {
+  const list = props.node.children || []
+  return list.slice(0, visibleLimit.value)
+})
+
+const remainingChildrenCount = computed(() => {
+  const total = props.node.children?.length || 0
+  return Math.max(0, total - visibleLimit.value)
+})
+
+const showMoreChildren = () => {
+  visibleLimit.value += PAGE_SIZE
+}
 
 const toggleExpand = () => {
   if (props.node.isDir) {
     isExpanded.value = !isExpanded.value
-  }
-}
-
-const getFileIcon = (filename: string) => {
-  const ext = filename.split('.').pop()?.toLowerCase() || ''
-  switch (ext) {
-    case 'ts':
-    case 'tsx':
-    case 'js':
-    case 'jsx':
-    case 'vue':
-    case 'rs':
-    case 'go':
-    case 'py':
-    case 'php':
-    case 'java':
-    case 'c':
-    case 'cpp':
-    case 'cs':
-    case 'html':
-    case 'css':
-    case 'scss':
-      return { icon: FileCode, color: 'text-blue-400' }
-    case 'json':
-      return { icon: FileJson, color: 'text-amber-400' }
-    case 'md':
-    case 'txt':
-    case 'log':
-      return { icon: FileText, color: 'text-emerald-400' }
-    case 'png':
-    case 'jpg':
-    case 'jpeg':
-    case 'gif':
-    case 'svg':
-    case 'webp':
-    case 'ico':
-      return { icon: ImageIcon, color: 'text-purple-400' }
-    case 'csv':
-    case 'xlsx':
-      return { icon: FileSpreadsheet, color: 'text-green-400' }
-    default:
-      return { icon: File, color: 'text-muted-foreground' }
   }
 }
 </script>
@@ -147,6 +138,7 @@ const getFileIcon = (filename: string) => {
     <!-- Folder Node -->
     <div
       v-if="node.isDir"
+      :title="node.path"
       class="group flex items-center justify-between py-1 px-1.5 rounded hover:bg-[#181924] cursor-pointer text-muted-foreground hover:text-foreground transition-colors"
       :style="{ paddingLeft: `${depth * 12 + 6}px` }"
       @click="toggleExpand"
@@ -166,53 +158,47 @@ const getFileIcon = (filename: string) => {
       <!-- Folder Hover Actions -->
       <div class="hidden group-hover:flex items-center gap-1 flex-shrink-0">
         <!-- Actions for Staged Folder -->
-        <UiTooltip v-if="mode === 'staged'" text="Unstage Seluruh Folder (-)" side="right" class="contents">
-          <button
-            class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-            @click.stop="handleFolderUnstage"
-          >
-            <Minus class="w-3 h-3" />
-          </button>
-        </UiTooltip>
+        <button
+          v-if="mode === 'staged'"
+          title="Unstage Seluruh Folder (-)"
+          class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+          @click.stop="handleFolderUnstage"
+        >
+          <Minus class="w-3 h-3" />
+        </button>
 
         <!-- Actions for Unstaged Folder -->
         <template v-else>
-          <UiTooltip text="Stage Seluruh Folder (+)" side="right" class="contents">
-            <button
-              class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-primary transition-colors cursor-pointer"
-              @click.stop="handleFolderStage"
-            >
-              <Plus class="w-3 h-3" />
-            </button>
-          </UiTooltip>
-          <UiTooltip text="Discard Semua Perubahan di Folder Ini" side="right" class="contents">
-            <button
-              class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
-              @click.stop="handleFolderDiscard"
-            >
-              <RotateCcw class="w-3 h-3" />
-            </button>
-          </UiTooltip>
+          <button
+            title="Stage Seluruh Folder (+)"
+            class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-primary transition-colors cursor-pointer"
+            @click.stop="handleFolderStage"
+          >
+            <Plus class="w-3 h-3" />
+          </button>
+          <button
+            title="Discard Semua Perubahan di Folder Ini"
+            class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
+            @click.stop="handleFolderDiscard"
+          >
+            <RotateCcw class="w-3 h-3" />
+          </button>
         </template>
       </div>
     </div>
 
     <!-- File Node -->
-    <UiTooltip
+    <div
       v-else
-      :text="`Klik untuk Diff: ${node.path}`"
-      side="right"
-      class="contents"
+      :title="`Klik untuk Diff: ${node.path}`"
+      class="group flex items-center justify-between py-1 px-1.5 rounded hover:bg-[#181924] cursor-pointer transition-colors"
+      :style="{ paddingLeft: `${depth * 12 + 16}px` }"
+      @click="emit('open-diff', node.path)"
     >
-      <div
-        class="group flex items-center justify-between py-1 px-1.5 rounded hover:bg-[#181924] cursor-pointer transition-colors"
-        :style="{ paddingLeft: `${depth * 12 + 16}px` }"
-        @click="emit('open-diff', node.path)"
-      >
       <div class="flex items-center gap-1.5 min-w-0 flex-1">
         <component
-          :is="getFileIcon(node.name).icon"
-          :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(node.name).color]"
+          :is="fileIcon.icon"
+          :class="['w-3.5 h-3.5 flex-shrink-0', fileIcon.color]"
         />
         <span
           class="truncate text-[11px]"
@@ -247,51 +233,49 @@ const getFileIcon = (filename: string) => {
         <!-- Actions (Hidden by default, shown on group-hover) -->
         <div class="hidden group-hover:flex items-center gap-1">
           <!-- Actions for Staged -->
-          <UiTooltip v-if="node.isStaged" text="Batalkan Approve (Unstage)" side="right" class="contents">
-            <button
-              class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-              @click.stop="emit('unstage', node.path)"
-            >
-              <Minus class="w-3 h-3" />
-            </button>
-          </UiTooltip>
+          <button
+            v-if="node.isStaged"
+            title="Batalkan Approve (Unstage)"
+            class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+            @click.stop="emit('unstage', node.path)"
+          >
+            <Minus class="w-3 h-3" />
+          </button>
 
           <!-- Actions for Unstaged / Untracked -->
           <template v-else>
-            <UiTooltip text="Approve Perubahan (Stage)" side="right" class="contents">
-              <button
-                class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-emerald-400 transition-colors cursor-pointer"
-                @click.stop="emit('stage', node.path)"
-              >
-                <Check class="w-3 h-3" />
-              </button>
-            </UiTooltip>
-            <UiTooltip v-if="!node.isUntracked" text="Reject Perubahan (Discard)" side="right" class="contents">
-              <button
-                class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
-                @click.stop="emit('discard', { path: node.path, isUntracked: false })"
-              >
-                <RotateCcw class="w-3 h-3" />
-              </button>
-            </UiTooltip>
-            <UiTooltip v-else text="Reject (Hapus File Untracked)" side="right" class="contents">
-              <button
-                class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
-                @click.stop="emit('discard', { path: node.path, isUntracked: true })"
-              >
-                <Trash2 class="w-3 h-3" />
-              </button>
-            </UiTooltip>
+            <button
+              title="Approve Perubahan (Stage)"
+              class="p-0.5 hover:bg-accent rounded text-muted-foreground hover:text-emerald-400 transition-colors cursor-pointer"
+              @click.stop="emit('stage', node.path)"
+            >
+              <Check class="w-3 h-3" />
+            </button>
+            <button
+              v-if="!node.isUntracked"
+              title="Reject Perubahan (Discard)"
+              class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
+              @click.stop="emit('discard', { path: node.path, isUntracked: false })"
+            >
+              <RotateCcw class="w-3 h-3" />
+            </button>
+            <button
+              v-else
+              title="Reject (Hapus File Untracked)"
+              class="p-0.5 hover:bg-destructive/20 rounded text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
+              @click.stop="emit('discard', { path: node.path, isUntracked: true })"
+            >
+              <Trash2 class="w-3 h-3" />
+            </button>
           </template>
         </div>
       </div>
     </div>
-    </UiTooltip>
 
-    <!-- Recursive Children -->
-    <div v-if="node.isDir && isExpanded && node.children && node.children.length > 0">
+    <!-- Recursive Children (capped per page) -->
+    <div v-if="node.isDir && isExpanded && visibleChildren.length > 0">
       <GitFileTreeItem
-        v-for="child in node.children"
+        v-for="child in visibleChildren"
         :key="child.path"
         :node="child"
         :depth="depth + 1"
@@ -304,6 +288,14 @@ const getFileIcon = (filename: string) => {
         @unstage-folder="emit('unstage-folder', $event)"
         @discard-folder="emit('discard-folder', $event)"
       />
+      <button
+        v-if="remainingChildrenCount > 0"
+        class="w-full text-left py-1 text-[10px] text-primary hover:underline cursor-pointer"
+        :style="{ paddingLeft: `${(depth + 1) * 12 + 16}px` }"
+        @click.stop="showMoreChildren"
+      >
+        Tampilkan lebih banyak... ({{ remainingChildrenCount }} lagi)
+      </button>
     </div>
   </div>
 </template>

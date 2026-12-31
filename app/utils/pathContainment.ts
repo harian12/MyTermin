@@ -23,14 +23,26 @@ export function normalizePath(p?: string | null): string {
   let cleaned = p
     .trim()
     .replace(/^["']+|["']+$/g, '')
-    .replace(/[\\/]+/g, '\\')
+    .trim()
 
   if (!cleaned) return ''
 
-  const isUnc = cleaned.startsWith('\\\\')
+  // Strip Windows verbatim / device prefixes and detect UNC BEFORE collapsing repeated slashes
+  let isUnc = false
+  if (/^[\\/]{2}[?.][\\/]UNC[\\/]/i.test(cleaned)) {
+    cleaned = '\\\\' + cleaned.slice(8)
+    isUnc = true
+  } else if (/^[\\/]{2}[?.][\\/]/.test(cleaned)) {
+    cleaned = cleaned.slice(4)
+  } else if (/^\\\\(?!\\)/.test(cleaned) || /^\/\/(?!\/)/.test(cleaned)) {
+    isUnc = true
+  }
+
+  cleaned = cleaned.replace(/[\\/]+/g, '\\')
+
   // Preserve leading single slash for POSIX-style paths or double backslash for UNC
   if (isUnc) {
-    cleaned = cleaned.slice(2)
+    cleaned = cleaned.replace(/^\\+/, '')
   }
   const hasLeadingSlash = !isUnc && cleaned.startsWith('\\')
   const rawParts = cleaned.split('\\').filter(Boolean)
@@ -66,5 +78,11 @@ export function isPathInsideProject(childPath?: string | null, rootPath?: string
 
   if (child === root) return true
 
-  return child.startsWith(root + '\\')
+  // Avoid turning root "\" into UNC prefix "\\"
+  if (root === '\\') {
+    return child.startsWith('\\') && !child.startsWith('\\\\')
+  }
+
+  const prefix = root.endsWith('\\') ? root : root + '\\'
+  return child.startsWith(prefix)
 }

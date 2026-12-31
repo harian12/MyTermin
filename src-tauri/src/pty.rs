@@ -68,8 +68,9 @@ function global:MyTermin-Report($exitCode, $durationMs, $branch) {
 }
 
 function global:Prompt {
-  # Tangkap $? pada baris pertama sebelum cmdlet apa pun mengubah nilainya
+  # Tangkap $? dan $LASTEXITCODE pada baris pertama sebelum cmdlet apa pun mengubah nilainya
   $lastOk = $?
+  $savedLastExitCode = $global:LASTEXITCODE
   $now = Get-Date
   $ms = 0
   if ($global:MyTerminPromptStamp) {
@@ -77,8 +78,8 @@ function global:Prompt {
   }
   $code = 0
   if (-not $lastOk) {
-    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-      $code = [int]$LASTEXITCODE
+    if ($null -ne $savedLastExitCode -and $savedLastExitCode -ne 0) {
+      $code = [int]$savedLastExitCode
     } else {
       $code = 1
     }
@@ -86,6 +87,8 @@ function global:Prompt {
   $branch = MyTermin-GetBranch
   MyTermin-Report $code $ms $branch
   $global:MyTerminPromptStamp = $now
+  # Kembalikan LASTEXITCODE agar perintah user berikutnya tidak melihat kode exit dari git
+  $global:LASTEXITCODE = $savedLastExitCode
 
   if ($global:MyTerminOrigPrompt) {
     try {
@@ -104,8 +107,46 @@ function global:Prompt {
 const BASH_INIT_SCRIPT: &str = r#"
 [ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc"
 
+# Simpan PROMPT_COMMAND bawaan user agar tidak tertimpa
+__MYTERMIN_ORIG_PROMPT_COMMAND="${PROMPT_COMMAND:-}"
+
+# Baca .git/HEAD langsung di pure bash untuk menghindari fork git.exe setiap Enter
 __mytermin_branch() {
-  git rev-parse --abbrev-ref HEAD 2>/dev/null
+  local dir="$PWD" ref
+  while [ -n "$dir" ]; do
+    if [ -f "$dir/.git/HEAD" ]; then
+      IFS= read -r ref < "$dir/.git/HEAD" 2>/dev/null || return
+      case "$ref" in
+        ref:\ refs/heads/*) printf '%s' "${ref#ref: refs/heads/}" ;;
+        ref:\ *) printf '%s' "${ref#ref: }" ;;
+        *) printf '%.7s' "$ref" ;;
+      esac
+      return
+    elif [ -f "$dir/.git" ]; then
+      git rev-parse --abbrev-ref HEAD 2>/dev/null
+      return
+    fi
+    [ "$dir" = "/" ] && break
+    local parent="${dir%/*}"
+    [ "$parent" = "$dir" ] && break
+    dir="${parent:-/}"
+  done
+}
+
+__mytermin_now_ms() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    local t="${EPOCHREALTIME/,/.}"
+    local s="${t%.*}"
+    local f="${t#*.}000"
+    printf '%s%s' "$s" "${f:0:3}"
+  else
+    local now
+    now=$(date +%s%3N 2>/dev/null)
+    case "$now" in
+      *N*|'') printf '%s000' "$(date +%s)" ;;
+      *) printf '%s' "$now" ;;
+    esac
+  fi
 }
 
 __mytermin_json_escape() {
@@ -122,10 +163,8 @@ __mytermin_report() {
   local code=$1
   local ms=$2
   local branch=$3
-  local cwd
-  cwd=$(pwd)
   local esc_cwd esc_branch
-  esc_cwd=$(__mytermin_json_escape "$cwd")
+  esc_cwd=$(__mytermin_json_escape "$PWD")
   esc_branch=$(__mytermin_json_escape "$branch")
   local payload
   payload=$(printf '{"state":"idle","exit":%s,"ms":%s,"cwd":"%s","branch":"%s"}' "$code" "$ms" "$esc_cwd" "$esc_branch")
@@ -137,16 +176,16 @@ __mytermin_report() {
 __mytermin_prompt() {
   local exit_code=$?
   local now
-  now=$(date +%s%3N 2>/dev/null)
-  case "$now" in
-    *N*|'') now=$(( $(date +%s) * 1000 )) ;;
-  esac
+  now=$(__mytermin_now_ms)
   local branch
   branch=$(__mytermin_branch)
   if [ -n "$__MYTERMIN_STAMP" ]; then
     __mytermin_report "$exit_code" "$((now - __MYTERMIN_STAMP))" "$branch"
   fi
   __MYTERMIN_STAMP=$now
+  if [ -n "$__MYTERMIN_ORIG_PROMPT_COMMAND" ]; then
+    eval "$__MYTERMIN_ORIG_PROMPT_COMMAND"
+  fi
   local safe_branch=""
   if [ -n "$branch" ]; then
     safe_branch="${branch//[\$\`\\]/}"
@@ -325,8 +364,9 @@ pub struct PtySession {
     pub pid: Option<u32>,
     pub generation: u64,
     pub child: Box<dyn Child + Send>,
-    pub master: Box<dyn MasterPty + Send>,
-    pub writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    pub master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    pub resize_seq: Arc<AtomicU64>,
+    pub write_tx: crossbeam_channel::Sender<Vec<u8>>,
     pub cwd: Option<String>,
     pub last_osc_cwd_at: Option<Instant>,
 }
@@ -487,7 +527,33 @@ impl PtyManager {
         };
 
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        let writer_arc = Arc::new(Mutex::new(writer));
+        let master_arc = Arc::new(Mutex::new(pair.master));
+        let resize_seq = Arc::new(AtomicU64::new(0));
+        // Channel FIFO per-sesi agar write_pty tidak pernah memblokir thread UI ketika pipe stdin penuh
+        let (write_tx, write_rx) = crossbeam_channel::bounded::<Vec<u8>>(512);
+        std::thread::spawn(move || {
+            let mut w = writer;
+            while let Ok(bytes) = write_rx.recv() {
+                let mut batch = bytes;
+                while batch.len() < 65536 {
+                    match write_rx.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if let Err(e) = w.write_all(&batch) {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
+                        break;
+                    }
+                    continue;
+                }
+                if let Err(e) = w.flush() {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
+                        break;
+                    }
+                }
+            }
+        });
 
         // Masukkan sesi ke map sebelum thread reader/emitter berjalan agar emitter exit cleanup
         // tidak pernah mengalami race condition.
@@ -503,8 +569,9 @@ impl PtyManager {
                     pid,
                     generation,
                     child,
-                    master: pair.master,
-                    writer: writer_arc,
+                    master: master_arc,
+                    resize_seq,
+                    write_tx,
                     cwd: effective_cwd,
                     last_osc_cwd_at: None,
                 },
@@ -532,10 +599,14 @@ impl PtyManager {
             }
         });
 
-        // Emitter thread menggabungkan burst kecil (<= 4ms / 64KB) agar WebView2 IPC tidak flood
+        // Emitter thread menggabungkan burst dengan batas ~16ms / 64KB agar WebView2 IPC tidak flood
+        // (echo kecil tetap responsif <= 4ms, burst berkelanjutan dibatasi per frame 16ms)
         std::thread::spawn(move || {
             let mut leftover = Vec::new();
             let event_name = format!("pty-data-{}", session_id);
+            let mut last_emit = Instant::now()
+                .checked_sub(Duration::from_millis(20))
+                .unwrap_or_else(Instant::now);
             while let Ok(first) = rx.recv() {
                 let mut combined = if leftover.is_empty() {
                     first
@@ -545,18 +616,37 @@ impl PtyManager {
                     c
                 };
 
+                let batch_start = Instant::now();
+                let max_wait = if combined.len() >= 4096 {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(4)
+                };
+
                 while combined.len() < 65536 {
                     match rx.try_recv() {
                         Ok(more) => combined.extend_from_slice(&more),
                         Err(_) => {
-                            if combined.len() < 1024 {
-                                if let Ok(more) = rx.recv_timeout(Duration::from_millis(4)) {
-                                    combined.extend_from_slice(&more);
-                                    continue;
-                                }
+                            let elapsed = batch_start.elapsed();
+                            if elapsed >= max_wait {
+                                break;
+                            }
+                            let remaining = max_wait - elapsed;
+                            if let Ok(more) = rx.recv_timeout(remaining) {
+                                combined.extend_from_slice(&more);
+                                continue;
                             }
                             break;
                         }
+                    }
+                }
+
+                // Saat output terus membanjir (chunk penuh), beri jeda minimal per frame ~16ms
+                // agar event queue WebView2 tidak menumpuk hingga Not Responding.
+                if combined.len() >= 32768 {
+                    let since_last = last_emit.elapsed();
+                    if since_last < Duration::from_millis(16) {
+                        std::thread::sleep(Duration::from_millis(16) - since_last);
                     }
                 }
 
@@ -590,6 +680,7 @@ impl PtyManager {
 
                 if !out.is_empty() {
                     let _ = app_handle.emit(&event_name, out);
+                    last_emit = Instant::now();
                 }
             }
 
@@ -633,57 +724,70 @@ impl PtyManager {
     }
 
     pub fn write_pty(&self, id: &str, data: &str) -> Result<(), String> {
-        // Clone Arc writer lalu segera lepas lock sessions agar I/O pipe tidak memblokir sesi lain
-        let writer_arc = {
+        let tx = {
             let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
             match sessions.get(id) {
-                Some(session) => Arc::clone(&session.writer),
+                Some(session) => session.write_tx.clone(),
                 None => return Ok(()),
             }
         };
 
-        let mut writer = writer_arc.lock().map_err(|e| e.to_string())?;
-        if let Err(e) = writer.write_all(data.as_bytes()) {
-            // Jangan gagal jika pipe terminal sudah ditutup di Windows (os error 232 / BrokenPipe)
-            if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
-                return Ok(());
-            }
-            return Err(format!("Write failed: {}", e));
+        if data.is_empty() {
+            return Ok(());
         }
-        if let Err(e) = writer.flush() {
-            if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) {
-                return Ok(());
+
+        // Non-blocking send menjaga thread UI tetap responsif saat proses child berhenti membaca stdin
+        match tx.try_send(data.as_bytes().to_vec()) {
+            Ok(()) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(bytes)) => {
+                // Coba tunggu singkat tanpa mengunci selamanya; reuse buffer agar tidak realokasi
+                match tx.send_timeout(bytes, Duration::from_millis(100)) {
+                    Ok(()) | Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => Ok(()),
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                        Err("Buffer input terminal penuh (proses sibuk/tidak merespons)".into())
+                    }
+                }
             }
-            return Err(format!("Flush failed: {}", e));
         }
-        Ok(())
     }
 
     pub fn resize_pty(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
         let safe_cols = cols.max(1);
         let safe_rows = rows.max(1);
-        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
-        if let Some(session) = sessions.get(id) {
-            if let Err(e) = session.master.resize(PtySize {
-                rows: safe_rows,
-                cols: safe_cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            }) {
-                let err_str = e.to_string();
-                // -2147024664 (0x800700E8) adalah ERROR_NO_DATA (The pipe is being closed) saat console ditutup
-                if err_str.contains("-2147024664")
-                    || err_str.contains("232")
-                    || err_str.to_lowercase().contains("pipe")
-                {
-                    return Ok(());
+        // Clone Arc master & sequence lalu segera lepas lock sessions agar ResizePseudoConsole
+        // tidak memblokir terminal lain dan ukuran lama tidak menimpa ukuran terbaru.
+        let (master_arc, seq_arc, seq) = {
+            let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+            match sessions.get(id) {
+                Some(session) => {
+                    let seq = session.resize_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    (Arc::clone(&session.master), Arc::clone(&session.resize_seq), seq)
                 }
-                return Err(format!("Resize failed: {}", err_str));
+                None => return Ok(()),
             }
-            Ok(())
-        } else {
-            Ok(())
+        };
+        let master = master_arc.lock().map_err(|e| e.to_string())?;
+        if seq_arc.load(Ordering::SeqCst) != seq {
+            return Ok(());
         }
+        if let Err(e) = master.resize(PtySize {
+            rows: safe_rows,
+            cols: safe_cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            let err_str = e.to_string();
+            // -2147024664 (0x800700E8) adalah ERROR_NO_DATA (The pipe is being closed) saat console ditutup
+            if err_str.contains("-2147024664")
+                || err_str.contains("232")
+                || err_str.to_lowercase().contains("pipe")
+            {
+                return Ok(());
+            }
+            return Err(format!("Resize failed: {}", err_str));
+        }
+        Ok(())
     }
 
     pub fn kill_pty(&self, id: &str) -> Result<(), String> {
@@ -731,6 +835,45 @@ impl PtyManager {
             sessions.drain().map(|(_, s)| s).collect()
         };
 
+        // Matikan semua proses secara paralel agar satu ConPTY lambat tidak menahan sesi lain
+        let handles: Vec<_> = drained
+            .into_iter()
+            .map(|mut session| {
+                std::thread::spawn(move || {
+                    if let Some(pid) = session.pid {
+                        #[cfg(target_os = "windows")]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x08000000;
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/T", "/PID", &pid.to_string()])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                        }
+                    }
+                    let _ = session.child.kill();
+                    let _ = session.child.wait();
+                })
+            })
+            .collect();
+
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    pub fn kill_all_detached(&self) {
+        let drained: Vec<PtySession> = {
+            let mut sessions = match self.sessions.lock() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if let Ok(mut cache) = self.stats_cache.lock() {
+                *cache = None;
+            }
+            sessions.drain().map(|(_, s)| s).collect()
+        };
+
         for mut session in drained {
             if let Some(pid) = session.pid {
                 #[cfg(target_os = "windows")]
@@ -744,7 +887,9 @@ impl PtyManager {
                 }
             }
             let _ = session.child.kill();
-            let _ = session.child.wait();
+            std::thread::spawn(move || {
+                let _ = session.child.wait();
+            });
         }
     }
 
@@ -896,11 +1041,11 @@ impl PtyManager {
             }
         }
 
-        // 1. Refresh pohon proses ringan (tanpa CPU/Memory/CWD ke semua proses OS)
+        // 1. Refresh pohon proses ringan (tanpa CPU/Memory/CWD/exe ke semua proses OS)
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+            ProcessRefreshKind::nothing(),
         );
 
         // Bangun peta parent -> children sekali (O(P))
@@ -931,7 +1076,7 @@ impl PtyManager {
             }
         }
 
-        // 3. Refresh CPU, Memory, dan CWD HANYA untuk target yang relevan
+        // 3. Refresh CPU, Memory, CWD, dan exe HANYA untuk target yang relevan
         if !relevant_pids.is_empty() {
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&relevant_pids),
@@ -939,7 +1084,8 @@ impl PtyManager {
                 ProcessRefreshKind::nothing()
                     .with_memory()
                     .with_cpu()
-                    .with_cwd(UpdateKind::Always),
+                    .with_cwd(UpdateKind::Always)
+                    .with_exe(UpdateKind::OnlyIfNotSet),
             );
         }
 

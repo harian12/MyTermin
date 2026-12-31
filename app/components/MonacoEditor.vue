@@ -1,12 +1,41 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import * as monaco from 'monaco-editor'
+import { ensureMonacoInitialized } from '~/utils/monacoInit'
 import { useEditorStore } from '~/composables/useEditorStore'
 import { useSettingsStore } from '~/composables/useSettingsStore'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { registerUniversalDefinitionProvider, setGlobalFileOpener } from '~/utils/monacoDefinitionProvider'
-import { saveMonacoViewState, getMonacoViewState, patchMonacoTextModelService, toMonacoUri } from '~/utils/monacoModelManager'
+import {
+  saveMonacoViewState,
+  getMonacoViewState,
+  patchMonacoTextModelService,
+  toMonacoUri,
+  unmarkPeekedModel
+} from '~/utils/monacoModelManager'
+import { getLanguageFromFilename } from '~/utils/monacoLanguage'
 import { syncTsConfig, resolveFileImports } from '~/utils/monacoTypeScriptManager'
+
+// Track which editor instance currently owns focus per shared model URI
+// so split-pane views of the same file don't emit duplicate updates or reset auto-save timers.
+const activeModelEditor = new Map<string, monaco.editor.IStandaloneCodeEditor>()
+
+const LARGE_FILE_BYTES = 500_000
+const LARGE_LINE_LENGTH = 5000
+
+const isLargeFileContent = (content: string): boolean => {
+  if (!content) return false
+  if (content.length > LARGE_FILE_BYTES) return true
+  let start = 0
+  while (start < content.length) {
+    const nl = content.indexOf('\n', start)
+    const end = nl === -1 ? content.length : nl
+    if (end - start > LARGE_LINE_LENGTH) return true
+    if (nl === -1) break
+    start = nl + 1
+  }
+  return false
+}
 
 interface Props {
   modelValue: string
@@ -29,9 +58,10 @@ const emit = defineEmits<{
   (e: 'blur'): void
   (e: 'run'): void
   (e: 'restart-ts'): void
+  (e: 'send-context', selection?: { startLine: number; endLine: number }): void
 }>()
 
-const { targetNavigatePosition, editorCursorPos, openFileAtPosition } = useEditorStore()
+const { targetNavigatePosition, editorCursorPos, openFileAtPosition, isPathDirtyInAnyWorkstation } = useEditorStore()
 const { activeWorkstation } = useWorkspaceStore()
 const { settings } = useSettingsStore()
 
@@ -39,8 +69,11 @@ const containerRef = ref<HTMLDivElement | null>(null)
 let editor: monaco.editor.IStandaloneCodeEditor | null = null
 let resizeObserver: ResizeObserver | null = null
 let layoutRafId: number | null = null
+let emitTimer: ReturnType<typeof setTimeout> | null = null
 let currentModelUri = ''
 let lastEmittedValue = props.modelValue
+let isLargeFileMode = isLargeFileContent(props.modelValue)
+let isApplyingExternalUpdate = false
 
 const normalizePathEq = (a?: string, b?: string): boolean => {
   if (!a || !b) return false
@@ -57,90 +90,75 @@ const applyTargetNavigation = (pos: { line: number; col: number; filePath?: stri
   targetNavigatePosition.value = null
 }
 
-const getLanguageFromFilename = (filename: string): string => {
-  if (!filename) return 'plaintext'
-  const lowerName = filename.toLowerCase()
-
-  if (lowerName === 'dockerfile' || lowerName.endsWith('/dockerfile') || lowerName.endsWith('\\dockerfile')) return 'dockerfile'
-  if (lowerName.endsWith('.env')) return 'ini'
-  if (lowerName.endsWith('.gitignore')) return 'shell'
-
-  const ext = filename.split('.').pop()?.toLowerCase() || ''
-  const dotExt = `.${ext}`
-
-  // Monaco registry lookup untuk 80+ bahasa pemrograman
-  if (typeof monaco !== 'undefined' && monaco.languages?.getLanguages) {
-    const langs = monaco.languages.getLanguages()
-    const matched = langs.find(l =>
-      l.extensions?.includes(dotExt) ||
-      l.filenames?.includes(filename) ||
-      l.filenames?.includes(lowerName)
-    )
-    if (matched) return matched.id
+const getEditorOptions = () => {
+  const large = isLargeFileMode
+  return {
+    fontSize: settings.value.editorFontSize || 13,
+    fontLigatures: !large,
+    wordWrap: (large ? 'off' : (props.wordWrap ? 'on' : 'off')) as 'on' | 'off',
+    stickyScroll: { enabled: !large, maxLineCount: 5 },
+    minimap: {
+      enabled: !large && settings.value.editorMinimap !== false,
+      maxColumn: 80,
+      scale: 1
+    },
+    renderWhitespace: settings.value.editorRenderWhitespace || 'selection',
+    guides: {
+      indentation: settings.value.editorRenderIndentGuides !== false,
+      highlightActiveIndentation: !large
+    },
+    bracketPairColorization: {
+      enabled: !large
+    },
+    readOnly: props.readonly || false
   }
+}
 
-  const fallbackMap: Record<string, string> = {
-    ts: 'typescript',
-    tsx: 'typescript',
-    js: 'javascript',
-    jsx: 'javascript',
-    mjs: 'javascript',
-    cjs: 'javascript',
-    vue: 'html',
-    svelte: 'html',
-    astro: 'html',
-    html: 'html',
-    htm: 'html',
-    css: 'css',
-    scss: 'scss',
-    less: 'less',
-    json: 'json',
-    jsonc: 'json',
-    rs: 'rust',
-    py: 'python',
-    go: 'go',
-    c: 'c',
-    h: 'c',
-    cpp: 'cpp',
-    hpp: 'cpp',
-    cs: 'csharp',
-    java: 'java',
-    php: 'php',
-    rb: 'ruby',
-    sql: 'sql',
-    sh: 'shell',
-    bash: 'shell',
-    zsh: 'shell',
-    ps1: 'powershell',
-    bat: 'bat',
-    cmd: 'bat',
-    yaml: 'yaml',
-    yml: 'yaml',
-    toml: 'ini',
-    ini: 'ini',
-    xml: 'xml',
-    svg: 'xml',
-    md: 'markdown',
-    markdown: 'markdown',
-    dockerfile: 'dockerfile',
-    dart: 'dart',
-    kt: 'kotlin',
-    kts: 'kotlin',
-    swift: 'swift',
-    lua: 'lua',
-    sol: 'solidity',
-    proto: 'protobuf',
-    graphql: 'graphql',
-    gql: 'graphql',
-    ex: 'elixir',
-    exs: 'elixir',
-    r: 'r'
+const applyModelTabSize = (model: monaco.editor.ITextModel | null) => {
+  if (!model || model.isDisposed()) return
+  model.updateOptions({ tabSize: settings.value.editorTabSize || 2 })
+}
+
+const flushPendingEmit = () => {
+  if (emitTimer) {
+    clearTimeout(emitTimer)
+    emitTimer = null
   }
-  return fallbackMap[ext] || 'plaintext'
+  if (!editor || props.readonly) return
+  const model = editor.getModel()
+  if (!model || model.isDisposed()) return
+  if (currentModelUri) {
+    const owner = activeModelEditor.get(currentModelUri)
+    if (owner && owner !== editor) return
+  }
+  const val = model.getValue()
+  if (val !== lastEmittedValue) {
+    lastEmittedValue = val
+    emit('update:modelValue', val)
+  }
+}
+
+const applyValueToModel = (model: monaco.editor.ITextModel, newVal: string) => {
+  if (model.isDisposed() || model.getValue() === newVal) return
+  isApplyingExternalUpdate = true
+  try {
+    if (newVal.length > LARGE_FILE_BYTES || model.getValueLength() > LARGE_FILE_BYTES) {
+      model.setValue(newVal)
+    } else {
+      model.pushEditOperations(
+        [],
+        [{ range: model.getFullModelRange(), text: newVal }],
+        () => null
+      )
+    }
+  } finally {
+    isApplyingExternalUpdate = false
+  }
 }
 
 onMounted(() => {
   if (!containerRef.value) return
+  ensureMonacoInitialized()
 
   setGlobalFileOpener((filePath, line, col) => {
     openFileAtPosition(filePath, line, col)
@@ -152,62 +170,69 @@ onMounted(() => {
   const uri = toMonacoUri(resolvedPath)
   currentModelUri = uri.toString()
   lastEmittedValue = props.modelValue
+  isLargeFileMode = isLargeFileContent(props.modelValue)
+  unmarkPeekedModel(resolvedPath)
 
   let model = monaco.editor.getModel(uri)
-  if (!model) {
+  if (!model || model.isDisposed()) {
     model = monaco.editor.createModel(props.modelValue, language, uri)
   } else {
-    if (model.getValue() !== props.modelValue) {
-      model.setValue(props.modelValue)
+    if (model.getValue() !== props.modelValue && !isPathDirtyInAnyWorkstation(resolvedPath)) {
+      applyValueToModel(model, props.modelValue)
     }
-    monaco.editor.setModelLanguage(model, language)
+    if (model.getLanguageId() !== language) {
+      monaco.editor.setModelLanguage(model, language)
+    }
   }
+  applyModelTabSize(model)
 
   editor = monaco.editor.create(containerRef.value, {
     model,
     theme: 'mytermin-dark',
     automaticLayout: false,
-    fontSize: settings.value.editorFontSize || 13,
     fontFamily: '"JetBrains Mono", "Fira Code", Consolas, Menlo, monospace',
-    fontLigatures: true,
     lineNumbers: 'on',
-    wordWrap: props.wordWrap ? 'on' : 'off',
-    stickyScroll: { enabled: true, maxLineCount: 5 },
     fixedOverflowWidgets: true,
-    minimap: {
-      enabled: settings.value.editorMinimap !== false,
-      maxColumn: 80,
-      scale: 1
-    },
     scrollBeyondLastLine: false,
-    tabSize: settings.value.editorTabSize || 2,
-    renderWhitespace: settings.value.editorRenderWhitespace || 'selection',
-    guides: {
-      indentation: settings.value.editorRenderIndentGuides !== false,
-      highlightActiveIndentation: true
-    },
     multiCursorModifier: 'alt',
-    readOnly: props.readonly || false,
-    bracketPairColorization: {
-      enabled: true
-    },
     cursorBlinking: 'smooth',
     smoothScrolling: true,
-    padding: {
-      top: 8,
-      bottom: 8
-    }
+    padding: { top: 8, bottom: 8 },
+    ...getEditorOptions()
   })
 
   patchMonacoTextModelService(editor)
 
-  editor.onDidChangeModelContent(() => {
-    if (!editor) return
-    const val = editor.getValue()
-    if (val !== lastEmittedValue) {
-      lastEmittedValue = val
-      emit('update:modelValue', val)
+  editor.onDidFocusEditorWidget(() => {
+    if (editor && currentModelUri) {
+      activeModelEditor.set(currentModelUri, editor)
     }
+  })
+
+  editor.onDidChangeModelContent((e) => {
+    if (!editor || isApplyingExternalUpdate || e.isFlush || props.readonly) return
+    if (currentModelUri) {
+      const owner = activeModelEditor.get(currentModelUri)
+      if (owner && owner !== editor) return
+    }
+    const delay = isLargeFileMode ? 150 : 50
+    if (emitTimer) clearTimeout(emitTimer)
+    emitTimer = setTimeout(() => {
+      emitTimer = null
+      if (!editor) return
+      const m = editor.getModel()
+      if (!m || m.isDisposed()) return
+      const val = m.getValue()
+      if (val !== lastEmittedValue) {
+        lastEmittedValue = val
+        const nowLarge = val.length > LARGE_FILE_BYTES
+        if (nowLarge !== isLargeFileMode && nowLarge) {
+          isLargeFileMode = true
+          editor.updateOptions(getEditorOptions())
+        }
+        emit('update:modelValue', val)
+      }
+    }, delay)
   })
 
   editor.onDidChangeCursorPosition((e) => {
@@ -220,80 +245,77 @@ onMounted(() => {
   })
 
   editor.onDidBlurEditorText(() => {
+    flushPendingEmit()
     emit('blur')
   })
 
-  // Multi-Cursor: Ctrl+D Add Selection to Next Find Match
+  // Multi-Cursor shortcuts
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyD, () => {
     editor?.getAction('editor.action.addSelectionToNextFindMatch')?.run()
   })
-
-  // Multi-Cursor: Ctrl+Alt+Up Insert Cursor Above
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.UpArrow, () => {
     editor?.getAction('editor.action.insertCursorAbove')?.run()
   })
-
-  // Multi-Cursor: Ctrl+Alt+Down Insert Cursor Below
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.DownArrow, () => {
     editor?.getAction('editor.action.insertCursorBelow')?.run()
   })
-
-  // Multi-Cursor: Shift+Alt+I Add Cursors to Ends of Selected Lines
   editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyI, () => {
     editor?.getAction('editor.action.insertCursorAtEndOfEachLineSelected')?.run()
   })
-
-  // Multi-Cursor: Shift+Alt+C Toggle Column Selection Mode
   editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyC, () => {
     editor?.trigger('keyboard', 'editor.action.toggleColumnSelection', null)
   })
 
-  // Ctrl+S / Cmd+S save command
+  // Editor action commands
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+    flushPendingEmit()
     emit('save')
   })
-
-  // Shift+Alt+F format command
   editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
+    flushPendingEmit()
     emit('format')
   })
-
-  // Alt+Z toggle word wrap
   editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.KeyZ, () => {
     emit('toggle-word-wrap')
   })
-
-  // F5 run active file
   editor.addCommand(monaco.KeyCode.F5, () => {
+    flushPendingEmit()
     emit('run')
   })
-
-  // Ctrl+F / Cmd+F find
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyF, () => {
     editor?.getAction('actions.find')?.run()
   })
-
-  // Ctrl+H / Cmd+H replace
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyH, () => {
     editor?.getAction('editor.action.startFindReplaceAction')?.run()
   })
-
-  // Ctrl+/ Toggle Line Comment
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Slash, () => {
     editor?.getAction('editor.action.commentLine')?.run()
   })
-
-  // Shift+Alt+A Toggle Block Comment
   editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyA, () => {
     editor?.getAction('editor.action.blockComment')?.run()
   })
-
-  // Ctrl+Alt+T / Cmd+Alt+T Restart TypeScript Server & Sync tsconfig
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyT, () => {
+    flushPendingEmit()
     emit('restart-ts')
   })
 
-  // Auto resize observer (rAF-throttled agar drag divider tidak memicu layout sync berlebihan)
+  // Vibe coding helper: send @path:line or @path:start-end to active AI Agent CLI terminal
+  editor.addAction({
+    id: 'mytermin.sendContextToTerminal',
+    label: 'Kirim @path:baris ke Terminal Aktif (AI CLI)',
+    keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyL],
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.5,
+    run: (ed) => {
+      const sel = ed.getSelection()
+      if (sel) {
+        emit('send-context', { startLine: sel.startLineNumber, endLine: sel.endLineNumber })
+      } else {
+        emit('send-context')
+      }
+    }
+  })
+
   resizeObserver = new ResizeObserver(() => {
     if (layoutRafId !== null) return
     layoutRafId = requestAnimationFrame(() => {
@@ -307,7 +329,7 @@ onMounted(() => {
     applyTargetNavigation(targetNavigatePosition.value)
   }
 
-  if (language === 'typescript' || language === 'javascript') {
+  if (!isLargeFileMode && (language === 'typescript' || language === 'javascript')) {
     syncTsConfig(activeWorkstation.value?.folderPath).catch(() => {})
     resolveFileImports(resolvedPath, props.modelValue, activeWorkstation.value?.folderPath).catch(() => {})
   }
@@ -321,27 +343,42 @@ const syncEditorModel = (newPath: string | undefined, newFilename: string | unde
   const targetUri = toMonacoUri(resolvedPath)
   const targetUriStr = targetUri.toString()
 
-  // 1. Berpindah file (tab ditutup/diganti/dibuka): switch model langsung tanpa re-parse model lama
+  // 1. Berpindah file: flush pending emit untuk model lama, simpan viewState, lalu switch model
   if (currentModelUri !== targetUriStr) {
+    flushPendingEmit()
+
     const prevModel = editor.getModel()
     if (currentModelUri && prevModel && !prevModel.isDisposed()) {
       saveMonacoViewState(currentModelUri, editor.saveViewState())
     }
+    if (currentModelUri && activeModelEditor.get(currentModelUri) === editor) {
+      activeModelEditor.delete(currentModelUri)
+    }
 
     const language = getLanguageFromFilename(newFilename || '')
+    isLargeFileMode = isLargeFileContent(newVal)
+    unmarkPeekedModel(resolvedPath)
+
     let model = monaco.editor.getModel(targetUri)
     if (!model || model.isDisposed()) {
       model = monaco.editor.createModel(newVal, language, targetUri)
     } else {
-      if (model.getValue() !== newVal) {
-        model.setValue(newVal)
+      if (model.getValue() !== newVal && !isPathDirtyInAnyWorkstation(resolvedPath)) {
+        applyValueToModel(model, newVal)
       }
-      monaco.editor.setModelLanguage(model, language)
+      if (model.getLanguageId() !== language) {
+        monaco.editor.setModelLanguage(model, language)
+      }
     }
+    applyModelTabSize(model)
 
-    lastEmittedValue = newVal
+    lastEmittedValue = model.getValue()
     editor.setModel(model)
+    editor.updateOptions(getEditorOptions())
     currentModelUri = targetUriStr
+    if (editor.hasWidgetFocus()) {
+      activeModelEditor.set(targetUriStr, editor)
+    }
 
     const savedViewState = getMonacoViewState(targetUriStr)
     if (savedViewState) {
@@ -352,7 +389,7 @@ const syncEditorModel = (newPath: string | undefined, newFilename: string | unde
       applyTargetNavigation(targetNavigatePosition.value)
     }
 
-    if (language === 'typescript' || language === 'javascript') {
+    if (!isLargeFileMode && (language === 'typescript' || language === 'javascript')) {
       syncTsConfig(activeWorkstation.value?.folderPath).catch(() => {})
       resolveFileImports(resolvedPath, newVal, activeWorkstation.value?.folderPath).catch(() => {})
     }
@@ -361,12 +398,23 @@ const syncEditorModel = (newPath: string | undefined, newFilename: string | unde
 
   // 2. File sama, tapi konten berubah dari luar (format prettier, revert git, dll.)
   if (newVal === lastEmittedValue) return
+  if (emitTimer) {
+    clearTimeout(emitTimer)
+    emitTimer = null
+  }
   const currentModel = editor.getModel()
-  if (currentModel && !currentModel.isDisposed() && currentModel.getValue() !== newVal) {
+  if (currentModel && !currentModel.isDisposed()) {
     lastEmittedValue = newVal
-    const pos = editor.getPosition()
-    editor.setValue(newVal)
-    if (pos) editor.setPosition(pos)
+    if (currentModel.getValue() !== newVal) {
+      const nextLarge = isLargeFileContent(newVal)
+      if (nextLarge !== isLargeFileMode) {
+        isLargeFileMode = nextLarge
+        editor.updateOptions(getEditorOptions())
+      }
+      const pos = editor.getPosition()
+      applyValueToModel(currentModel, newVal)
+      if (pos) editor.setPosition(pos)
+    }
   }
 }
 
@@ -386,8 +434,8 @@ watch(
 
 watch(
   () => props.wordWrap,
-  (newWrap) => {
-    editor?.updateOptions({ wordWrap: newWrap ? 'on' : 'off' })
+  () => {
+    editor?.updateOptions(getEditorOptions())
   }
 )
 
@@ -410,21 +458,19 @@ watch(
     settings.value.editorRenderWhitespace,
     settings.value.editorRenderIndentGuides
   ],
-  ([fontSize, tabSize, minimap, whitespace, indentGuides]) => {
-    editor?.updateOptions({
-      fontSize: (fontSize as number) || 13,
-      tabSize: (tabSize as number) || 2,
-      minimap: { enabled: minimap !== false },
-      renderWhitespace: (whitespace as any) || 'selection',
-      guides: {
-        indentation: indentGuides !== false,
-        highlightActiveIndentation: true
-      }
-    })
+  () => {
+    if (!editor) return
+    editor.updateOptions(getEditorOptions())
+    applyModelTabSize(editor.getModel())
   }
 )
 
 onBeforeUnmount(() => {
+  flushPendingEmit()
+  if (emitTimer) {
+    clearTimeout(emitTimer)
+    emitTimer = null
+  }
   if (layoutRafId !== null) {
     cancelAnimationFrame(layoutRafId)
     layoutRafId = null
@@ -432,6 +478,9 @@ onBeforeUnmount(() => {
   if (resizeObserver) {
     resizeObserver.disconnect()
     resizeObserver = null
+  }
+  if (currentModelUri && activeModelEditor.get(currentModelUri) === editor) {
+    activeModelEditor.delete(currentModelUri)
   }
   if (editor) {
     const model = editor.getModel()
@@ -445,6 +494,7 @@ onBeforeUnmount(() => {
 
 defineExpose({
   getEditor: () => editor,
+  flushContent: flushPendingEmit,
   format: () => {
     editor?.getAction('editor.action.formatDocument')?.run()
   },

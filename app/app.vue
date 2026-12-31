@@ -1,11 +1,32 @@
 <script setup lang="ts">
-import { GitBranch, GitCommit, FolderOpen, Rows2, Columns2, Sparkles, ArrowDown, ArrowUp, FileEdit, RefreshCw, Loader2 } from 'lucide-vue-next'
+import { defineAsyncComponent, watchEffect, type Ref } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { GitBranch, GitCommit, FolderOpen, Rows2, Columns2, ArrowLeftRight, Sparkles, ArrowDown, ArrowUp, FileEdit, RefreshCw, Loader2 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useEditorStore } from '~/composables/useEditorStore'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useGitExtras } from '~/composables/useGitExtras'
 import { useGitHubActions } from '~/composables/useGitHubActions'
 import { useUpdater } from '~/composables/useUpdater'
+import { useGitModals } from '~/composables/useGitModals'
+import { useModalStack } from '~/composables/useModalStack'
+
+// Lazy-load heavy modals so closed dialogs do not bloat startup or mount eagerly
+const QuickFilePickerModal = defineAsyncComponent(() => import('~/components/QuickFilePickerModal.vue'))
+const GlobalSearchModal = defineAsyncComponent(() => import('~/components/GlobalSearchModal.vue'))
+const ShortcutsCheatsheetModal = defineAsyncComponent(() => import('~/components/ShortcutsCheatsheetModal.vue'))
+const PresetModal = defineAsyncComponent(() => import('~/components/PresetModal.vue'))
+const SettingsModal = defineAsyncComponent(() => import('~/components/SettingsModal.vue'))
+const UpdateNotificationModal = defineAsyncComponent(() => import('~/components/UpdateNotificationModal.vue'))
+const GitBranchModal = defineAsyncComponent(() => import('~/components/GitBranchModal.vue'))
+const GitGraphModal = defineAsyncComponent(() => import('~/components/GitGraphModal.vue'))
+const GitStashModal = defineAsyncComponent(() => import('~/components/GitStashModal.vue'))
+const BranchCompareModal = defineAsyncComponent(() => import('~/components/BranchCompareModal.vue'))
+const GitActionsModal = defineAsyncComponent(() => import('~/components/GitActionsModal.vue'))
+const PortManagerModal = defineAsyncComponent(() => import('~/components/PortManagerModal.vue'))
+const AiPanelModal = defineAsyncComponent(() => import('~/components/AiPanelModal.vue'))
+const OnboardingModal = defineAsyncComponent(() => import('~/components/OnboardingModal.vue'))
 
 const {
   workstations,
@@ -41,6 +62,11 @@ const {
   isTerminalVisible,
   viewportMode,
   splitOrientation,
+  editorPosition,
+  editorSplitPercent,
+  initLayoutPrefs,
+  saveLayoutPrefs,
+  swapEditorTerminal,
   openFiles,
   lastFocusedPane,
   activeFile,
@@ -60,22 +86,48 @@ const {
 } = useEditorStore()
 const { gitBranch, gitOverview, refreshGitStatus, startGitPolling, stopGitPolling, fetchBranches, pullGit, pushGit } = useProjectExplorer()
 const { aheadBehind, fetchAll } = useGitExtras()
-const { runningCount: actionsRunningCount, detectRepo, fetchRuns: fetchCiRuns } = useGitHubActions()
-const sidebarActiveTab = useState<'explorer' | 'git' | 'terminals'>('sidebar-active-tab', () => 'explorer')
-const { isTauri, writePty, pasteFromClipboard, copyToClipboard } = useTauriPty()
-const { isShortcut, requestDesktopNotification, settings, updateSettings, initSettings } = useSettingsStore()
-const { showAppConfirm, showAppPrompt } = useAppDialog()
-const { backgroundAlerts } = useWorkspaceStore()
-const { loadConfig, loadEnvFile, envEntries } = useProjectConfig()
-const { error: logError, warn: logWarn } = useDiagnostics()
+const {
+  runningCount: actionsRunningCount,
+  repoInfo,
+  activeBranchFilter,
+  isPollingActive: isActionsPollingActive,
+  detectRepo,
+  fetchRuns: fetchCiRuns
+} = useGitHubActions()
+const sidebarActiveTab = useState<'explorer' | 'search' | 'git' | 'terminals'>('sidebar-active-tab', () => 'explorer')
+const { isTauri, pasteFromClipboard, copyToClipboard } = useTauriPty()
+const { isShortcut, requestDesktopNotification, settings, updateSettings, initSettings, flushSettingsSave } = useSettingsStore()
+const { showAppConfirm, showAppPrompt, dialog: appDialog } = useAppDialog()
+const { backgroundAlerts, runningPanes } = useWorkspaceStore()
+const { flushHistorySave, isPaletteOpen: isHistoryPaletteOpen } = useCommandHistory()
+const { loadConfig, loadEnvFile, envEntries, reset: resetProjectConfig } = useProjectConfig()
+const { error: logError } = useDiagnostics()
+const {
+  showGitBranchModal,
+  gitBranchModalTab,
+  showGitGraphModal,
+  showGitStashModal,
+  showBranchCompareModal,
+  showGitActionsModal,
+  openBranchModal
+} = useGitModals()
+const { hasAnyModal } = useModalStack()
+const appAnyModalOpen = useState<boolean>('app-any-modal-open', () => false)
 
 const envEntriesAreEmpty = () => envEntries.value.length === 0
+
+const isBenignDisposalError = (msg: string, stack = ''): boolean => {
+  const looksLikeEditorOrTerm = /monaco|xterm|textmodel|diffeditor|webgl/i.test(`${msg}\n${stack}`)
+  if (!looksLikeEditorOrTerm) return false
+  return msg.includes('_isDisposed') || msg.includes('Model not found')
+}
 
 // Error runtime global disimpan agar bisa dilihat di Pengaturan > Diagnostik
 // tanpa harus membuka DevTools.
 const handleGlobalError = (event: ErrorEvent) => {
   const msg = event.message || String(event.error?.message || event.error || 'unknown error')
-  if (msg.includes('_isDisposed') || msg.includes('Model not found')) {
+  const stack = `${event.filename || ''}\n${event.error?.stack || ''}`
+  if (isBenignDisposalError(msg, stack)) {
     event.preventDefault?.()
     return
   }
@@ -84,7 +136,8 @@ const handleGlobalError = (event: ErrorEvent) => {
 
 const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
   const reasonMsg = String(event.reason?.message || event.reason || 'unhandled rejection')
-  if (reasonMsg.includes('_isDisposed') || reasonMsg.includes('Model not found')) {
+  const stack = String(event.reason?.stack || '')
+  if (isBenignDisposalError(reasonMsg, stack)) {
     event.preventDefault?.()
     return
   }
@@ -97,7 +150,7 @@ const {
   hasUpdate,
   fetchCurrentVersion,
   checkForUpdates,
-  downloadAndInstall,
+  cancelRelaunch,
 } = useUpdater()
 
 const isPresetModalOpen = ref(false)
@@ -113,19 +166,21 @@ const isQuickPickerOpen = ref(false)
 const isGlobalSearchOpen = ref(false)
 const isShortcutsOpen = ref(false)
 const isUpdateModalOpen = ref(false)
-const isBranchModalOpen = ref(false)
-const isGitGraphModalOpen = ref(false)
-const isBranchCompareModalOpen = ref(false)
-const isGitActionsModalOpen = ref(false)
 const isPortManagerModalOpen = ref(false)
 const isAiPanelOpen = ref(false)
 const isOnboardingOpen = ref(false)
+
+watch(isUpdateModalOpen, (isOpen) => {
+  if (!isOpen && updateStatus.value === 'downloaded') {
+    cancelRelaunch()
+  }
+})
 
 const { portsList: activePortsList, fetchPorts, startPolling: startPortPolling, stopPolling: stopPortPolling } = usePortManager()
 
 const openFooterBranchPicker = async () => {
   await fetchBranches()
-  isBranchModalOpen.value = true
+  openBranchModal('branches')
 }
 
 const gitChangesCount = computed(() => {
@@ -201,16 +256,18 @@ let unlistenResize: (() => void) | null = null
 let unlistenMove: (() => void) | null = null
 let unlistenClose: (() => void) | null = null
 let allowWindowClose = false
+let isConfirmingClose = false
 let onWindowFocus: (() => void) | null = null
 let onBeforeUnload: (() => void) | null = null
 let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null
 let startupCicdTimer: ReturnType<typeof setTimeout> | null = null
-let cicdTimer: any = null
+let cicdTimer: ReturnType<typeof setInterval> | null = null
+let lastFocusPortFetchAt = 0
+let projectConfigLoadSeq = 0
 
 const persistWindowState = async () => {
   if (!isTauri.value) return
   try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window')
     const w = getCurrentWindow()
     if (await w.isMinimized()) {
       return // Jangan simpan koordinat saat minimized (Windows mengembalikan -32000, -32000)
@@ -241,7 +298,6 @@ const persistWindowState = async () => {
 const restoreWindowState = async () => {
   if (!isTauri.value) return
   try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window')
     const { PhysicalSize, PhysicalPosition } = await import('@tauri-apps/api/dpi')
     const w = getCurrentWindow()
 
@@ -282,7 +338,6 @@ const setupWindowStatePersistence = async () => {
   if (!isTauri.value) return
   await restoreWindowState()
   try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window')
     const w = getCurrentWindow()
     const debounced = () => {
       clearTimeout(windowStateTimer)
@@ -294,26 +349,37 @@ const setupWindowStatePersistence = async () => {
     // Confirm before closing app while terminal processes are running
     unlistenClose = await w.onCloseRequested(async (event) => {
       if (allowWindowClose) return
+      if (isConfirmingClose) {
+        event.preventDefault()
+        return
+      }
 
       if (hasRunningProcesses()) {
-        const ok = await showAppConfirm(
-          'Masih ada proses yang berjalan di terminal (server, build, atau CLI aktif). Yakin ingin keluar?',
-          'Konfirmasi Keluar',
-          'warning',
-          'Keluar'
-        )
-        if (!ok) {
-          event.preventDefault()
-          return
+        isConfirmingClose = true
+        try {
+          const ok = await showAppConfirm(
+            'Masih ada proses yang berjalan di terminal (server, build, atau CLI aktif). Yakin ingin keluar?',
+            'Konfirmasi Keluar',
+            'warning',
+            'Keluar'
+          )
+          if (!ok) {
+            event.preventDefault()
+            return
+          }
+        } finally {
+          isConfirmingClose = false
         }
       }
 
       allowWindowClose = true
       saveSession(false, true)
-      saveEditorSession()
+      saveEditorSession(true)
+      flushHistorySave()
+      flushSettingsSave()
+      await persistWindowState()
 
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         await invoke('kill_all_ptys')
       } catch {
         // Silent
@@ -324,17 +390,20 @@ const setupWindowStatePersistence = async () => {
   }
 }
 
-// Ada proses aktif? Pakai backgroundAlerts dari TerminalPane (status 'running').
+// Track running processes independently of tab visibility so active tabs also trigger confirmation
 const hasRunningProcesses = () => {
-  return Object.values(backgroundAlerts.value || {}).some((s) => s === 'running')
+  return (
+    Object.values(runningPanes.value || {}).some(Boolean) ||
+    Object.values(backgroundAlerts.value || {}).some((s) => s === 'running')
+  )
 }
 
 // Resizable Split
-const editorSplitPercent = ref(50)
 const isDraggingSplit = ref(false)
 let splitDragRafId: number | null = null
 let activeSplitMove: ((e: MouseEvent) => void) | null = null
 let activeSplitUp: (() => void) | null = null
+let activeSplitBlur: (() => void) | null = null
 
 const cleanupSplitDrag = () => {
   if (splitDragRafId !== null) {
@@ -349,6 +418,10 @@ const cleanupSplitDrag = () => {
     window.removeEventListener('mouseup', activeSplitUp)
     activeSplitUp = null
   }
+  if (activeSplitBlur) {
+    window.removeEventListener('blur', activeSplitBlur)
+    activeSplitBlur = null
+  }
   isDraggingSplit.value = false
 }
 
@@ -361,7 +434,10 @@ const startSplitDrag = (e: MouseEvent) => {
   let lastClientY = e.clientY
 
   const onMouseMove = (moveEvent: MouseEvent) => {
-    if (!isDraggingSplit.value) return
+    if (!isDraggingSplit.value || moveEvent.buttons === 0) {
+      cleanupSplitDrag()
+      return
+    }
     lastClientX = moveEvent.clientX
     lastClientY = moveEvent.clientY
     if (splitDragRafId !== null) return
@@ -371,12 +447,20 @@ const startSplitDrag = (e: MouseEvent) => {
       if (!container) return
       const rect = container.getBoundingClientRect()
       if (splitOrientation.value === 'horizontal' && rect.width > 0) {
-        const relX = lastClientX - rect.left
-        const newPercent = Math.min(Math.max((relX / rect.width) * 100, 15), 85)
+        const rawX = editorPosition.value === 'right' ? (rect.right - lastClientX) : (lastClientX - rect.left)
+        const minEdPx = Math.min(280, rect.width * 0.25)
+        const minTermPx = Math.min(320, rect.width * 0.25)
+        const minPct = (minEdPx / rect.width) * 100
+        const maxPct = 100 - (minTermPx / rect.width) * 100
+        const newPercent = Math.min(Math.max((rawX / rect.width) * 100, minPct), Math.max(minPct, maxPct))
         editorSplitPercent.value = Math.round(newPercent)
       } else if (rect.height > 0) {
-        const relY = lastClientY - rect.top
-        const newPercent = Math.min(Math.max((relY / rect.height) * 100, 15), 85)
+        const rawY = editorPosition.value === 'right' ? (rect.bottom - lastClientY) : (lastClientY - rect.top)
+        const minEdPx = Math.min(140, rect.height * 0.25)
+        const minTermPx = Math.min(160, rect.height * 0.25)
+        const minPct = (minEdPx / rect.height) * 100
+        const maxPct = 100 - (minTermPx / rect.height) * 100
+        const newPercent = Math.min(Math.max((rawY / rect.height) * 100, minPct), Math.max(minPct, maxPct))
         editorSplitPercent.value = Math.round(newPercent)
       }
     })
@@ -384,12 +468,20 @@ const startSplitDrag = (e: MouseEvent) => {
 
   const onMouseUp = () => {
     cleanupSplitDrag()
+    saveLayoutPrefs()
+  }
+
+  const onBlur = () => {
+    cleanupSplitDrag()
+    saveLayoutPrefs()
   }
 
   activeSplitMove = onMouseMove
   activeSplitUp = onMouseUp
+  activeSplitBlur = onBlur
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
+  window.addEventListener('blur', onBlur)
 }
 
 // Context Menu State
@@ -422,8 +514,9 @@ const handleContextMenuAction = async (action: string) => {
       console.warn('Paste failed:', e)
     }
   } else if (action === 'clear') {
-    if (contextMenuPaneId.value) {
-      writePty(contextMenuPaneId.value, 'clear\r')
+    const target = contextMenuPaneId.value || activeTerminalId.value
+    if (target && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(`terminal-action-${target}`, { detail: 'clear' }))
     }
   } else if (action === 'reset') {
     const target = contextMenuPaneId.value || activeTerminalId.value
@@ -450,14 +543,20 @@ const handleContextMenuAction = async (action: string) => {
   } else if (action === 'new-tab') {
     addTerminal()
   } else if (action === 'git-worktrees') {
-    openFooterBranchPicker()
+    await fetchBranches()
+    openBranchModal('worktrees')
   } else if (action === 'duplicate') {
     duplicateTerminal(contextMenuPaneId.value || activeTerminalId.value)
   } else if (action === 'rename-tab') {
     const target = contextMenuPaneId.value || activeTerminalId.value
     if (target) {
       const term = terminals.value.find(t => t.id === target)
-      const newTitle = await showAppPrompt('Nama baru untuk tab terminal:', 'Ganti Nama Terminal', term?.title || 'Terminal')
+      const newTitle = await showAppPrompt(
+        'Nama baru untuk tab terminal:',
+        term?.title || 'Terminal',
+        'Nama terminal...',
+        'Ganti Nama Terminal'
+      )
       if (newTitle && newTitle.trim()) {
         renameTerminal(target, newTitle.trim())
       }
@@ -501,6 +600,12 @@ const openSettingsToKeybindings = () => {
   openSettings('shortcuts')
 }
 
+const isTextInputFocused = (el: Element | null): boolean => {
+  if (!el || el.closest('.xterm')) return false
+  const tag = el.tagName?.toLowerCase()
+  return tag === 'input' || tag === 'textarea' || (el as HTMLElement).isContentEditable
+}
+
 const hasOpenModal = () => (
   isPresetModalOpen.value ||
   isSettingsModalOpen.value ||
@@ -508,21 +613,31 @@ const hasOpenModal = () => (
   isGlobalSearchOpen.value ||
   isShortcutsOpen.value ||
   isUpdateModalOpen.value ||
-  isBranchModalOpen.value ||
-  isGitGraphModalOpen.value ||
-  isBranchCompareModalOpen.value ||
-  isGitActionsModalOpen.value ||
+  showGitBranchModal.value ||
+  showGitGraphModal.value ||
+  showGitStashModal.value ||
+  showBranchCompareModal.value ||
+  showGitActionsModal.value ||
   isPortManagerModalOpen.value ||
   isAiPanelOpen.value ||
   isOnboardingOpen.value ||
-  isCommandPaletteOpen.value
+  isCommandPaletteOpen.value ||
+  isHistoryPaletteOpen.value ||
+  appDialog.value.isOpen ||
+  hasAnyModal()
 )
+
+watchEffect(() => {
+  appAnyModalOpen.value = hasOpenModal()
+})
 
 // Global Keybindings
 const handleKeydown = (e: KeyboardEvent) => {
-  // Keyboard Shortcuts Cheatsheet: F1 or Ctrl+/ (hanya di luar editor kode)
+  // Keyboard Shortcuts Cheatsheet: F1 or Ctrl+/ (hanya di luar editor kode & dialog blocking)
   if (e.key === 'F1' || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === '/')) {
+    if (appDialog.value.isOpen) return
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+    if ((e.ctrlKey || e.metaKey) && e.key === '/' && isTextInputFocused(activeEl)) return
     const isDirectlyInEditor = Boolean(
       activeEl?.closest('.monaco-editor') ||
       activeEl?.closest('.monaco-diff-editor') ||
@@ -557,22 +672,24 @@ const handleKeydown = (e: KeyboardEvent) => {
     }
   }
 
+  // Saat modal terbuka, jangan jalankan shortcut non-global workspace
+  if (hasOpenModal()) return
+
   // Global Search in Files: Ctrl+Shift+F / Cmd+Shift+F (Buka tab Search di Sidebar persis VS Code)
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
     e.preventDefault()
     if (!isSidebarOpen.value) {
       isSidebarOpen.value = true
     }
-    const sidebarTab = useState<string>('sidebar-active-tab')
-    sidebarTab.value = 'search'
+    sidebarActiveTab.value = 'search'
     nextTick(() => {
       window.dispatchEvent(new CustomEvent('focus-sidebar-search'))
     })
     return
   }
 
-  // Saat modal terbuka, jangan jalankan shortcut non-global workspace
-  if (hasOpenModal()) return
+  const focusedEl = typeof document !== 'undefined' ? document.activeElement : null
+  const inTextInput = isTextInputFocused(focusedEl)
 
   // Reopen Closed Editor Tab: default Ctrl+Shift+T ( customizable via keybindings)
   if (isShortcut(e, 'reopenClosedTab')) {
@@ -581,10 +698,10 @@ const handleKeydown = (e: KeyboardEvent) => {
     return
   }
 
-  // New Draft / Scratchpad File: Ctrl+N / Cmd+N (Hanya saat bukan di terminal)
+  // New Draft / Scratchpad File: Ctrl+N / Cmd+N (Hanya saat bukan di terminal / input)
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'n' || e.key === 'N')) {
-    const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-    const isDirectlyInTerminal = Boolean(activeEl?.closest('.xterm') || activeEl?.closest('#terminal-grid-container'))
+    if (inTextInput) return
+    const isDirectlyInTerminal = Boolean(focusedEl?.closest('.xterm') || focusedEl?.closest('#terminal-grid-container'))
     if (!isDirectlyInTerminal) {
       e.preventDefault()
       createScratchpadFile()
@@ -596,9 +713,7 @@ const handleKeydown = (e: KeyboardEvent) => {
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'n' || e.key === 'N')) {
     e.preventDefault()
     if (isTauri.value) {
-      import('@tauri-apps/api/core').then(({ invoke }) => {
-        invoke('open_new_window', { blank: true }).catch(console.error)
-      })
+      invoke('open_new_window', { blank: true }).catch(console.error)
     } else {
       window.open(window.location.origin, '_blank')
     }
@@ -645,7 +760,7 @@ const handleKeydown = (e: KeyboardEvent) => {
       }
     } else {
       if (e.shiftKey) {
-        nextWorkstation()
+        prevTab()
       } else {
         nextTab()
       }
@@ -692,6 +807,7 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 
   if (isShortcut(e, 'searchBuffer')) {
+    if (inTextInput) return
     if (isEditorActive && isEditorVisible.value && openFiles.value.length > 0) {
       // Biarkan Monaco Editor menangani Ctrl+F untuk mencari di file aktif
       return
@@ -705,6 +821,7 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 
   if (isShortcut(e, 'closeTab')) {
+    if (inTextInput) return
     e.preventDefault()
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null
     const isDirectlyInTerminal = Boolean(activeEl?.closest('.xterm') || activeEl?.closest('#terminal-grid-container'))
@@ -803,8 +920,13 @@ const handleKeydown = (e: KeyboardEvent) => {
 watch(
   () => activeWorkstation.value?.folderPath,
   async (folder) => {
-    if (!folder || settings.value.useProjectConfig === false) return
+    const seq = ++projectConfigLoadSeq
+    if (!folder || settings.value.useProjectConfig === false) {
+      resetProjectConfig()
+      return
+    }
     await loadConfig(folder)
+    if (seq !== projectConfigLoadSeq) return
     if (envEntriesAreEmpty()) {
       await loadEnvFile(folder)
     }
@@ -815,12 +937,12 @@ onMounted(async () => {
   // Muat settings & custom presets tanpa syarat agar jendela blank tidak boot
   // dengan default lalu berisiko menimpa localStorage saat user mengubah pengaturan.
   initSettings()
+  initLayoutPrefs()
   loadCustomPresets()
 
   let isBlank = false
   if (isTauri.value) {
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       isBlank = await invoke<boolean>('is_blank_startup')
     } catch (e) {
       console.warn('Check blank startup failed:', e)
@@ -850,10 +972,13 @@ onMounted(async () => {
   // Env & config project ikut dimuat sebelum PTY pertama spawn.
   const bootFolder = activeWorkstation.value?.folderPath
   if (!isBlank && bootFolder && settings.value.useProjectConfig !== false) {
+    const seq = ++projectConfigLoadSeq
     await loadConfig(bootFolder)
-    if (envEntriesAreEmpty()) {
+    if (seq === projectConfigLoadSeq && envEntriesAreEmpty()) {
       await loadEnvFile(bootFolder)
     }
+  } else {
+    resetProjectConfig()
   }
 
   // Onboarding hanya sekali per instalasi.
@@ -865,12 +990,12 @@ onMounted(async () => {
   requestDesktopNotification()
   setupWindowStatePersistence()
   
-  // Background check for update pada startup
+  // Background check for update pada startup (jangan potong onboarding)
   if (isTauri.value) {
     fetchCurrentVersion()
     startupUpdateTimer = setTimeout(async () => {
       const hasNew = await checkForUpdates(true)
-      if (hasNew) {
+      if (hasNew && !isOnboardingOpen.value) {
         isUpdateModalOpen.value = true
       }
     }, 2500)
@@ -885,30 +1010,39 @@ onMounted(async () => {
     if (activeWorkstation.value?.folderPath) {
       refreshGitStatus()
     }
-    fetchPorts()
+    const now = Date.now()
+    if (now - lastFocusPortFetchAt >= 5000) {
+      lastFocusPortFetchAt = now
+      fetchPorts()
+    }
     reloadOpenFilesFromDisk()
   }
   window.addEventListener('focus', onWindowFocus)
 
-  // Background check CI/CD pipeline runs (setiap 45 detik jika ada git repo dan jendela tidak hidden)
+  // Background check CI/CD pipeline runs (setiap 45 detik jika repo GitHub/GitLab terdeteksi dan jendela aktif)
   if (isTauri.value) {
     startupCicdTimer = setTimeout(async () => {
-      if (activeWorkstation.value?.folderPath) {
-        await detectRepo()
-        await fetchCiRuns(undefined, true)
+      if (activeWorkstation.value?.folderPath && gitBranch.value) {
+        const detected = await detectRepo()
+        if (detected && detected.provider !== 'unknown') {
+          await fetchCiRuns(activeBranchFilter.value, true)
+        }
       }
     }, 4000)
     cicdTimer = setInterval(async () => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      if (activeWorkstation.value?.folderPath) {
-        await fetchCiRuns(undefined, true)
-      }
+      if (typeof document !== 'undefined' && (document.hidden || !document.hasFocus())) return
+      if (!activeWorkstation.value?.folderPath || !gitBranch.value) return
+      if (!repoInfo.value || repoInfo.value.provider === 'unknown') return
+      if (isActionsPollingActive.value) return
+      await fetchCiRuns(activeBranchFilter.value, true)
     }, 45000)
   }
 
   onBeforeUnload = () => {
     saveSession(false, true)
-    saveEditorSession()
+    saveEditorSession(true)
+    flushHistorySave()
+    flushSettingsSave()
     persistWindowState()
     if (windowStateTimer) { clearTimeout(windowStateTimer); windowStateTimer = null }
     if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = null }
@@ -926,7 +1060,9 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   saveSession(false, true)
-  saveEditorSession()
+  saveEditorSession(true)
+  flushHistorySave()
+  flushSettingsSave()
   if (windowStateTimer) { clearTimeout(windowStateTimer); windowStateTimer = null }
   if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = null }
   if (startupCicdTimer) { clearTimeout(startupCicdTimer); startupCicdTimer = null }
@@ -968,25 +1104,36 @@ onBeforeUnmount(() => {
         @open-presets="isPresetModalOpen = true"
         @open-palette="isCommandPaletteOpen = true"
         @open-settings="handleOpenSettingsTab"
-        @open-git-actions="isGitActionsModalOpen = true"
+        @open-git-actions="showGitActionsModal = true"
       />
       <!-- Right Content Area (Editor + Terminal Layout) -->
       <div
         id="editor-terminal-container"
+        :data-editor-position="editorPosition"
         :class="[
           'flex-1 h-full overflow-hidden flex relative',
-          splitOrientation === 'horizontal' ? 'flex-row' : 'flex-col'
+          splitOrientation === 'horizontal'
+            ? (editorPosition === 'right' ? 'flex-row-reverse' : 'flex-row')
+            : (editorPosition === 'right' ? 'flex-col-reverse' : 'flex-col')
         ]"
       >
         <!-- Code Editor Pane (v-show preserves editor state & avoids remount) -->
         <div
           v-show="isEditorVisible"
+          :data-focused="isEditorVisible && isTerminalVisible && lastFocusedPane === 'editor' ? 'true' : undefined"
           :style="{
             width: viewportMode === 'split' && splitOrientation === 'horizontal' ? `${editorSplitPercent}%` : '100%',
             height: viewportMode === 'split' && splitOrientation === 'vertical' ? `${editorSplitPercent}%` : '100%'
           }"
           class="overflow-hidden flex-shrink-0 relative transition-none"
         >
+          <div
+            v-if="isEditorVisible && isTerminalVisible"
+            :class="[
+              'pointer-events-none absolute top-0 left-0 right-0 h-[2px] z-30 transition-colors duration-150',
+              lastFocusedPane === 'editor' ? 'bg-primary' : 'bg-transparent'
+            ]"
+          />
           <CodeEditorPane />
         </div>
 
@@ -994,7 +1141,8 @@ onBeforeUnmount(() => {
         <div
           v-show="isEditorVisible && isTerminalVisible"
           :class="[
-            'bg-border hover:bg-primary flex-shrink-0 transition-colors z-20 select-none flex items-center justify-center group',
+            'flex-shrink-0 transition-colors z-20 select-none flex items-center justify-center group',
+            isDraggingSplit ? 'bg-primary/60' : 'bg-border hover:bg-primary',
             splitOrientation === 'horizontal' ? 'w-1.5 h-full cursor-col-resize' : 'h-1.5 w-full cursor-row-resize'
           ]"
           @mousedown="startSplitDrag"
@@ -1010,8 +1158,16 @@ onBeforeUnmount(() => {
         <!-- Terminal Layout Grid (v-show preserves PTY processes & avoids re-running) -->
         <div
           v-show="isTerminalVisible"
+          :data-focused="isEditorVisible && isTerminalVisible && lastFocusedPane === 'terminal' ? 'true' : undefined"
           class="flex-1 h-full overflow-hidden relative min-w-0 min-h-0"
         >
+          <div
+            v-if="isEditorVisible && isTerminalVisible"
+            :class="[
+              'pointer-events-none absolute top-0 left-0 right-0 h-[2px] z-30 transition-colors duration-150',
+              lastFocusedPane === 'terminal' ? 'bg-primary' : 'bg-transparent'
+            ]"
+          />
           <LayoutGrid
             @open-presets="isPresetModalOpen = true"
             @contextmenu="handlePaneContextMenu"
@@ -1094,7 +1250,7 @@ onBeforeUnmount(() => {
         <UiTooltip v-if="gitBranch" text="Buka Visual Git Commit Graph" side="top" class="flex-shrink-0">
           <button
             class="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#1c1d2b] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-            @click="isGitGraphModalOpen = true"
+            @click="showGitGraphModal = true"
           >
             <span class="text-[10px] bg-primary/10 text-primary border border-primary/20 px-1 py-0.2 rounded font-mono font-medium">Graph</span>
           </button>
@@ -1104,7 +1260,7 @@ onBeforeUnmount(() => {
         <UiTooltip v-if="gitBranch" text="Buka Branch Compare & Diff" side="top" class="flex-shrink-0">
           <button
             class="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#1c1d2b] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-            @click="isBranchCompareModalOpen = true"
+            @click="showBranchCompareModal = true"
           >
             <span class="text-[10px] bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 px-1 py-0.2 rounded font-mono font-medium">Compare</span>
           </button>
@@ -1115,7 +1271,7 @@ onBeforeUnmount(() => {
           <button
             class="flex items-center gap-1.5 px-2 py-0.5 rounded transition-colors cursor-pointer"
             :class="actionsRunningCount > 0 ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'hover:bg-[#1c1d2b] text-muted-foreground hover:text-foreground'"
-            @click="isGitActionsModalOpen = true"
+            @click="showGitActionsModal = true"
           >
             <span v-if="actionsRunningCount > 0" class="relative flex h-2 w-2 shrink-0">
               <span class="absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-50"></span>
@@ -1169,11 +1325,31 @@ onBeforeUnmount(() => {
         <UiTooltip v-if="isEditorVisible" :text="splitOrientation === 'horizontal' ? 'Posisi: Kiri/Kanan (Klik untuk ubah ke Atas/Bawah)' : 'Posisi: Atas/Bawah (Klik untuk ubah ke Kiri/Kanan)'" side="top" class="flex-shrink-0">
           <button
             class="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#1c1d2b] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-            @click="splitOrientation = splitOrientation === 'horizontal' ? 'vertical' : 'horizontal'"
+            @click="splitOrientation = splitOrientation === 'horizontal' ? 'vertical' : 'horizontal'; saveLayoutPrefs()"
           >
             <Rows2 v-if="splitOrientation === 'vertical'" class="w-3.5 h-3.5 text-primary" />
             <Columns2 v-else class="w-3.5 h-3.5 text-primary" />
             <span class="text-[10px] hidden sm:inline">{{ splitOrientation === 'horizontal' ? 'Horizontal' : 'Vertikal' }}</span>
+          </button>
+        </UiTooltip>
+
+        <!-- Swap Terminal / Editor Position Button -->
+        <UiTooltip
+          v-if="isEditorVisible && isTerminalVisible"
+          :text="splitOrientation === 'horizontal'
+            ? (editorPosition === 'right' ? 'Terminal di kiri, Editor di kanan (Klik untuk tukar)' : 'Editor di kiri, Terminal di kanan (Klik untuk tukar)')
+            : (editorPosition === 'right' ? 'Terminal di atas, Editor di bawah (Klik untuk tukar)' : 'Editor di bawah, Terminal di atas (Klik untuk tukar)')"
+          side="top"
+          class="flex-shrink-0"
+        >
+          <button
+            type="button"
+            aria-label="Tukar posisi terminal dan editor"
+            class="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#1c1d2b] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+            @click="swapEditorTerminal"
+          >
+            <ArrowLeftRight class="w-3.5 h-3.5 text-primary" />
+            <span class="text-[10px] hidden sm:inline">Swap</span>
           </button>
         </UiTooltip>
 
@@ -1239,30 +1415,52 @@ onBeforeUnmount(() => {
 
     <!-- Modals & Command Palette -->
     <AppGlobalDialog />
-    <QuickFilePickerModal v-model:open="isQuickPickerOpen" />
-    <GlobalSearchModal v-model:open="isGlobalSearchOpen" />
+    <QuickFilePickerModal
+      v-if="isQuickPickerOpen"
+      v-model:open="isQuickPickerOpen"
+    />
+    <GlobalSearchModal
+      v-if="isGlobalSearchOpen"
+      v-model:open="isGlobalSearchOpen"
+    />
     <ShortcutsCheatsheetModal
+      v-if="isShortcutsOpen"
       v-model:open="isShortcutsOpen"
       @open-keybindings="openSettingsToKeybindings"
     />
     <CommandPalette
       @open-presets="isPresetModalOpen = true"
       @open-settings="isSettingsModalOpen = true"
-      @open-git-actions="isGitActionsModalOpen = true"
+      @open-git-actions="showGitActionsModal = true"
     />
     <CommandHistoryPalette />
-    <PresetModal v-model:open="isPresetModalOpen" />
-    <SettingsModal v-model:open="isSettingsModalOpen" :initial-tab="settingsInitialTab" />
-    <UpdateNotificationModal v-model:open="isUpdateModalOpen" />
-    <GitBranchModal v-model:open="isBranchModalOpen" />
-    <GitGraphModal v-model:open="isGitGraphModalOpen" />
-    <BranchCompareModal v-model:open="isBranchCompareModalOpen" />
+    <PresetModal v-if="isPresetModalOpen" v-model:open="isPresetModalOpen" />
+    <SettingsModal v-if="isSettingsModalOpen" v-model:open="isSettingsModalOpen" :initial-tab="settingsInitialTab" />
+    <UpdateNotificationModal v-if="isUpdateModalOpen" v-model:open="isUpdateModalOpen" />
+    <GitBranchModal
+      v-if="showGitBranchModal"
+      v-model:open="showGitBranchModal"
+      :default-tab="gitBranchModalTab"
+    />
+    <GitGraphModal
+      v-if="showGitGraphModal"
+      v-model:open="showGitGraphModal"
+    />
+    <GitStashModal
+      v-if="showGitStashModal"
+      v-model:open="showGitStashModal"
+    />
+    <BranchCompareModal
+      v-if="showBranchCompareModal"
+      v-model:open="showBranchCompareModal"
+    />
     <GitActionsModal
-      v-model:open="isGitActionsModalOpen"
+      v-if="showGitActionsModal"
+      v-model:open="showGitActionsModal"
       @open-settings="handleOpenSettingsTab"
     />
-    <PortManagerModal v-model:open="isPortManagerModalOpen" />
-    <AiPanelModal v-model:open="isAiPanelOpen" />
-    <OnboardingModal v-model:open="isOnboardingOpen" />
+    <PortManagerModal v-if="isPortManagerModalOpen" v-model:open="isPortManagerModalOpen" />
+    <AiPanelModal v-if="isAiPanelOpen" v-model:open="isAiPanelOpen" />
+    <OnboardingModal v-if="isOnboardingOpen" v-model:open="isOnboardingOpen" />
   </div>
 </template>

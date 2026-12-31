@@ -2,17 +2,13 @@
 import {
   Folder,
   FolderOpen,
-  FileCode,
-  FileText,
-  FileJson,
-  FileSpreadsheet,
-  File,
-  Image,
   ChevronRight,
   ChevronDown,
   Terminal
 } from 'lucide-vue-next'
 import type { FileEntry } from '~/types/terminal'
+import { getFileIcon } from '~/utils/fileIcons'
+import { getParentDirPath } from '~/composables/useProjectExplorer'
 
 interface Props {
   entry: FileEntry
@@ -42,6 +38,7 @@ const {
   isFolderExpanded,
   setFolderExpanded,
   explorerRefreshVersion,
+  explorerDirtyFolders,
   filterOnlyGitChanges,
   isEntryOrChildrenChanged
 } = useProjectExplorer()
@@ -58,6 +55,8 @@ const isDragOver = ref(false)
 let loadSeq = 0
 
 const normalizeLower = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+const selfKey = computed(() => normalizeLower(props.entry.path))
+const fileIcon = computed(() => getFileIcon(props.entry.name))
 
 const loadFolderChildren = async () => {
   if (!props.entry.is_dir) return
@@ -94,10 +93,26 @@ watch(
   { immediate: true }
 )
 
-// Perbarui isi folder saat refresh dipicu tanpa menutup folder
+// Targeted folder invalidation: hanya folder yang berubah yang di-reload
+watch(
+  () => (props.entry.is_dir ? (explorerDirtyFolders.value[selfKey.value] || 0) : 0),
+  async (ver, prev) => {
+    if (!props.entry.is_dir || ver === prev) return
+    if (isExpanded.value) {
+      await loadFolderChildren()
+    } else {
+      hasLoaded.value = false
+    }
+  }
+)
+
+// Full refresh (tombol Refresh eksplisit): folder tertutup di-mark stale agar segar saat dibuka lagi
 watch(explorerRefreshVersion, async () => {
-  if (props.entry.is_dir && isExpanded.value) {
+  if (!props.entry.is_dir) return
+  if (isExpanded.value) {
     await loadFolderChildren()
+  } else {
+    hasLoaded.value = false
   }
 })
 
@@ -109,7 +124,7 @@ let dragOverTimer: ReturnType<typeof setTimeout> | null = null
 
 const isCut = computed(() => {
   if (fileClipboard.value?.mode !== 'cut' || !fileClipboard.value?.entry.path) return false
-  return normalizeLower(fileClipboard.value.entry.path) === normalizeLower(props.entry.path)
+  return normalizeLower(fileClipboard.value.entry.path) === selfKey.value
 })
 
 const handleDragStart = (e: DragEvent) => {
@@ -137,7 +152,10 @@ const handleDragOver = (e: DragEvent) => {
   }
 }
 
-const handleDragLeave = () => {
+const handleDragLeave = (e: DragEvent) => {
+  const current = e.currentTarget as HTMLElement | null
+  const related = e.relatedTarget as Node | null
+  if (current && related && current.contains(related)) return
   isDragOver.value = false
   if (dragOverTimer) {
     clearTimeout(dragOverTimer)
@@ -154,21 +172,27 @@ const handleDrop = async (e: DragEvent) => {
     dragOverTimer = null
   }
 
-  const sourcePath = e.dataTransfer?.getData('text/plain')
-  if (!sourcePath || normalizeLower(sourcePath) === normalizeLower(props.entry.path)) return
   const isDirRaw = e.dataTransfer?.getData('application/x-mytermin-isdir')
-  const sourceIsDir = isDirRaw === '1' ? true : isDirRaw === '0' ? false : undefined
+  if (isDirRaw !== '1' && isDirRaw !== '0') return
 
-  // Tentukan target directory: jika folder, target adalah folder ini; jika file, target adalah direktori induknya
+  const sourcePath = e.dataTransfer?.getData('text/plain')
+  if (!sourcePath || normalizeLower(sourcePath) === selfKey.value) return
+  const sourceIsDir = isDirRaw === '1'
+
   const targetDir = props.entry.is_dir
     ? props.entry.path
-    : props.entry.path.substring(0, Math.max(props.entry.path.lastIndexOf('\\'), props.entry.path.lastIndexOf('/')))
+    : getParentDirPath(props.entry.path)
+  if (!targetDir) return
 
+  const sourceParent = getParentDirPath(sourcePath)
   const ok = await moveEntryToFolder(sourcePath, targetDir, sourceIsDir)
   if (ok) {
-    emit('refresh-tree')
-    if (isExpanded.value) {
-      await refreshFolder()
+    const rootKey = normalizeLower(currentRoot.value)
+    if (
+      rootKey &&
+      (normalizeLower(sourceParent) === rootKey || normalizeLower(targetDir) === rootKey)
+    ) {
+      emit('refresh-tree')
     }
   }
 }
@@ -181,28 +205,26 @@ onBeforeUnmount(() => {
 })
 
 const currentGitStatus = computed(() => {
-  const root = (props.rootPath || activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
-  const entryNorm = props.entry.path.replace(/\\/g, '/')
-
+  const root = currentRoot.value.replace(/\\/g, '/').replace(/\/+$/, '')
   if (!root) return props.entry.gitStatus
 
-  const rel = entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)
-    ? entryNorm.substring(root.length + 1)
-    : props.entry.name
-
-  return gitStatusMap.value[rel] ?? gitStatusMapLower.value[rel.toLowerCase()] ?? props.entry.gitStatus
+  const entryNorm = props.entry.path.replace(/\\/g, '/')
+  if (!entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
+    return undefined
+  }
+  const rel = entryNorm.substring(root.length + 1)
+  return gitStatusMap.value[rel] ?? gitStatusMapLower.value[rel.toLowerCase()]
 })
 
 const folderHasGitChanges = computed(() => {
   if (!props.entry.is_dir) return false
-  const root = (props.rootPath || activeWorkstation.value?.folderPath || '').replace(/\\/g, '/').replace(/\/+$/, '')
-  const entryNorm = props.entry.path.replace(/\\/g, '/')
+  const root = currentRoot.value.replace(/\\/g, '/').replace(/\/+$/, '')
   if (!root) return false
-  const relLower = entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)
-    ? entryNorm.substring(root.length + 1).toLowerCase()
-    : props.entry.name.toLowerCase()
-
-  // O(1) lookup via Set yang sudah dihitung saat refreshGitStatus()
+  const entryNorm = props.entry.path.replace(/\\/g, '/')
+  if (!entryNorm.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
+    return false
+  }
+  const relLower = entryNorm.substring(root.length + 1).toLowerCase()
   return changedFoldersSet.value.has(relLower)
 })
 
@@ -213,17 +235,24 @@ const displayedChildren = computed(() => {
   return children.value.filter((child) => isEntryOrChildrenChanged(child, currentRoot.value))
 })
 
+// Hindari cascade readDirectory massal: hanya auto-expand dangkal saat perubahan sedikit
 watch(
   () => filterOnlyGitChanges.value,
   async (onlyGit) => {
-    if (onlyGit && props.entry.is_dir && folderHasGitChanges.value && !isExpanded.value) {
+    if (
+      onlyGit &&
+      props.entry.is_dir &&
+      props.depth < 2 &&
+      folderHasGitChanges.value &&
+      changedFoldersSet.value.size <= 10 &&
+      !isExpanded.value
+    ) {
       isExpanded.value = true
       if (!hasLoaded.value) {
         await loadFolderChildren()
       }
     }
-  },
-  { immediate: true }
+  }
 )
 
 const toggleExpand = async () => {
@@ -242,26 +271,16 @@ const toggleExpand = async () => {
 }
 
 const refreshFolder = async () => {
-  if (props.entry.is_dir && isExpanded.value) {
-    await loadFolderChildren()
+  if (props.entry.is_dir) {
+    if (isExpanded.value) {
+      await loadFolderChildren()
+    } else {
+      hasLoaded.value = false
+    }
   }
 }
 
 defineExpose({ refreshFolder })
-
-const getFileIcon = (filename: string) => {
-  const ext = filename.split('.').pop()?.toLowerCase() || ''
-  if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) return { icon: FileCode, color: 'text-amber-400' }
-  if (['vue', 'svelte'].includes(ext)) return { icon: FileCode, color: 'text-emerald-400' }
-  if (['rs'].includes(ext)) return { icon: FileCode, color: 'text-orange-400' }
-  if (['py'].includes(ext)) return { icon: FileCode, color: 'text-yellow-300' }
-  if (['go'].includes(ext)) return { icon: FileCode, color: 'text-cyan-400' }
-  if (['json', 'yaml', 'yml', 'toml'].includes(ext)) return { icon: FileJson, color: 'text-yellow-400' }
-  if (['md', 'txt', 'log'].includes(ext)) return { icon: FileText, color: 'text-sky-400' }
-  if (['png', 'jpg', 'jpeg', 'svg', 'ico', 'webp'].includes(ext)) return { icon: Image, color: 'text-pink-400' }
-  if (['css', 'scss', 'less'].includes(ext)) return { icon: FileSpreadsheet, color: 'text-blue-400' }
-  return { icon: File, color: 'text-muted-foreground' }
-}
 
 const getGitStatusColor = (status?: string) => {
   if (!status) return ''
@@ -298,24 +317,24 @@ const handleContextMenu = (e: MouseEvent) => {
 <template>
   <div class="select-none text-xs">
     <!-- Row Item -->
-    <UiTooltip :text="entry.path" side="right" class="contents">
-      <div
-        :class="[
-          'flex items-center gap-1.5 py-1 px-1.5 rounded-sm hover:bg-[#1e1f2b] cursor-pointer group transition-colors relative',
-          entry.is_dir ? 'text-foreground font-medium' : 'text-muted-foreground hover:text-foreground',
-          isDragOver ? 'ring-1 ring-primary bg-primary/20' : '',
-          isCut ? 'opacity-40 italic' : '',
-          getGitStatusColor(currentGitStatus)
-        ]"
-        :style="{ paddingLeft: `${depth * 14 + 6}px` }"
-        :draggable="true"
-        @dragstart="handleDragStart"
-        @dragover="handleDragOver"
-        @dragleave="handleDragLeave"
-        @drop="handleDrop"
-        @click="toggleExpand"
-        @contextmenu="handleContextMenu"
-      >
+    <div
+      :title="entry.path"
+      :class="[
+        'flex items-center gap-1.5 py-1 px-1.5 rounded-sm hover:bg-[#1e1f2b] cursor-pointer group transition-colors relative',
+        entry.is_dir ? 'text-foreground font-medium' : 'text-muted-foreground hover:text-foreground',
+        isDragOver ? 'ring-1 ring-primary bg-primary/20' : '',
+        isCut ? 'opacity-40 italic' : '',
+        getGitStatusColor(currentGitStatus)
+      ]"
+      :style="{ paddingLeft: `${depth * 14 + 6}px` }"
+      :draggable="true"
+      @dragstart="handleDragStart"
+      @dragover="handleDragOver"
+      @dragleave="handleDragLeave"
+      @drop="handleDrop"
+      @click="toggleExpand"
+      @contextmenu="handleContextMenu"
+    >
       <!-- Folder Arrow -->
       <span v-if="entry.is_dir" class="w-3.5 h-3.5 flex items-center justify-center flex-shrink-0 text-muted-foreground">
         <ChevronDown v-if="isExpanded" class="w-3 h-3" />
@@ -330,8 +349,8 @@ const handleContextMenu = (e: MouseEvent) => {
       </template>
       <template v-else>
         <component
-          :is="getFileIcon(entry.name).icon"
-          :class="['w-3.5 h-3.5 flex-shrink-0', getFileIcon(entry.name).color]"
+          :is="fileIcon.icon"
+          :class="['w-3.5 h-3.5 flex-shrink-0', fileIcon.color]"
         />
       </template>
 
@@ -341,16 +360,11 @@ const handleContextMenu = (e: MouseEvent) => {
       </span>
 
       <!-- Folder Modified Dot Indicator -->
-      <UiTooltip
+      <span
         v-if="entry.is_dir && folderHasGitChanges && !isExpanded"
-        text="Folder memiliki file yang diubah"
-        side="right"
-        class="contents"
-      >
-        <span
-          class="w-1.5 h-1.5 rounded-full bg-amber-400 flex-shrink-0"
-        />
-      </UiTooltip>
+        title="Folder memiliki file yang diubah"
+        class="w-1.5 h-1.5 rounded-full bg-amber-400 flex-shrink-0"
+      />
 
       <!-- Git Status Badge -->
       <span
@@ -366,21 +380,15 @@ const handleContextMenu = (e: MouseEvent) => {
       </span>
 
       <!-- Quick Action: Buka Terminal di Folder ini (Hover) -->
-      <UiTooltip
+      <button
         v-if="entry.is_dir"
-        text="Buka Terminal di Direktori Ini"
-        side="right"
-        class="contents"
+        title="Buka Terminal di Direktori Ini"
+        class="hidden group-hover:flex items-center justify-center p-0.5 hover:bg-primary/20 text-muted-foreground hover:text-primary rounded ml-1 transition-colors"
+        @click.stop="emit('open-terminal-here', entry.path)"
       >
-        <button
-          class="hidden group-hover:flex items-center justify-center p-0.5 hover:bg-primary/20 text-muted-foreground hover:text-primary rounded ml-1 transition-colors"
-          @click.stop="emit('open-terminal-here', entry.path)"
-        >
-          <Terminal class="w-3 h-3" />
-        </button>
-      </UiTooltip>
+        <Terminal class="w-3 h-3" />
+      </button>
     </div>
-    </UiTooltip>
 
     <!-- Children Nodes -->
     <div v-if="entry.is_dir && isExpanded">

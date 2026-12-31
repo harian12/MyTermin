@@ -2,14 +2,19 @@ export interface ConflictBlock {
   startLine: number
   midLine: number
   endLine: number
-  currentText: string
-  incomingText: string
+  currentText?: string
+  incomingText?: string
   incomingBranch: string
 }
 
-export function detectConflicts(content: string): ConflictBlock[] {
+const CONFLICT_START_RE = /^<{7}(?: |$)/
+const CONFLICT_BASE_RE = /^\|{7}(?: |$)/
+const CONFLICT_MID_RE = /^={7}$/
+const CONFLICT_END_RE = /^>{7}(?: |$)/
+
+export function detectConflicts(content: string, includeText = false): ConflictBlock[] {
   if (!content || !content.includes('<<<<<<<')) return []
-  const eol = content.includes('\r\n') ? '\r\n' : '\n'
+  const eol = includeText ? (content.includes('\r\n') ? '\r\n' : '\n') : '\n'
   const lines = content.split(/\r?\n/)
   const conflicts: ConflictBlock[] = []
 
@@ -21,30 +26,31 @@ export function detectConflicts(content: string): ConflictBlock[] {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
-    if (!inConflict && line.startsWith('<<<<<<<')) {
+    if (!inConflict && CONFLICT_START_RE.test(line)) {
       inConflict = true
       startIdx = i
       baseIdx = -1
       midIdx = -1
       incomingBranch = ''
-    } else if (inConflict && line.startsWith('|||||||') && baseIdx === -1 && midIdx === -1) {
+    } else if (inConflict && CONFLICT_BASE_RE.test(line) && baseIdx === -1 && midIdx === -1) {
       baseIdx = i
-    } else if (inConflict && line.startsWith('=======') && midIdx === -1) {
+    } else if (inConflict && CONFLICT_MID_RE.test(line) && midIdx === -1) {
       midIdx = i
-    } else if (inConflict && line.startsWith('>>>>>>>')) {
+    } else if (inConflict && CONFLICT_END_RE.test(line)) {
       if (midIdx !== -1) {
         incomingBranch = line.substring(7).trim() || 'Incoming'
-        const currentEnd = baseIdx !== -1 ? baseIdx : midIdx
-        const currentText = lines.slice(startIdx + 1, currentEnd).join(eol)
-        const incomingText = lines.slice(midIdx + 1, i).join(eol)
-        conflicts.push({
+        const block: ConflictBlock = {
           startLine: startIdx + 1,
           midLine: midIdx + 1,
           endLine: i + 1,
-          currentText,
-          incomingText,
           incomingBranch
-        })
+        }
+        if (includeText) {
+          const currentEnd = baseIdx !== -1 ? baseIdx : midIdx
+          block.currentText = lines.slice(startIdx + 1, currentEnd).join(eol)
+          block.incomingText = lines.slice(midIdx + 1, i).join(eol)
+        }
+        conflicts.push(block)
       }
       inConflict = false
       startIdx = -1
@@ -60,7 +66,7 @@ export function resolveAllConflicts(
   content: string,
   choice: 'current' | 'incoming' | 'both'
 ): string {
-  const conflicts = detectConflicts(content)
+  const conflicts = detectConflicts(content, false)
   if (conflicts.length === 0) return content
 
   const eol = content.includes('\r\n') ? '\r\n' : '\n'
@@ -73,7 +79,7 @@ export function resolveAllConflicts(
     const mid = c.midLine - 1
 
     let currentLines = lines.slice(start + 1, mid)
-    const baseLineRel = currentLines.findIndex(l => l.startsWith('|||||||'))
+    const baseLineRel = currentLines.findIndex(l => CONFLICT_BASE_RE.test(l))
     if (baseLineRel !== -1) {
       currentLines = currentLines.slice(0, baseLineRel)
     }

@@ -1,15 +1,15 @@
 {
-  "version": "0.2.31",
-  "notes": "Release v0.2.31 - Multi-Terminal & Code Editor Workspace with Auto Update Support.",
-  "pub_date": "2026-12-22T10:25:52.099Z",
+  "version": "0.2.32",
+  "notes": "Release v0.2.32 - Terminal-first vibe coding UX (focus indicator, Terminal/Split/Editor switcher, swap panels, send @path:line context, quick review diff, agent status pills), fix terminal scroll-to-top on focus switch, dan optimasi anti-freeze/memori backend Rust & frontend.",
+  "pub_date": "2026-12-31T15:49:52.093Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZWEreHE4T3lzMC9qSitUQmlaVW5ndzlkK0hxdU1YR21LWnp2OGVuRUJpYWtpZkQ0QUF3OHNuWG1LNHFtd3o1ek9nTkRXbU9IOFRXenpJU3N0ejg4bEEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTM1MTQ4CWZpbGU6TXlUZXJtaW5fMC4yLjMxX3g2NC1zZXR1cC5leGUKUXY2SVRlZm9yaXMxQWJRcVY0SXRzZFdiZzFLaFBWYmtnc0pKR0p0eHlKYnZxN20yT1A1a0lZaW1wNzV3RVBHeTUxd3hQYTJJUTA4YkozTlF3Z3JhRGc9PQo=",
-      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.31/MyTermin_0.2.31_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVlKSVc4NFVYQ3h1c29GaGJQWDhwaVMwSC9oZ3hmdTFyc1hieDhhNEVrdklTK1k5b3BCSnFLMUdXaDAydzFwL2VvN1RoUXVLSkVuTjM3VjF6aitBNUF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzMyMTkxCWZpbGU6TXlUZXJtaW5fMC4yLjMyX3g2NC1zZXR1cC5leGUKbmgzcEhoNXpqNHR2ZmlVMUJjdGx3dDNKT1Fnc1VyVHJULy9XbWJuQVhibXNFT2lMcXgvVnUyTVphL01PMmNlbFZKYjFzZ3RxakJlMHhLVG1PcXNxQnc9PQo=",
+      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.32/MyTermin_0.2.32_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZWEreHE4T3lzMC9qSitUQmlaVW5ndzlkK0hxdU1YR21LWnp2OGVuRUJpYWtpZkQ0QUF3OHNuWG1LNHFtd3o1ek9nTkRXbU9IOFRXenpJU3N0ejg4bEEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTM1MTQ4CWZpbGU6TXlUZXJtaW5fMC4yLjMxX3g2NC1zZXR1cC5leGUKUXY2SVRlZm9yaXMxQWJRcVY0SXRzZFdiZzFLaFBWYmtnc0pKR0p0eHlKYnZxN20yT1A1a0lZaW1wNzV3RVBHeTUxd3hQYTJJUTA4YkozTlF3Z3JhRGc9PQo=",
-      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.31/MyTermin_0.2.31_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVlKSVc4NFVYQ3h1c29GaGJQWDhwaVMwSC9oZ3hmdTFyc1hieDhhNEVrdklTK1k5b3BCSnFLMUdXaDAydzFwL2VvN1RoUXVLSkVuTjM3VjF6aitBNUF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzMyMTkxCWZpbGU6TXlUZXJtaW5fMC4yLjMyX3g2NC1zZXR1cC5leGUKbmgzcEhoNXpqNHR2ZmlVMUJjdGx3dDNKT1Fnc1VyVHJULy9XbWJuQVhibXNFT2lMcXgvVnUyTVphL01PMmNlbFZKYjFzZ3RxakJlMHhLVG1PcXNxQnc9PQo=",
+      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.32/MyTermin_0.2.32_x64-setup.exe"
     }
   }
 }

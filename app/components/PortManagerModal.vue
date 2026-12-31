@@ -12,6 +12,7 @@ import {
 } from 'lucide-vue-next'
 import { usePortManager } from '~/composables/usePortManager'
 import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
 
 interface Props {
   open: boolean
@@ -34,18 +35,35 @@ const {
   stopPolling
 } = usePortManager()
 
-const { showAppConfirm, showAppAlert } = useAppDialog()
+const { showAppConfirm, showAppAlert, dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
+const MODAL_ID = 'port-manager-modal'
 
 const searchQuery = ref('')
 const killingPid = ref<number | null>(null)
+
+const handleEscapeKey = (e: KeyboardEvent) => {
+  if (!props.open || e.key !== 'Escape') return
+  if (appDialog.value.isOpen || !isTopModal(MODAL_ID)) return
+  e.preventDefault()
+  emit('update:open', false)
+}
 
 watch(
   () => props.open,
   (open) => {
     if (open) {
       startPolling(3000, 'modal')
+      pushModal(MODAL_ID, () => emit('update:open', false))
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleEscapeKey)
+      }
     } else {
       stopPolling('modal')
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleEscapeKey)
+      }
     }
   },
   { immediate: true }
@@ -53,6 +71,10 @@ watch(
 
 onBeforeUnmount(() => {
   stopPolling('modal')
+  removeModal(MODAL_ID)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleEscapeKey)
+  }
 })
 
 const filteredPorts = computed(() => {

@@ -1,84 +1,117 @@
+import FormatterWorker from './formatter.worker?worker'
+
 export interface FormatResult {
   success: boolean
   formatted?: string
   error?: string
 }
 
-export async function formatCode(
-  code: string,
-  filepath: string,
-  tabWidth?: number
-): Promise<FormatResult> {
-  const ext = filepath.split('.').pop()?.toLowerCase() || ''
+const MAX_FORMAT_BYTES = 512 * 1024
+const FORMAT_TIMEOUT_MS = 15_000
 
-  let parser: string | null = null
+let workerInstance: Worker | null = null
+let workerFailed = false
+let nextRequestId = 1
+const pendingRequests = new Map<
+  number,
+  {
+    resolve: (res: FormatResult) => void
+    timer: ReturnType<typeof setTimeout>
+  }
+>()
+
+function resetWorker(reason: string) {
+  if (workerInstance) {
+    try {
+      workerInstance.terminate()
+    } catch {}
+    workerInstance = null
+  }
+  for (const [id, pending] of pendingRequests) {
+    clearTimeout(pending.timer)
+    pending.resolve({ success: false, error: reason })
+    pendingRequests.delete(id)
+  }
+}
+
+function getWorker(): Worker | null {
+  if (workerFailed || typeof window === 'undefined' || typeof Worker === 'undefined') {
+    return null
+  }
+  if (workerInstance) return workerInstance
+  try {
+    const w = new FormatterWorker()
+    w.onmessage = (event: MessageEvent<{ id: number; success: boolean; formatted?: string; error?: string }>) => {
+      const { id, success, formatted, error } = event.data
+      const pending = pendingRequests.get(id)
+      if (!pending) return
+      clearTimeout(pending.timer)
+      pendingRequests.delete(id)
+      pending.resolve({ success, formatted, error })
+    }
+    w.onerror = () => {
+      workerFailed = true
+      resetWorker('Formatter worker gagal dijalankan')
+    }
+    workerInstance = w
+    return w
+  } catch {
+    workerFailed = true
+    return null
+  }
+}
+
+function getParserFromFilepath(filepath: string): string | null {
+  const baseName = filepath.replace(/\\/g, '/').split('/').pop() || ''
+  const dotIdx = baseName.lastIndexOf('.')
+  const ext = dotIdx > 0 ? baseName.slice(dotIdx + 1).toLowerCase() : ''
+
   switch (ext) {
     case 'js':
     case 'jsx':
     case 'mjs':
     case 'cjs':
-      parser = 'babel'
-      break
+      return 'babel'
     case 'ts':
     case 'tsx':
     case 'mts':
     case 'cts':
-      parser = 'typescript'
-      break
+      return 'typescript'
     case 'json':
-      parser = 'json'
-      break
+      return 'json'
     case 'jsonc':
-      parser = 'jsonc'
-      break
+      return 'jsonc'
     case 'html':
     case 'htm':
-      parser = 'html'
-      break
+      return 'html'
     case 'vue':
-      parser = 'vue'
-      break
+      return 'vue'
     case 'css':
-      parser = 'css'
-      break
+      return 'css'
     case 'scss':
-      parser = 'scss'
-      break
+      return 'scss'
     case 'less':
-      parser = 'less'
-      break
+      return 'less'
     case 'md':
     case 'markdown':
-      parser = 'markdown'
-      break
+      return 'markdown'
     case 'yaml':
     case 'yml':
-      parser = 'yaml'
-      break
+      return 'yaml'
     default:
-      parser = null
+      return null
   }
+}
 
-  if (!parser) {
-    return { success: false, error: 'Bahasa belum didukung Prettier' }
-  }
-
-  let resolvedTabWidth = tabWidth
-  if (!resolvedTabWidth) {
-    try {
-      const { settings } = useSettingsStore()
-      resolvedTabWidth = settings.value.editorTabSize || 2
-    } catch {
-      resolvedTabWidth = 2
-    }
-  }
-
-  const endOfLine: 'crlf' | 'lf' = code.includes('\r\n') ? 'crlf' : 'lf'
-
+async function formatInMainThread(
+  code: string,
+  parser: string,
+  tabWidth: number,
+  endOfLine: 'crlf' | 'lf'
+): Promise<FormatResult> {
   try {
     const prettier = await import('prettier/standalone')
     const plugins: any[] = []
-
     if (parser === 'babel' || parser === 'json' || parser === 'jsonc') {
       const [babelMod, estreeMod] = await Promise.all([
         import('prettier/plugins/babel'),
@@ -125,7 +158,7 @@ export async function formatCode(
       plugins,
       semi: false,
       singleQuote: true,
-      tabWidth: resolvedTabWidth,
+      tabWidth,
       trailingComma: 'none',
       printWidth: 100,
       endOfLine
@@ -134,4 +167,55 @@ export async function formatCode(
   } catch (err: any) {
     return { success: false, error: err?.message || 'Gagal memformat kode' }
   }
+}
+
+export async function formatCode(
+  code: string,
+  filepath: string,
+  tabWidth?: number
+): Promise<FormatResult> {
+  if (code.length > MAX_FORMAT_BYTES) {
+    return { success: false, error: 'File terlalu besar (>512KB) untuk diformat otomatis' }
+  }
+
+  const parser = getParserFromFilepath(filepath)
+  if (!parser) {
+    return { success: false, error: 'Bahasa belum didukung Prettier' }
+  }
+
+  let resolvedTabWidth = tabWidth
+  if (!resolvedTabWidth) {
+    try {
+      const { settings } = useSettingsStore()
+      resolvedTabWidth = settings.value.editorTabSize || 2
+    } catch {
+      resolvedTabWidth = 2
+    }
+  }
+
+  const endOfLine: 'crlf' | 'lf' = code.includes('\r\n') ? 'crlf' : 'lf'
+  const worker = getWorker()
+  if (!worker) {
+    return formatInMainThread(code, parser, resolvedTabWidth, endOfLine)
+  }
+
+  return new Promise<FormatResult>((resolve) => {
+    const id = nextRequestId++
+    const timer = setTimeout(() => {
+      if (pendingRequests.has(id)) {
+        pendingRequests.delete(id)
+        resetWorker('Format timeout (>15s)')
+        resolve({ success: false, error: 'Format timeout (>15s)' })
+      }
+    }, FORMAT_TIMEOUT_MS)
+
+    pendingRequests.set(id, { resolve, timer })
+    try {
+      worker.postMessage({ id, code, parser, tabWidth: resolvedTabWidth, endOfLine })
+    } catch (err: any) {
+      clearTimeout(timer)
+      pendingRequests.delete(id)
+      resolve({ success: false, error: err?.message || 'Gagal mengirim tugas ke formatter worker' })
+    }
+  })
 }

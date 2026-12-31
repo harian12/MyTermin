@@ -2,6 +2,7 @@
 import { type HTMLAttributes, watch, onBeforeUnmount } from 'vue'
 import { cn } from '~/lib/utils'
 import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
 
 interface Props {
   open: boolean
@@ -19,16 +20,19 @@ const emit = defineEmits<{
 }>()
 
 const { dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
+const modalId = `ui-dialog-${Math.random().toString(36).slice(2, 10)}`
 
 const close = () => {
   emit('update:open', false)
 }
 
 const handleKeydown = (e: KeyboardEvent) => {
-  if (!props.open) return
+  if (!props.open || !isTopModal(modalId) || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing) return
   if (e.key === 'Escape') {
-    if (appDialog.value.isOpen) return
     e.preventDefault()
+    e.stopPropagation()
     close()
   }
 }
@@ -36,19 +40,25 @@ const handleKeydown = (e: KeyboardEvent) => {
 watch(
   () => props.open,
   (isOpen) => {
-    if (typeof window === 'undefined') return
     if (isOpen) {
-      window.addEventListener('keydown', handleKeydown)
+      pushModal(modalId, close)
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleKeydown, true)
+      }
     } else {
-      window.removeEventListener('keydown', handleKeydown)
+      removeModal(modalId)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleKeydown, true)
+      }
     }
   },
   { immediate: true }
 )
 
 onBeforeUnmount(() => {
+  removeModal(modalId)
   if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleKeydown)
+    window.removeEventListener('keydown', handleKeydown, true)
   }
 })
 </script>
@@ -59,7 +69,7 @@ onBeforeUnmount(() => {
       <!-- Backdrop -->
       <div
         class="fixed inset-0 bg-black/80 backdrop-blur-sm transition-opacity animate-in fade-in"
-        @click="close"
+        @mousedown.self="close"
       />
       <!-- Modal Content -->
       <div
@@ -67,8 +77,7 @@ onBeforeUnmount(() => {
         aria-modal="true"
         :aria-label="title"
         :class="cn(
-          'relative flex flex-col w-full max-w-lg max-h-[85vh] overflow-hidden gap-4 border border-border bg-background p-6 shadow-lg sm:rounded-lg animate-in fade-in zoom-in-95',
-          props.zIndex,
+          'relative z-10 flex flex-col w-full max-w-lg max-h-[85vh] overflow-hidden gap-4 border border-border bg-background p-6 shadow-lg sm:rounded-lg animate-in fade-in zoom-in-95',
           props.class
         )"
       >

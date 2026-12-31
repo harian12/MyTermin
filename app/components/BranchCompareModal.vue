@@ -1,26 +1,26 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
+import { ref, watch, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import {
   GitCompare,
-  GitBranch,
-  GitCommit,
   RotateCcw,
   X,
   FileCode,
-  ArrowRight,
   ArrowLeft,
   ArrowLeftRight,
-  Check,
   AlertTriangle,
   GitMerge,
   Columns2,
-  Rows2,
-  Sparkles
+  Rows2
 } from 'lucide-vue-next'
 import { useBranchCompare } from '~/composables/useBranchCompare'
+import { useGitExtras } from '~/composables/useGitExtras'
 import { useProjectExplorer } from '~/composables/useProjectExplorer'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useAppDialog } from '~/composables/useAppDialog'
+import { useModalStack } from '~/composables/useModalStack'
+import type { GitCommitDiffFile } from '~/types/terminal'
+
+const MonacoDiffEditor = defineAsyncComponent(() => import('./MonacoDiffEditor.vue'))
 
 interface Props {
   open: boolean
@@ -42,6 +42,9 @@ const {
   baseFileContent,
   compareFileContent,
   isDiffLoading,
+  isDiffBinary,
+  isDiffTruncated,
+  cancelPending,
   runCompare,
   loadFileDiff,
   mergeCompareBranch,
@@ -49,32 +52,68 @@ const {
 } = useBranchCompare()
 
 const { gitBranch, gitBranchesList, fetchBranches, refreshGitStatus } = useProjectExplorer()
+const { refreshAheadBehind } = useGitExtras()
 const { activeWorkstation, activeTerminal } = useWorkspaceStore()
-const { showAppConfirm, showAppAlert } = useAppDialog()
+const { showAppConfirm, showAppAlert, dialog: appDialog } = useAppDialog()
+const { pushModal, removeModal, isTopModal } = useModalStack()
 
+const MODAL_ID = 'branch-compare-modal'
 const activeTab = ref<'files' | 'ahead' | 'behind'>('files')
 const renderSideBySide = ref(true)
+let openSeq = 0
 
-const currentRepoPath = computed(() => {
-  return activeWorkstation.value?.folderPath || activeTerminal.value?.cwd || ''
-})
+const closeModal = () => {
+  if (isMerging.value) return
+  emit('update:open', false)
+}
+
+const handleEscapeKey = (e: KeyboardEvent) => {
+  if (!props.open || !isTopModal(MODAL_ID) || appDialog.value.isOpen) return
+  if (e.repeat || e.isComposing || e.key !== 'Escape') return
+  e.preventDefault()
+  e.stopPropagation()
+  closeModal()
+}
 
 watch(
   () => props.open,
   async (open) => {
+    const seq = ++openSeq
     if (open) {
+      pushModal(MODAL_ID, closeModal)
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleEscapeKey, true)
+      }
       await fetchBranches()
+      if (seq !== openSeq || !props.open) return
       syncBranchesWithList()
       await runCompare()
+    } else {
+      removeModal(MODAL_ID)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleEscapeKey, true)
+      }
+      cancelPending()
     }
-  }
+  },
+  { immediate: true }
 )
 
-const handleSelectFile = (filePath: string) => {
-  loadFileDiff(filePath)
+onBeforeUnmount(() => {
+  openSeq++
+  removeModal(MODAL_ID)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleEscapeKey, true)
+  }
+  cancelPending()
+})
+
+const handleSelectFile = (file: GitCommitDiffFile) => {
+  loadFileDiff(file.path, file.old_path)
 }
 
 const swapBranches = () => {
+  if (isMerging.value) return
   const temp = baseBranch.value
   baseBranch.value = compareBranch.value
   compareBranch.value = temp
@@ -82,6 +121,8 @@ const swapBranches = () => {
 }
 
 const handleMerge = async () => {
+  if (isMerging.value) return
+  const capturedRepo = activeWorkstation.value?.folderPath || activeTerminal.value?.cwd || ''
   const switchNote = gitBranch.value !== baseBranch.value
     ? `\n\nMyTermin akan berpindah dari branch "${gitBranch.value || 'HEAD'}" ke "${baseBranch.value}" terlebih dahulu sebelum melakukan merge.`
     : ''
@@ -93,9 +134,14 @@ const handleMerge = async () => {
   )
   if (!confirmed) return
 
-  const res = await mergeCompareBranch()
+  let res: { success: boolean; error?: string } = { success: false }
+  try {
+    res = await mergeCompareBranch(capturedRepo)
+  } finally {
+    await Promise.all([refreshGitStatus(), fetchBranches(), refreshAheadBehind()])
+  }
+
   if (res.success) {
-    await refreshGitStatus()
     await showAppAlert(`Berhasil merge branch "${compareBranch.value}" ke dalam "${baseBranch.value}".`, 'Merge Sukses')
   } else {
     await showAppAlert(`Gagal melakukan merge: ${res.error}`, 'Merge Error')
@@ -108,11 +154,10 @@ const handleMerge = async () => {
     <div
       v-if="open"
       class="fixed inset-0 z-[120] bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 font-sans select-none"
-      @click="emit('update:open', false)"
+      @mousedown.self="closeModal"
     >
       <div
         class="bg-[#12131a] border border-border w-full max-w-7xl h-[90vh] rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in zoom-in-95 duration-100"
-        @click.stop
       >
         <!-- Modal Header -->
         <div class="flex flex-wrap items-center justify-between px-4 py-3 border-b border-border/80 bg-[#161722] gap-3 flex-shrink-0">
@@ -127,7 +172,8 @@ const handleMerge = async () => {
               <span class="text-[10px] uppercase font-bold text-muted-foreground">Base (Tujuan):</span>
               <select
                 v-model="baseBranch"
-                class="bg-transparent text-xs font-mono text-foreground outline-none cursor-pointer"
+                :disabled="isMerging"
+                class="bg-transparent text-xs font-mono text-foreground outline-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 @change="runCompare()"
               >
                 <option v-for="b in gitBranchesList" :key="`base-${b}`" :value="b" class="bg-[#181924]">
@@ -139,7 +185,8 @@ const handleMerge = async () => {
             <!-- Swap / Flow Indicator (Compare -> Base) -->
             <UiTooltip text="Arah merge: Compare mengalir ke Base. Klik untuk tukar posisi." side="bottom" class="flex-shrink-0">
               <button
-                class="p-1.5 rounded-lg border border-border/60 hover:bg-[#1f202e] text-primary hover:text-primary transition-colors cursor-pointer flex items-center gap-1 text-[11px]"
+                :disabled="isMerging"
+                class="p-1.5 rounded-lg border border-border/60 hover:bg-[#1f202e] text-primary hover:text-primary transition-colors cursor-pointer flex items-center gap-1 text-[11px] disabled:opacity-50 disabled:cursor-not-allowed"
                 @click="swapBranches"
               >
                 <ArrowLeft class="w-3.5 h-3.5 text-primary" />
@@ -152,7 +199,8 @@ const handleMerge = async () => {
               <span class="text-[10px] uppercase font-bold text-primary">Compare (Asal):</span>
               <select
                 v-model="compareBranch"
-                class="bg-transparent text-xs font-mono text-primary font-medium outline-none cursor-pointer"
+                :disabled="isMerging"
+                class="bg-transparent text-xs font-mono text-primary font-medium outline-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 @change="runCompare()"
               >
                 <option v-for="b in gitBranchesList" :key="`cmp-${b}`" :value="b" class="bg-[#181924]">
@@ -164,7 +212,8 @@ const handleMerge = async () => {
             <!-- Reload Compare -->
             <UiTooltip text="Refresh Komparasi" side="bottom">
               <button
-                class="p-1.5 rounded-lg border border-border/80 hover:bg-[#1f202e] text-muted-foreground hover:text-foreground transition-colors cursor-pointer ml-1"
+                :disabled="isMerging"
+                class="p-1.5 rounded-lg border border-border/80 hover:bg-[#1f202e] text-muted-foreground hover:text-foreground transition-colors cursor-pointer ml-1 disabled:opacity-50 disabled:cursor-not-allowed"
                 @click="runCompare()"
               >
                 <RotateCcw :class="['w-4 h-4', isLoading ? 'animate-spin text-primary' : '']" />
@@ -210,12 +259,22 @@ const handleMerge = async () => {
 
             <!-- Close Button -->
             <button
-              class="p-1.5 rounded-lg border border-border/80 hover:bg-destructive/20 hover:text-destructive text-muted-foreground transition-colors cursor-pointer ml-2"
-              @click="emit('update:open', false)"
+              :disabled="isMerging"
+              class="p-1.5 rounded-lg border border-border/80 hover:bg-destructive/20 hover:text-destructive text-muted-foreground transition-colors cursor-pointer ml-2 disabled:opacity-40 disabled:cursor-not-allowed"
+              @click="closeModal"
             >
               <X class="w-4 h-4" />
             </button>
           </div>
+        </div>
+
+        <!-- Error Banner -->
+        <div
+          v-if="errorMsg"
+          class="flex items-center gap-2 px-4 py-2 bg-rose-500/15 border-b border-rose-500/30 text-rose-300 text-xs flex-shrink-0"
+        >
+          <AlertTriangle class="w-4 h-4 text-rose-400 shrink-0" />
+          <span class="truncate">{{ errorMsg }}</span>
         </div>
 
         <!-- Main Workspace -->
@@ -277,7 +336,7 @@ const handleMerge = async () => {
                       ? 'bg-primary/20 text-foreground border border-primary/40 font-medium'
                       : 'hover:bg-[#181924] text-muted-foreground hover:text-foreground border border-transparent'
                   ]"
-                  @click="handleSelectFile(file.path)"
+                  @click="handleSelectFile(file)"
                 >
                   <div class="flex items-center gap-2 min-w-0 flex-1 pr-2">
                     <span
@@ -288,7 +347,9 @@ const handleMerge = async () => {
                         file.status === 'renamed' ? 'bg-amber-400' : 'bg-blue-400'
                       ]"
                     />
-                    <span class="truncate text-[11px]">{{ file.path }}</span>
+                    <span class="truncate text-[11px]" :title="file.old_path ? `${file.old_path} -> ${file.path}` : file.path">
+                      {{ file.old_path ? `${file.old_path} → ` : '' }}{{ file.path }}
+                    </span>
                   </div>
 
                   <div class="flex items-center gap-1 font-mono text-[10px] flex-shrink-0">
@@ -304,6 +365,13 @@ const handleMerge = async () => {
 
               <!-- Tab 2: Ahead Commits List -->
               <template v-else-if="activeTab === 'ahead'">
+                <div
+                  v-if="compareData && compareData.ahead_count > compareData.ahead_commits.length"
+                  class="px-2 py-1.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px]"
+                >
+                  Menampilkan {{ compareData.ahead_commits.length }} dari {{ compareData.ahead_count }} commit ahead.
+                </div>
+
                 <div
                   v-for="c in compareData?.ahead_commits || []"
                   :key="c.hash"
@@ -324,6 +392,13 @@ const handleMerge = async () => {
 
               <!-- Tab 3: Behind Commits List -->
               <template v-else-if="activeTab === 'behind'">
+                <div
+                  v-if="compareData && compareData.behind_count > compareData.behind_commits.length"
+                  class="px-2 py-1.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px]"
+                >
+                  Menampilkan {{ compareData.behind_commits.length }} dari {{ compareData.behind_count }} commit behind.
+                </div>
+
                 <div
                   v-for="c in compareData?.behind_commits || []"
                   :key="c.hash"
@@ -347,16 +422,22 @@ const handleMerge = async () => {
           <!-- Right Pane: Monaco Diff Editor -->
           <div class="flex-1 flex flex-col overflow-hidden min-h-0 bg-[#0e0f16]">
             <!-- Diff Editor Header Bar -->
-            <div class="flex items-center justify-between px-4 py-2 border-b border-border/60 bg-[#14151f] flex-shrink-0">
-              <div class="flex items-center gap-2 truncate">
+            <div class="flex items-center justify-between px-4 py-2 border-b border-border/60 bg-[#14151f] flex-shrink-0 gap-2">
+              <div class="flex items-center gap-2 truncate min-w-0">
                 <FileCode class="w-4 h-4 text-primary flex-shrink-0" />
                 <span class="font-mono text-xs font-semibold text-foreground truncate">
                   {{ activeDiffFile || 'Pilih file di sebelah kiri untuk melihat komparasi diff' }}
                 </span>
+                <span
+                  v-if="isDiffTruncated && !isDiffBinary"
+                  class="px-1.5 py-0.5 text-[10px] rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 flex-shrink-0"
+                >
+                  File besar, ditampilkan sebagian
+                </span>
               </div>
 
               <!-- Side by Side / Inline Toggle -->
-              <div v-if="activeDiffFile" class="flex items-center gap-1">
+              <div v-if="activeDiffFile" class="flex items-center gap-1 flex-shrink-0">
                 <UiTooltip
                   :text="renderSideBySide ? 'Mode: Bersebelahan (Side by Side)' : 'Mode: Sejajar (Inline)'"
                   side="bottom"
@@ -375,13 +456,9 @@ const handleMerge = async () => {
 
             <!-- Diff Content View -->
             <div class="flex-1 overflow-hidden relative min-h-0">
-              <div v-if="isDiffLoading" class="flex flex-col items-center justify-center h-full text-muted-foreground gap-2">
-                <RotateCcw class="w-6 h-6 animate-spin text-primary" />
-                <span class="text-xs">Memuat konten file diff...</span>
-              </div>
-
               <MonacoDiffEditor
-                v-else-if="activeDiffFile"
+                v-if="activeDiffFile"
+                v-show="!isDiffBinary"
                 :original-value="baseFileContent"
                 :modified-value="compareFileContent"
                 :filename="activeDiffFile"
@@ -390,7 +467,17 @@ const handleMerge = async () => {
                 class="w-full h-full"
               />
 
-              <div v-else class="flex flex-col items-center justify-center h-full text-muted-foreground gap-2 p-6 text-center">
+              <div v-if="isDiffLoading" class="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0e0f16]/85 backdrop-blur-xs text-muted-foreground gap-2">
+                <RotateCcw class="w-6 h-6 animate-spin text-primary" />
+                <span class="text-xs">Memuat konten file diff...</span>
+              </div>
+
+              <div v-else-if="isDiffBinary" class="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0e0f16] text-muted-foreground gap-2 p-6 text-center">
+                <AlertTriangle class="w-8 h-8 text-amber-400" />
+                <p class="text-xs">File binary tidak dapat ditampilkan sebagai diff teks.</p>
+              </div>
+
+              <div v-else-if="!activeDiffFile" class="flex flex-col items-center justify-center h-full text-muted-foreground gap-2 p-6 text-center">
                 <GitCompare class="w-10 h-10 opacity-30" />
                 <p class="text-xs max-w-sm">
                   Pilih salah satu file dari daftar di sebelah kiri untuk meninjau perbedaan kode antar branch secara langsung.

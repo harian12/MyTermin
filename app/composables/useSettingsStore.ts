@@ -237,11 +237,148 @@ export const playCompletionChime = () => {
 const isPlainObject = (v: unknown): v is Record<string, any> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 
+let settingsInitialized = false
+let saveSettingsTimer: ReturnType<typeof setTimeout> | null = null
+let latestSettingsRef: { value: TerminalSettings } | null = null
+let settingsDirty = false
+
+const generateSettingsId = (prefix: string) =>
+  `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+const VALID_CURSOR_STYLES = new Set(['block', 'underline', 'bar'])
+const VALID_AUTO_SAVE = new Set(['off', 'afterDelay', 'onFocusChange'])
+const VALID_WHITESPACE = new Set(['none', 'boundary', 'selection', 'all'])
+const VALID_RULE_KINDS = new Set(['keyword', 'regex', 'exit-code', 'terminal-name', 'duration'])
+
+const sanitizeLoadedSettings = (parsed: Record<string, any>): Partial<TerminalSettings> => {
+  const out: Partial<TerminalSettings> = { ...parsed }
+
+  const clampOrDrop = (field: keyof TerminalSettings, min: number, max: number) => {
+    const val = parsed[field]
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      ;(out as any)[field] = Math.max(min, Math.min(max, val))
+    } else {
+      delete (out as any)[field]
+    }
+  }
+
+  clampOrDrop('fontSize', 8, 32)
+  clampOrDrop('editorFontSize', 10, 24)
+  clampOrDrop('editorTabSize', 1, 8)
+  clampOrDrop('scrollback', 1000, 50000)
+  clampOrDrop('editorAutoSaveDelay', 500, 5000)
+  clampOrDrop('opacity', 0.1, 1)
+
+  if (!VALID_CURSOR_STYLES.has(parsed.cursorStyle)) delete out.cursorStyle
+  if (!VALID_AUTO_SAVE.has(parsed.editorAutoSave)) delete out.editorAutoSave
+  if (!VALID_WHITESPACE.has(parsed.editorRenderWhitespace)) delete out.editorRenderWhitespace
+
+  const boolFields: (keyof TerminalSettings)[] = [
+    'fontLigatures', 'cursorBlink', 'enableWebgl', 'enableNotifications',
+    'autoRestoreSession', 'shellIntegration', 'useProjectConfig', 'firstRunDone',
+    'copyOnSelect', 'editorMinimap', 'editorRenderIndentGuides',
+    'restoreProjectEditorSession', 'closeToTray', 'audioBell'
+  ]
+  for (const field of boolFields) {
+    if (parsed[field] !== undefined && typeof parsed[field] !== 'boolean') {
+      delete (out as any)[field]
+    }
+  }
+
+  const strFields: (keyof TerminalSettings)[] = [
+    'fontFamily', 'theme', 'defaultShell', 'aiTool', 'aiCommand', 'githubToken', 'gitlabToken'
+  ]
+  for (const field of strFields) {
+    if (parsed[field] !== undefined && typeof parsed[field] !== 'string') {
+      delete (out as any)[field]
+    }
+  }
+
+  if (parsed.startupPresetIds !== undefined) {
+    out.startupPresetIds = Array.isArray(parsed.startupPresetIds)
+      ? parsed.startupPresetIds.filter((id): id is string => typeof id === 'string')
+      : []
+  }
+
+  if (parsed.customTheme !== undefined && parsed.customTheme !== null) {
+    if (!isPlainObject(parsed.customTheme) || !isPlainObject(parsed.customTheme.theme)) {
+      delete out.customTheme
+    }
+  }
+
+  if (parsed.keybindings !== undefined) {
+    if (isPlainObject(parsed.keybindings)) {
+      const cleanKb: Record<string, string> = {}
+      for (const [k, v] of Object.entries(parsed.keybindings)) {
+        if (typeof v === 'string') cleanKb[k] = v
+      }
+      out.keybindings = { ...DEFAULT_KEYBINDINGS, ...cleanKb }
+    } else {
+      delete out.keybindings
+    }
+  }
+
+  if (parsed.notificationRules !== undefined) {
+    if (Array.isArray(parsed.notificationRules)) {
+      out.notificationRules = parsed.notificationRules.filter((r: any) =>
+        isPlainObject(r) &&
+        typeof r.id === 'string' &&
+        typeof r.label === 'string' &&
+        VALID_RULE_KINDS.has(r.kind) &&
+        typeof r.pattern === 'string' &&
+        typeof r.enabled === 'boolean' &&
+        typeof r.notifyOnSuccess === 'boolean' &&
+        typeof r.cooldownSec === 'number' && Number.isFinite(r.cooldownSec)
+      )
+    } else {
+      delete out.notificationRules
+    }
+  }
+
+  // Preserve explicit empty array quickCommands: []
+  if (parsed.quickCommands !== undefined) {
+    if (Array.isArray(parsed.quickCommands)) {
+      out.quickCommands = parsed.quickCommands.filter((q: any) =>
+        isPlainObject(q) &&
+        typeof q.id === 'string' &&
+        typeof q.label === 'string' &&
+        typeof q.command === 'string'
+      )
+    } else {
+      delete out.quickCommands
+    }
+  }
+
+  return out
+}
+
+const doSaveSettings = () => {
+  if (typeof window === 'undefined' || !latestSettingsRef) return
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(latestSettingsRef.value))
+    settingsDirty = false
+  } catch (e) {
+    console.error('Failed to save settings:', e)
+  }
+}
+
+export const flushSettingsSave = () => {
+  if (saveSettingsTimer) {
+    clearTimeout(saveSettingsTimer)
+    saveSettingsTimer = null
+  }
+  if (settingsDirty) {
+    doSaveSettings()
+  }
+}
+
 export const useSettingsStore = () => {
   const settings = useState<TerminalSettings>('terminal-settings', () => defaultSettings)
+  latestSettingsRef = settings
 
-  const initSettings = () => {
-    if (typeof window === 'undefined') return
+  const initSettings = (force = false) => {
+    if (typeof window === 'undefined' || (settingsInitialized && !force)) return
+    settingsInitialized = true
     try {
       const raw = localStorage.getItem(SETTINGS_KEY)
       if (raw) {
@@ -249,17 +386,7 @@ export const useSettingsStore = () => {
         if (!isPlainObject(parsed)) return
         settings.value = {
           ...defaultSettings,
-          ...parsed,
-          keybindings: {
-            ...DEFAULT_KEYBINDINGS,
-            ...(isPlainObject(parsed.keybindings) ? parsed.keybindings : {})
-          },
-          notificationRules: Array.isArray(parsed.notificationRules)
-            ? parsed.notificationRules
-            : DEFAULT_NOTIFICATION_RULES,
-          quickCommands: Array.isArray(parsed.quickCommands) && parsed.quickCommands.length > 0
-            ? parsed.quickCommands
-            : DEFAULT_QUICK_COMMANDS
+          ...sanitizeLoadedSettings(parsed)
         }
       }
     } catch (e) {
@@ -274,20 +401,21 @@ export const useSettingsStore = () => {
 
   const updateSettings = (newSettings: Partial<TerminalSettings>) => {
     settings.value = { ...settings.value, ...newSettings }
+    latestSettingsRef = settings
+    settingsDirty = true
     if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings.value))
-      } catch (e) {
-        console.error('Failed to save settings:', e)
-      }
+      if (saveSettingsTimer) clearTimeout(saveSettingsTimer)
+      saveSettingsTimer = setTimeout(() => {
+        saveSettingsTimer = null
+        if (settingsDirty) doSaveSettings()
+      }, 250)
     }
   }
 
-
   const addQuickCommand = (label: string, command: string) => {
-    const list = settings.value.quickCommands || DEFAULT_QUICK_COMMANDS
+    const list = settings.value.quickCommands ?? DEFAULT_QUICK_COMMANDS
     const newItem: QuickCommand = {
-      id: Date.now().toString(),
+      id: generateSettingsId('cmd'),
       label: label.trim(),
       command: command.trim()
     }
@@ -295,7 +423,7 @@ export const useSettingsStore = () => {
   }
 
   const removeQuickCommand = (id: string) => {
-    const list = settings.value.quickCommands || DEFAULT_QUICK_COMMANDS
+    const list = settings.value.quickCommands ?? DEFAULT_QUICK_COMMANDS
     updateSettings({ quickCommands: list.filter(item => item.id !== id) })
   }
 
@@ -309,7 +437,7 @@ export const useSettingsStore = () => {
       notificationRules: [
         ...list,
         {
-          id: `rule-${Date.now()}`,
+          id: generateSettingsId('rule'),
           label: 'Rule Baru',
           kind: 'keyword',
           pattern: '',
@@ -334,9 +462,9 @@ export const useSettingsStore = () => {
     updateSettings({ notificationRules: list.filter(r => r.id !== id) })
   }
 
-  // Aksi yang memakai binding sama persis — ditampilkan sebagai peringatan di Pengaturan.
+  // Aksi yang memakai binding sama persis (termasuk default) — ditampilkan sebagai peringatan di Pengaturan.
   const findKeybindingConflicts = computed<Record<string, string[]>>(() => {
-    const kb = settings.value.keybindings || {}
+    const kb = { ...DEFAULT_KEYBINDINGS, ...(settings.value.keybindings || {}) }
     const map: Record<string, string[]> = {}
     for (const [action, combo] of Object.entries(kb)) {
       if (!combo) continue
@@ -366,19 +494,31 @@ export const useSettingsStore = () => {
     if (!isPlainObject(parsed)) {
       throw new Error('Format JSON pengaturan tidak valid: harus berupa objek.')
     }
+    const sanitized = sanitizeLoadedSettings(parsed)
+    const preservedGithubToken =
+      typeof parsed.githubToken === 'string' && parsed.githubToken.trim()
+        ? parsed.githubToken
+        : settings.value.githubToken
+    const preservedGitlabToken =
+      typeof parsed.gitlabToken === 'string' && parsed.gitlabToken.trim()
+        ? parsed.gitlabToken
+        : settings.value.gitlabToken
     updateSettings({
-      ...parsed,
-      keybindings: {
-        ...DEFAULT_KEYBINDINGS,
-        ...(isPlainObject(parsed.keybindings) ? parsed.keybindings : {})
-      }
+      ...sanitized,
+      githubToken: preservedGithubToken,
+      gitlabToken: preservedGitlabToken,
+      keybindings: isPlainObject(sanitized.keybindings)
+        ? { ...DEFAULT_KEYBINDINGS, ...sanitized.keybindings }
+        : { ...DEFAULT_KEYBINDINGS, ...(settings.value.keybindings || {}) }
     })
+    flushSettingsSave()
   }
 
   return {
     settings,
     initSettings,
     updateSettings,
+    flushSettingsSave,
     addQuickCommand,
     removeQuickCommand,
     resetQuickCommands,

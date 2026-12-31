@@ -1,4 +1,5 @@
-import { disposeMonacoModel, updateMonacoModelContent } from '~/utils/monacoModelManager'
+import { invoke } from '@tauri-apps/api/core'
+import { disposeMonacoModel, unmarkPeekedModel, updateMonacoModelContent } from '~/utils/monacoModelManager'
 import { enqueueWorkspaceConfigUpdate } from '~/composables/useProjectExplorer'
 
 export interface OpenFileItem {
@@ -12,6 +13,7 @@ export interface OpenFileItem {
   diffOriginalContent?: string
   diffRelPath?: string
   isScratchpad?: boolean
+  needsLoad?: boolean
 }
 
 export type ViewportMode = 'split' | 'editor-full' | 'terminal-full'
@@ -28,14 +30,18 @@ export interface WorkstationEditorState {
 const EDITOR_SESSION_KEY = 'mytermin_editor_session_v2'
 
 let saveSessionTimer: ReturnType<typeof setTimeout> | null = null
-let saveProjectEditorSessionTimer: ReturnType<typeof setTimeout> | null = null
+const saveProjectEditorSessionTimers = new Map<string, ReturnType<typeof setTimeout>>()
 let notificationTimer: ReturnType<typeof setTimeout> | null = null
 let scratchpadCounter = 1
 let lastReloadTime = 0
 const autoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const fileSaveSeq = new Map<string, number>()
+const inFlightOpenFiles = new Map<string, Promise<boolean>>()
+const inFlightLazyLoads = new Map<string, Promise<boolean>>()
 let blameTimer: ReturnType<typeof setTimeout> | null = null
 let blameRequestSeq = 0
 let isBlameWatcherRegistered = false
+let isWsLoadWatcherRegistered = false
 
 const normalizeWinPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '')
 const normalizeWinPathLower = (p: string): string => normalizeWinPath(p).toLowerCase()
@@ -50,8 +56,52 @@ const isSameOrSubpath = (target: string, prefix: string): boolean => {
   return normT === normP || normT.startsWith(`${normP}/`)
 }
 
+const clearFileTimers = (fileId: string) => {
+  const pending = autoSaveTimers.get(fileId)
+  if (pending) {
+    clearTimeout(pending)
+    autoSaveTimers.delete(fileId)
+  }
+  fileSaveSeq.delete(fileId)
+}
+
+const LAYOUT_PREFS_STORAGE_KEY = 'mytermin_layout_prefs_v1'
+let layoutPrefsInitialized = false
+
+const normalizePrefixForRel = (p: string) =>
+  p.replace(/\\/g, '/').replace(/\/+$/, '')
+
+const formatAgentContextRef = (
+  filePath: string,
+  projectRoot: string,
+  selection?: { startLine: number; endLine: number }
+): string => {
+  const normFile = filePath.replace(/\\/g, '/')
+  const normRoot = normalizePrefixForRel(projectRoot || '')
+  let displayPath = normFile
+  if (normRoot) {
+    const lowerFile = normFile.toLowerCase()
+    const lowerRoot = normRoot.toLowerCase()
+    if (lowerFile === lowerRoot) {
+      displayPath = normFile.split('/').pop() || normFile
+    } else if (lowerFile.startsWith(`${lowerRoot}/`)) {
+      displayPath = normFile.slice(normRoot.length + 1)
+    }
+  }
+  const hasSpaces = /\s/.test(displayPath)
+  const quoted = hasSpaces ? `"${displayPath}"` : displayPath
+  if (selection && selection.startLine > 0) {
+    const start = Math.min(selection.startLine, selection.endLine)
+    const end = Math.max(selection.startLine, selection.endLine)
+    if (end > start) return `@${quoted}:${start}-${end} `
+    return `@${quoted}:${start} `
+  }
+  return `@${quoted} `
+}
+
 export const useEditorStore = () => {
-  const { activeWorkstationId, activeWorkstation } = useWorkspaceStore()
+  const { workstations, activeWorkstationId, activeWorkstation, activeTerminalId } = useWorkspaceStore()
+  const { settings, updateSettings } = useSettingsStore()
   const workstationEditors = useState<Record<string, WorkstationEditorState>>(
     'editor-workstations-map',
     () => ({})
@@ -59,16 +109,124 @@ export const useEditorStore = () => {
 
   const viewportMode = useState<ViewportMode>('workspace-viewport-mode', () => 'split')
   const splitOrientation = useState<'horizontal' | 'vertical'>('workspace-split-orientation', () => 'horizontal')
-  const isAutoSave = useState<boolean>('editor-auto-save-mode', () => false)
+  const editorPosition = useState<'left' | 'right'>('workspace-editor-position', () => 'right')
+  const editorSplitPercent = useState<number>('workspace-editor-split-percent', () => 38)
   const isWordWrap = useState<boolean>('editor-word-wrap-mode', () => true)
-  const lastFocusedPane = useState<'editor' | 'terminal'>('app-last-focused-pane', () => 'editor')
+  const lastFocusedPane = useState<'editor' | 'terminal'>('app-last-focused-pane', () => 'terminal')
   const editorNotification = useState<string | null>('editor-notification', () => null)
   const unsavedConfirmFile = useState<OpenFileItem | null>('editor-unsaved-confirm-file', () => null)
   const targetNavigatePosition = useState<{ line: number; col: number; filePath?: string; timestamp: number } | null>(
     'editor-navigate-pos',
     () => null
   )
-  const { isTauri } = useTauriPty()
+  const { isTauri, writePty } = useTauriPty()
+
+  const saveLayoutPrefs = () => {
+    if (typeof window === 'undefined') return
+    try {
+      localStorage.setItem(LAYOUT_PREFS_STORAGE_KEY, JSON.stringify({
+        editorPosition: editorPosition.value,
+        editorSplitPercent: editorSplitPercent.value,
+        splitOrientation: splitOrientation.value
+      }))
+    } catch {
+      // Silent
+    }
+  }
+
+  const initLayoutPrefs = () => {
+    if (typeof window === 'undefined' || layoutPrefsInitialized) return
+    layoutPrefsInitialized = true
+    try {
+      const raw = localStorage.getItem(LAYOUT_PREFS_STORAGE_KEY)
+      if (!raw) return
+      const parsed = JSON.parse(raw)
+      if (parsed.editorPosition === 'left' || parsed.editorPosition === 'right') {
+        editorPosition.value = parsed.editorPosition
+      }
+      if (typeof parsed.editorSplitPercent === 'number' && Number.isFinite(parsed.editorSplitPercent)) {
+        editorSplitPercent.value = Math.min(Math.max(Math.round(parsed.editorSplitPercent), 15), 85)
+      }
+      if (parsed.splitOrientation === 'horizontal' || parsed.splitOrientation === 'vertical') {
+        splitOrientation.value = parsed.splitOrientation
+      }
+    } catch {
+      // Silent
+    }
+  }
+
+  const swapEditorTerminal = () => {
+    editorPosition.value = editorPosition.value === 'left' ? 'right' : 'left'
+    saveLayoutPrefs()
+  }
+
+  const sendContextToActiveTerminal = async (
+    filePath: string,
+    selection?: { startLine: number; endLine: number }
+  ): Promise<boolean> => {
+    if (!filePath || /^scratchpad:\/\//i.test(filePath)) {
+      showNotification('File draf belum memiliki path di disk', 2000)
+      return false
+    }
+    const termId = activeTerminalId.value
+    if (!termId) {
+      showNotification('Tidak ada terminal aktif', 2000)
+      return false
+    }
+    const refText = formatAgentContextRef(filePath, activeWorkstation.value?.folderPath || '', selection)
+    if (viewportMode.value === 'editor-full') {
+      viewportMode.value = 'split'
+    }
+    lastFocusedPane.value = 'terminal'
+    await writePty(termId, refText)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(`terminal-action-${termId}`, { detail: 'focus' }))
+    }
+    showNotification(`Dikirim ke terminal: ${refText.trim()}`, 1800)
+    return true
+  }
+
+  // Unified with settings.value.editorAutoSave so toolbar toggle switches 'off' <-> 'afterDelay'
+  const isAutoSave = computed<boolean>({
+    get: () => Boolean(settings.value.editorAutoSave && settings.value.editorAutoSave !== 'off'),
+    set: (val: boolean) => {
+      updateSettings({ editorAutoSave: val ? 'afterDelay' : 'off' })
+      if (!val) {
+        for (const t of autoSaveTimers.values()) {
+          clearTimeout(t)
+        }
+        autoSaveTimers.clear()
+      }
+    }
+  })
+
+  const ensureWorkstationState = (wsId: string): WorkstationEditorState => {
+    if (!workstationEditors.value[wsId]) {
+      workstationEditors.value[wsId] = {
+        openFiles: [],
+        activeFileId: null,
+        secondaryFileId: null,
+        isEditorPaneSplit: false,
+        splitRatio: 50,
+        closedTabsHistory: []
+      }
+    }
+    return workstationEditors.value[wsId]!
+  }
+
+  const getWorkstationRoot = (wsId: string): string => {
+    return workstations.value.find(w => w.id === wsId)?.folderPath || ''
+  }
+
+  const isPathDirtyInAnyWorkstation = (filePath: string): boolean => {
+    if (!filePath) return false
+    for (const state of Object.values(workstationEditors.value)) {
+      if (state?.openFiles?.some(f => !f.isDiff && f.isDirty && pathsEqual(f.path, filePath))) {
+        return true
+      }
+    }
+    return false
+  }
 
   const showNotification = (message: string, durationMs = 2200) => {
     editorNotification.value = message
@@ -82,21 +240,79 @@ export const useEditorStore = () => {
     }, durationMs)
   }
 
+  const disposeModelsIfUnused = (paths: string[]) => {
+    const uniquePaths = Array.from(new Set(paths.filter(Boolean)))
+    if (uniquePaths.length === 0) return
+    setTimeout(() => {
+      for (const path of uniquePaths) {
+        let stillOpen = false
+        for (const wsId of Object.keys(workstationEditors.value)) {
+          const ws = workstationEditors.value[wsId]
+          if (ws?.openFiles?.some(f => pathsEqual(f.path, path))) {
+            stillOpen = true
+            break
+          }
+        }
+        if (!stillOpen) {
+          disposeMonacoModel(path)
+        }
+      }
+    }, 50)
+  }
+
+  const ensureFileLoaded = async (file: OpenFileItem, wsId?: string): Promise<boolean> => {
+    if (!file.needsLoad) return true
+    const key = `${wsId || activeWorkstationId.value || 'ws-default'}|${file.id}`
+    const existing = inFlightLazyLoads.get(key)
+    if (existing) return existing
+
+    const task = (async (): Promise<boolean> => {
+      const filename = file.name || file.path.split(/[\\/]/).pop() || file.path
+      if (!isTauri.value) {
+        file.content = `// Restored file: ${filename}\n`
+        file.originalContent = file.content
+        file.isDirty = false
+        file.needsLoad = false
+        return true
+      }
+      try {
+        const content = await invoke<string>('read_file_content', { path: file.path })
+        if (!file.isDirty) {
+          file.content = content
+          file.originalContent = content
+          file.isDirty = false
+          file.needsLoad = false
+          unmarkPeekedModel(file.path)
+          updateMonacoModelContent(file.path, content)
+        } else {
+          file.needsLoad = false
+        }
+        return true
+      } catch (e: any) {
+        showNotification(`Gagal memuat file ${filename}: ${e?.message || e}`, 2500)
+        return false
+      }
+    })().finally(() => {
+      inFlightLazyLoads.delete(key)
+    })
+
+    inFlightLazyLoads.set(key, task)
+    return task
+  }
+
   // Simpan state berkas editor ke .mytermin/workspace.json pada folder project (serialized queue)
-  const saveProjectEditorSession = async (rootPath?: string) => {
-    const root = rootPath || activeWorkstation.value?.folderPath
+  const saveProjectEditorSession = async (rootPath?: string, targetWsId?: string) => {
+    const wsId = targetWsId || activeWorkstationId.value || 'ws-default'
+    const root = rootPath || getWorkstationRoot(wsId) || activeWorkstation.value?.folderPath
     if (!root || !isTauri.value || typeof window === 'undefined') return
-    const { settings } = useSettingsStore()
     if (settings.value.restoreProjectEditorSession === false) return
 
-    const wsId = activeWorkstationId.value || 'ws-default'
     const state = workstationEditors.value[wsId]
     if (!state) return
 
     const normRoot = normalizeWinPath(root)
     const normRootLower = normRoot.toLowerCase()
 
-    // Filter berkas reguler (kecualikan diff & scratchpad)
     const filesToSave = state.openFiles
       .filter((f) => !f.isDiff && !f.isScratchpad && f.path)
       .map((f) => {
@@ -137,16 +353,14 @@ export const useEditorStore = () => {
 
   // Pulihkan state berkas editor dari .mytermin/workspace.json
   const restoreProjectEditorSession = async (rootPath?: string, targetWsId?: string): Promise<boolean> => {
-    const root = rootPath || activeWorkstation.value?.folderPath
+    const wsId = targetWsId || activeWorkstationId.value || 'ws-default'
+    const root = rootPath || getWorkstationRoot(wsId) || activeWorkstation.value?.folderPath
     if (!root || !isTauri.value) return false
-    const { settings } = useSettingsStore()
     if (settings.value.restoreProjectEditorSession === false) return false
 
-    const wsId = targetWsId || activeWorkstationId.value || 'ws-default'
-
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const configPath = `${root.replace(/[\\/]+$/, '')}\\.mytermin\\workspace.json`
+      const sep = root.includes('\\') ? '\\' : '/'
+      const configPath = `${root.replace(/[\\/]+$/, '')}${sep}.mytermin${sep}workspace.json`
       const raw = await invoke<string>('read_file_content', { path: configPath })
       const parsed = JSON.parse(raw)
       const editorData = parsed?.editor
@@ -154,7 +368,6 @@ export const useEditorStore = () => {
         return false
       }
 
-      const sep = root.includes('\\') ? '\\' : '/'
       const candidates = (editorData.openFiles as string[]).filter(Boolean)
       const loaded = await Promise.all(
         candidates.map(async (relOrAbs): Promise<OpenFileItem | null> => {
@@ -164,8 +377,9 @@ export const useEditorStore = () => {
           const filename = fullPath.split(/[\\/]/).pop() || fullPath
           try {
             const content = await invoke<string>('read_file_content', { path: fullPath })
+            unmarkPeekedModel(fullPath)
             return {
-              id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+              id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               name: filename,
               path: fullPath,
               content,
@@ -178,7 +392,6 @@ export const useEditorStore = () => {
         })
       )
       const restoredFiles = loaded.filter((item): item is OpenFileItem => item !== null)
-
       if (restoredFiles.length === 0) return false
 
       const resolveToFull = (p: string | null) => {
@@ -194,6 +407,16 @@ export const useEditorStore = () => {
       const activeFound = restoredFiles.find((f) => pathsEqual(f.path, activeFullPath))
       const secondaryFound = restoredFiles.find((f) => pathsEqual(f.path, secondaryFullPath))
 
+      // Bersihkan timer & model lama sebelum mengganti state workstation
+      const prevState = workstationEditors.value[wsId]
+      const oldPaths: string[] = []
+      if (prevState?.openFiles) {
+        for (const f of prevState.openFiles) {
+          clearFileTimers(f.id)
+          if (f.path) oldPaths.push(f.path)
+        }
+      }
+
       workstationEditors.value[wsId] = {
         openFiles: restoredFiles,
         activeFileId: activeFound ? activeFound.id : (restoredFiles[0]?.id || null),
@@ -203,13 +426,17 @@ export const useEditorStore = () => {
         closedTabsHistory: []
       }
 
+      if (oldPaths.length > 0) {
+        disposeModelsIfUnused(oldPaths)
+      }
+
       return true
     } catch {
       return false
     }
   }
 
-  // Save editor state to localStorage & .mytermin/workspace.json (debounced agar tidak blocking saat buka/tutup tab cepat)
+  // Save editor state to localStorage & .mytermin/workspace.json (debounced per workstation)
   const saveEditorSession = (immediate = false) => {
     if (typeof window === 'undefined') return
 
@@ -230,8 +457,8 @@ export const useEditorStore = () => {
             const secondaryItem = state.openFiles.find(f => f.id === state.secondaryFileId)
             dataToSave[wsId] = {
               filePaths: state.openFiles.filter(f => !f.isDiff && !f.isScratchpad).map(f => f.path),
-              activePath: (activeItem && !activeItem.isScratchpad) ? activeItem.path : null,
-              secondaryPath: (secondaryItem && !secondaryItem.isScratchpad) ? secondaryItem.path : null,
+              activePath: (activeItem && !activeItem.isScratchpad && !activeItem.isDiff) ? activeItem.path : null,
+              secondaryPath: (secondaryItem && !secondaryItem.isScratchpad && !secondaryItem.isDiff) ? secondaryItem.path : null,
               isEditorPaneSplit: state.isEditorPaneSplit,
               splitRatio: state.splitRatio
             }
@@ -255,72 +482,96 @@ export const useEditorStore = () => {
       saveSessionTimer = setTimeout(doSave, 250)
     }
 
-    // Simpan juga ke file project .mytermin/workspace.json
-    const rootPath = activeWorkstation.value?.folderPath
-    if (rootPath && isTauri.value) {
-      if (saveProjectEditorSessionTimer) clearTimeout(saveProjectEditorSessionTimer)
+    // Capture wsId & rootPath BEFORE debounce so switching workstations never saves to the wrong repo
+    const capturedWsId = activeWorkstationId.value || 'ws-default'
+    const capturedRootPath = activeWorkstation.value?.folderPath
+    if (capturedRootPath && isTauri.value) {
+      const prevTimer = saveProjectEditorSessionTimers.get(capturedWsId)
+      if (prevTimer) {
+        clearTimeout(prevTimer)
+        saveProjectEditorSessionTimers.delete(capturedWsId)
+      }
       if (immediate) {
-        saveProjectEditorSession(rootPath)
+        saveProjectEditorSession(capturedRootPath, capturedWsId)
       } else {
-        saveProjectEditorSessionTimer = setTimeout(() => {
-          saveProjectEditorSession(rootPath)
+        const timer = setTimeout(() => {
+          saveProjectEditorSessionTimers.delete(capturedWsId)
+          saveProjectEditorSession(capturedRootPath, capturedWsId)
         }, 500)
+        saveProjectEditorSessionTimers.set(capturedWsId, timer)
       }
     }
   }
 
-  // Restore editor state from .mytermin/workspace.json or localStorage on startup
+  // Restore active workstation eagerly; keep inactive workstations as lazy metadata until switched
   const initEditorSession = async () => {
     if (typeof window === 'undefined') return
-    const { settings } = useSettingsStore()
+    const activeWsId = activeWorkstationId.value || 'ws-default'
+    const activeRoot = activeWorkstation.value?.folderPath
+    let activeRestored = false
 
-    // 1. Coba pulihkan dari file .mytermin/workspace.json project terlebih dahulu
-    if (isTauri.value && settings.value.restoreProjectEditorSession !== false) {
-      const root = activeWorkstation.value?.folderPath
-      if (root) {
-        const restored = await restoreProjectEditorSession(root)
-        if (restored) return
-      }
+    // 1. Coba pulihkan workstation aktif dari .mytermin/workspace.json terlebih dahulu
+    if (isTauri.value && settings.value.restoreProjectEditorSession !== false && activeRoot) {
+      activeRestored = await restoreProjectEditorSession(activeRoot, activeWsId)
     }
 
-    // 2. Fallback: pulihkan dari localStorage jika belum ada file project
+    // 2. Pulihkan dari localStorage (workstation aktif jika belum ada workspace.json; lainnya lazy metadata)
     try {
       const raw = localStorage.getItem(EDITOR_SESSION_KEY)
       if (!raw) return
       const parsed = JSON.parse(raw)
-      if (typeof parsed !== 'object') return
+      if (typeof parsed !== 'object' || !parsed) return
 
       for (const wsId of Object.keys(parsed)) {
+        if (wsId === activeWsId && activeRestored) continue
         const entry = parsed[wsId]
         if (!entry || !Array.isArray(entry.filePaths)) continue
 
-        const restoredFiles = (
-          await Promise.all(
-            (entry.filePaths as string[]).map(async (filePath): Promise<OpenFileItem | null> => {
-              const filename = filePath.split(/[\\/]/).pop() || filePath
-              let content = ''
-              if (isTauri.value) {
-                try {
-                  const { invoke } = await import('@tauri-apps/api/core')
-                  content = await invoke<string>('read_file_content', { path: filePath })
-                } catch {
-                  return null
-                }
-              } else {
-                content = `// Restored file: ${filename}\n`
-              }
+        const isCurrentActive = wsId === activeWsId
+        let restoredFiles: OpenFileItem[]
 
-              return {
-                id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-                name: filename,
-                path: filePath,
-                content,
-                originalContent: content,
-                isDirty: false
-              }
-            })
-          )
-        ).filter((item): item is OpenFileItem => item !== null)
+        if (isCurrentActive) {
+          restoredFiles = (
+            await Promise.all(
+              (entry.filePaths as string[]).filter(Boolean).map(async (filePath): Promise<OpenFileItem | null> => {
+                const filename = filePath.split(/[\\/]/).pop() || filePath
+                let content = ''
+                if (isTauri.value) {
+                  try {
+                    content = await invoke<string>('read_file_content', { path: filePath })
+                  } catch {
+                    return null
+                  }
+                } else {
+                  content = `// Restored file: ${filename}\n`
+                }
+
+                return {
+                  id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                  name: filename,
+                  path: filePath,
+                  content,
+                  originalContent: content,
+                  isDirty: false
+                }
+              })
+            )
+          ).filter((item): item is OpenFileItem => item !== null)
+        } else {
+          // Lazy metadata only — content is read when the user switches to this workstation
+          restoredFiles = (entry.filePaths as string[]).filter(Boolean).map((filePath): OpenFileItem => {
+            const filename = filePath.split(/[\\/]/).pop() || filePath
+            return {
+              id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              name: filename,
+              path: filePath,
+              content: '',
+              originalContent: '',
+              isDirty: false,
+              needsLoad: true
+            }
+          })
+        }
 
         const activeFound = restoredFiles.find(f => pathsEqual(f.path, entry.activePath))
         const secondaryFound = restoredFiles.find(f => pathsEqual(f.path, entry.secondaryPath))
@@ -329,7 +580,7 @@ export const useEditorStore = () => {
           openFiles: restoredFiles,
           activeFileId: activeFound ? activeFound.id : (restoredFiles[0]?.id || null),
           secondaryFileId: secondaryFound ? secondaryFound.id : null,
-          isEditorPaneSplit: entry.isEditorPaneSplit || false,
+          isEditorPaneSplit: Boolean(entry.isEditorPaneSplit),
           splitRatio: entry.splitRatio || 50,
           closedTabsHistory: []
         }
@@ -340,31 +591,29 @@ export const useEditorStore = () => {
   }
 
   const removeWorkstationEditor = (wsId: string) => {
+    const pendingProjectSave = saveProjectEditorSessionTimers.get(wsId)
+    if (pendingProjectSave) {
+      clearTimeout(pendingProjectSave)
+      saveProjectEditorSessionTimers.delete(wsId)
+    }
     const state = workstationEditors.value[wsId]
+    const pathsToCheck: string[] = []
     if (state?.openFiles) {
       for (const f of state.openFiles) {
-        if (f.path) {
-          disposeMonacoModel(f.path)
-        }
+        clearFileTimers(f.id)
+        if (f.path) pathsToCheck.push(f.path)
       }
     }
     delete workstationEditors.value[wsId]
+    if (pathsToCheck.length > 0) {
+      disposeModelsIfUnused(pathsToCheck)
+    }
     saveEditorSession(true)
   }
 
   const currentEditorState = computed<WorkstationEditorState>(() => {
     const wsId = activeWorkstationId.value || 'ws-default'
-    if (!workstationEditors.value[wsId]) {
-      workstationEditors.value[wsId] = {
-        openFiles: [],
-        activeFileId: null,
-        secondaryFileId: null,
-        isEditorPaneSplit: false,
-        splitRatio: 50,
-        closedTabsHistory: []
-      }
-    }
-    return workstationEditors.value[wsId]
+    return ensureWorkstationState(wsId)
   })
 
   const openFiles = computed({
@@ -424,12 +673,34 @@ export const useEditorStore = () => {
     return openFiles.value.find((f) => f.id === secondaryFileId.value) || null
   })
 
+  if (!isWsLoadWatcherRegistered) {
+    isWsLoadWatcherRegistered = true
+    watch(
+      [activeWorkstationId, () => activeFile.value?.id, () => secondaryFile.value?.id],
+      () => {
+        const wsId = activeWorkstationId.value || 'ws-default'
+        if (activeFile.value?.needsLoad) {
+          ensureFileLoaded(activeFile.value, wsId)
+        }
+        if (secondaryFile.value?.needsLoad) {
+          ensureFileLoaded(secondaryFile.value, wsId)
+        }
+      },
+      { immediate: false }
+    )
+  }
+
   const toggleEditorPaneSplit = () => {
     isEditorPaneSplit.value = !isEditorPaneSplit.value
     if (isEditorPaneSplit.value) {
-      if (!secondaryFileId.value) {
-        const other = openFiles.value.find((f) => f.id !== activeFileId.value)
-        secondaryFileId.value = other ? other.id : activeFileId.value
+      const currentSecondary = openFiles.value.find(f => f.id === secondaryFileId.value)
+      if (!currentSecondary || currentSecondary.isDiff) {
+        const other = openFiles.value.find((f) => !f.isDiff && f.id !== activeFileId.value)
+        const fallback = openFiles.value.find((f) => !f.isDiff)
+        secondaryFileId.value = other ? other.id : (fallback ? fallback.id : null)
+        if (!secondaryFileId.value) {
+          isEditorPaneSplit.value = false
+        }
       }
     }
     saveEditorSession()
@@ -437,20 +708,23 @@ export const useEditorStore = () => {
 
   const openGitDiffTab = async (filePath: string, relPath: string, headContent: string) => {
     if (!filePath) return
+    const wsId = activeWorkstationId.value || 'ws-default'
+    const state = ensureWorkstationState(wsId)
     const filename = filePath.split(/[\\/]/).pop() || filePath
-    const diffTabId = `diff-${filePath}`
+    const diffTabId = `diff-${normalizeWinPathLower(filePath)}`
 
     lastFocusedPane.value = 'editor'
 
-    // Cek apakah file sedang dibuka di tab editor reguler
-    const openRegular = openFiles.value.find(f => pathsEqual(f.path, filePath) && !f.isDiff)
-    let currentContent = openRegular ? openRegular.content : ''
+    const openRegular = state.openFiles.find(f => pathsEqual(f.path, filePath) && !f.isDiff)
+    if (openRegular?.needsLoad) {
+      await ensureFileLoaded(openRegular, wsId)
+    }
 
-    if (!currentContent && isTauri.value) {
+    let currentContent = openRegular ? openRegular.content : ''
+    if (!openRegular && isTauri.value) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         currentContent = await invoke<string>('read_file_content', { path: filePath })
-      } catch (e: any) {
+      } catch {
         currentContent = ''
       }
     }
@@ -459,13 +733,22 @@ export const useEditorStore = () => {
       viewportMode.value = 'split'
     }
 
-    const existing = openFiles.value.find((f) => f.id === diffTabId)
+    const latestState = ensureWorkstationState(wsId)
+    const existing = latestState.openFiles.find(
+      (f) => f.id === diffTabId || (f.isDiff && pathsEqual(f.path, filePath))
+    )
     if (existing) {
       existing.diffOriginalContent = headContent
-      existing.content = currentContent
-      existing.originalContent = currentContent
       existing.diffRelPath = relPath
-      activeFileId.value = existing.id
+      // Jangan timpa edit lokal yang belum disimpan pada tab diff
+      if (!existing.isDirty) {
+        existing.content = currentContent
+        existing.originalContent = currentContent
+      }
+      if (activeWorkstationId.value === wsId) {
+        latestState.activeFileId = existing.id
+      }
+      saveEditorSession()
       return
     }
 
@@ -481,65 +764,101 @@ export const useEditorStore = () => {
       diffRelPath: relPath
     }
 
-    openFiles.value.push(newItem)
-    activeFileId.value = newItem.id
+    latestState.openFiles.push(newItem)
+    if (activeWorkstationId.value === wsId) {
+      latestState.activeFileId = newItem.id
+    }
+    saveEditorSession()
+  }
+
+  const openFile = async (filePath: string): Promise<boolean> => {
+    if (!filePath) return false
+    const wsId = activeWorkstationId.value || 'ws-default'
+    const dedupeKey = `${wsId}|${normalizeWinPathLower(filePath)}`
+
+    const inflight = inFlightOpenFiles.get(dedupeKey)
+    if (inflight) return inflight
+
+    const task = (async (): Promise<boolean> => {
+      const state = ensureWorkstationState(wsId)
+      const filename = filePath.split(/[\\/]/).pop() || filePath
+      const existing = state.openFiles.find((f) => !f.isDiff && pathsEqual(f.path, filePath))
+
+      if (activeWorkstationId.value === wsId) {
+        lastFocusedPane.value = 'editor'
+        if (viewportMode.value === 'terminal-full') {
+          viewportMode.value = 'split'
+        }
+      }
+
+      if (existing) {
+        if (existing.needsLoad) {
+          await ensureFileLoaded(existing, wsId)
+        }
+        if (activeWorkstationId.value === wsId) {
+          state.activeFileId = existing.id
+        }
+        saveEditorSession()
+        return true
+      }
+
+      let content = ''
+      if (isTauri.value) {
+        try {
+          content = await invoke<string>('read_file_content', { path: filePath })
+        } catch (e: any) {
+          console.error('Failed to read file:', e)
+          showNotification(`Gagal membaca file: ${e}`, 3000)
+          return false
+        }
+      } else {
+        content = `// Preview file: ${filename}\n// Path: ${filePath}\n\nconsole.log('Hello from MyTermin Editor!')\n`
+      }
+
+      // Re-check after async read in case tab was opened concurrently
+      const latestState = ensureWorkstationState(wsId)
+      const existingAfter = latestState.openFiles.find((f) => !f.isDiff && pathsEqual(f.path, filePath))
+      if (existingAfter) {
+        if (activeWorkstationId.value === wsId) {
+          latestState.activeFileId = existingAfter.id
+        }
+        saveEditorSession()
+        return true
+      }
+
+      const newItem: OpenFileItem = {
+        id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: filename,
+        path: filePath,
+        content,
+        originalContent: content,
+        isDirty: false
+      }
+
+      unmarkPeekedModel(filePath)
+      latestState.openFiles.push(newItem)
+      if (activeWorkstationId.value === wsId) {
+        latestState.activeFileId = newItem.id
+      }
+      if (latestState.isEditorPaneSplit && !latestState.secondaryFileId) {
+        latestState.secondaryFileId = newItem.id
+      }
+
+      saveEditorSession()
+      return true
+    })().finally(() => {
+      inFlightOpenFiles.delete(dedupeKey)
+    })
+
+    inFlightOpenFiles.set(dedupeKey, task)
+    return task
   }
 
   const openFileAtPosition = async (filePath: string, line: number, col = 1) => {
-    await openFile(filePath)
-    targetNavigatePosition.value = { line, col, filePath, timestamp: Date.now() }
-  }
-
-  const openFile = async (filePath: string) => {
-    if (!filePath) return
-    const filename = filePath.split(/[\\/]/).pop() || filePath
-    const existing = openFiles.value.find((f) => !f.isDiff && pathsEqual(f.path, filePath))
-
-    // Membuka file dari terminal (atau dari mana pun) harus memindahkan fokus
-    // pane ke editor — kalau tidak, shortcut seperti Ctrl+W akan tetap
-    // menyasar terminal padahal yang baru saja diklik adalah file.
-    lastFocusedPane.value = 'editor'
-
-    if (viewportMode.value === 'terminal-full') {
-      viewportMode.value = 'split'
+    const opened = await openFile(filePath)
+    if (opened) {
+      targetNavigatePosition.value = { line, col, filePath, timestamp: Date.now() }
     }
-
-    if (existing) {
-      activeFileId.value = existing.id
-      return
-    }
-
-    let content = ''
-    if (isTauri.value) {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core')
-        content = await invoke<string>('read_file_content', { path: filePath })
-      } catch (e: any) {
-        console.error('Failed to read file:', e)
-        showNotification(`Gagal membaca file: ${e}`, 3000)
-        return
-      }
-    } else {
-      content = `// Preview file: ${filename}\n// Path: ${filePath}\n\nconsole.log('Hello from MyTermin Editor!')\n`
-    }
-
-    const newItem: OpenFileItem = {
-      id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-      name: filename,
-      path: filePath,
-      content,
-      originalContent: content,
-      isDirty: false
-    }
-
-    openFiles.value.push(newItem)
-    activeFileId.value = newItem.id
-
-    if (isEditorPaneSplit.value && !secondaryFileId.value) {
-      secondaryFileId.value = newItem.id
-    }
-
-    saveEditorSession()
   }
 
   const createScratchpadFile = (initialContent = '', defaultName?: string): OpenFileItem => {
@@ -549,14 +868,14 @@ export const useEditorStore = () => {
     }
 
     const name = defaultName || `Draft-${scratchpadCounter++}.txt`
-    const id = `scratchpad-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`
+    const id = `scratchpad-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     const newItem: OpenFileItem = {
       id,
       name,
-      path: `scratchpad://${name}`,
+      path: `scratchpad:///${name}`,
       content: initialContent,
       originalContent: '',
-      isDirty: false,
+      isDirty: initialContent.length > 0,
       isScratchpad: true
     }
 
@@ -580,9 +899,8 @@ export const useEditorStore = () => {
     lastReloadTime = now
 
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const candidates = openFiles.value.filter(
-        f => !f.isDirty && !f.isDiff && !f.isScratchpad && f.path
+        f => !f.isDirty && !f.isDiff && !f.isScratchpad && !f.needsLoad && f.path
       )
       if (candidates.length === 0) return
 
@@ -592,7 +910,6 @@ export const useEditorStore = () => {
           const prevContent = file.content
           try {
             const diskContent = await invoke<string>('read_file_content', { path: file.path })
-            // Re-check dirty state AFTER async read agar tidak menimpa ketikan terbaru user
             if (!file.isDirty && file.content === prevContent && diskContent !== file.content) {
               file.content = diskContent
               file.originalContent = diskContent
@@ -616,11 +933,10 @@ export const useEditorStore = () => {
   const reloadFileIfClean = async (filePath: string): Promise<boolean> => {
     if (!isTauri.value || !filePath) return false
     const matching = openFiles.value.filter(
-      f => !f.isDirty && !f.isDiff && !f.isScratchpad && pathsEqual(f.path, filePath)
+      f => !f.isDirty && !f.isDiff && !f.isScratchpad && !f.needsLoad && pathsEqual(f.path, filePath)
     )
     if (matching.length === 0) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const diskContent = await invoke<string>('read_file_content', { path: filePath })
       let updated = false
       for (const file of matching) {
@@ -643,6 +959,11 @@ export const useEditorStore = () => {
     const file = openFiles.value.find((f) => f.id === targetId)
     if (!file || !file.path || file.isDiff || file.isScratchpad) return
 
+    if (file.needsLoad) {
+      await ensureFileLoaded(file, activeWorkstationId.value || 'ws-default')
+      return
+    }
+
     if (file.isDirty && !force) {
       const { showAppConfirm } = useAppDialog()
       const ok = await showAppConfirm(
@@ -656,9 +977,7 @@ export const useEditorStore = () => {
 
     const contentBeforeRead = file.content
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const diskContent = await invoke<string>('read_file_content', { path: file.path })
-      // Guard jika user mengetik saat proses baca disk berlangsung
       if (!force && file.isDirty && file.content !== contentBeforeRead) {
         return
       }
@@ -672,10 +991,34 @@ export const useEditorStore = () => {
     }
   }
 
-  const saveFile = async (fileId?: string): Promise<boolean> => {
-    const targetId = fileId || activeFileId.value
-    const file = openFiles.value.find((f) => f.id === targetId)
-    if (!file) return false
+  const syncCompanionTabsAfterSave = (state: WorkstationEditorState, savedFile: OpenFileItem, savedContent: string) => {
+    for (const other of state.openFiles) {
+      if (other.id === savedFile.id || other.isScratchpad || !pathsEqual(other.path, savedFile.path)) continue
+      if (savedFile.isDiff && !other.isDiff) {
+        if (!other.isDirty || other.content === savedContent) {
+          other.content = savedContent
+          other.originalContent = savedContent
+          other.isDirty = false
+          updateMonacoModelContent(other.path, savedContent)
+        }
+      } else if (!savedFile.isDiff && other.isDiff) {
+        if (!other.isDirty || other.content === savedContent) {
+          other.content = savedContent
+          other.originalContent = savedContent
+          other.isDirty = false
+        }
+      }
+    }
+  }
+
+  const saveFile = async (fileId?: string, wsId?: string, skipGitRefresh = false): Promise<boolean> => {
+    const resolvedWsId = wsId || activeWorkstationId.value || 'ws-default'
+    const state = workstationEditors.value[resolvedWsId]
+    if (!state) return false
+
+    const targetId = fileId || state.activeFileId
+    const file = state.openFiles.find((f) => f.id === targetId)
+    if (!file || file.needsLoad) return false
 
     const pendingTimer = autoSaveTimers.get(file.id)
     if (pendingTimer) {
@@ -685,7 +1028,7 @@ export const useEditorStore = () => {
 
     if (file.isScratchpad) {
       const { showAppPrompt } = useAppDialog()
-      const root = activeWorkstation.value?.folderPath || ''
+      const root = getWorkstationRoot(resolvedWsId) || activeWorkstation.value?.folderPath || ''
       const promptName = await showAppPrompt(
         'Simpan draf sebagai file permanen (nama file):',
         file.name,
@@ -694,13 +1037,16 @@ export const useEditorStore = () => {
         'Simpan'
       )
       if (!promptName || !promptName.trim()) return false
-      const sep = root.includes('/') ? '/' : '\\'
       const trimmedName = promptName.trim()
-      const targetPath = root ? `${root.replace(/[\\/]+$/, '')}${sep}${trimmedName}` : trimmedName
+      const isAbs = trimmedName.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(trimmedName)
+      const sep = root.includes('/') ? '/' : '\\'
+      const targetPath = isAbs
+        ? trimmedName
+        : (root ? `${root.replace(/[\\/]+$/, '')}${sep}${trimmedName.replace(/^[\\/]+/, '')}` : trimmedName)
+      const baseName = targetPath.split(/[\\/]/).pop() || targetPath
       const savedContent = file.content
       if (isTauri.value) {
         try {
-          const { invoke } = await import('@tauri-apps/api/core')
           await invoke('save_file_content', { path: targetPath, content: savedContent })
         } catch (e: any) {
           showNotification(`Gagal menyimpan: ${e}`, 3000)
@@ -709,10 +1055,11 @@ export const useEditorStore = () => {
       }
       const oldScratchPath = file.path
       file.path = targetPath
-      file.name = trimmedName
+      file.name = baseName
       file.isScratchpad = false
       file.originalContent = savedContent
       file.isDirty = file.content !== savedContent
+      unmarkPeekedModel(targetPath)
       if (oldScratchPath && oldScratchPath !== targetPath) {
         disposeMonacoModel(oldScratchPath)
       }
@@ -722,16 +1069,22 @@ export const useEditorStore = () => {
     }
 
     const savedContent = file.content
+    const seq = (fileSaveSeq.get(file.id) || 0) + 1
+    fileSaveSeq.set(file.id, seq)
+
     if (isTauri.value) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         await invoke('save_file_content', { path: file.path, content: savedContent })
-        file.originalContent = savedContent
-        file.isDirty = file.content !== savedContent
-        showNotification(`${file.name} disimpan!`, 2000)
-
-        const { refreshGitStatus } = useProjectExplorer()
-        await refreshGitStatus()
+        if (fileSaveSeq.get(file.id) === seq) {
+          file.originalContent = savedContent
+          file.isDirty = file.content !== savedContent
+          syncCompanionTabsAfterSave(state, file, savedContent)
+        }
+        if (!skipGitRefresh) {
+          showNotification(`${file.name} disimpan!`, 2000)
+          const { refreshGitStatus } = useProjectExplorer()
+          await refreshGitStatus()
+        }
 
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('mytermin-file-saved', { detail: { path: file.path } }))
@@ -744,22 +1097,34 @@ export const useEditorStore = () => {
         return false
       }
     } else {
-      file.originalContent = savedContent
-      file.isDirty = file.content !== savedContent
-      showNotification(`${file.name} disimpan!`, 2000)
+      if (fileSaveSeq.get(file.id) === seq) {
+        file.originalContent = savedContent
+        file.isDirty = file.content !== savedContent
+        syncCompanionTabsAfterSave(state, file, savedContent)
+      }
+      if (!skipGitRefresh) {
+        showNotification(`${file.name} disimpan!`, 2000)
+      }
       saveEditorSession()
       return true
     }
   }
 
   const saveAll = async () => {
-    const dirtyFiles = openFiles.value.filter((f) => f.isDirty)
+    const wsId = activeWorkstationId.value || 'ws-default'
+    const state = workstationEditors.value[wsId]
+    if (!state) return
+    const dirtyFiles = state.openFiles.filter((f) => f.isDirty && !f.needsLoad)
     if (dirtyFiles.length === 0) return
 
     let succeeded = 0
     for (const f of dirtyFiles) {
-      const ok = await saveFile(f.id)
+      const ok = await saveFile(f.id, wsId, true)
       if (ok) succeeded++
+    }
+    if (succeeded > 0) {
+      const { refreshGitStatus } = useProjectExplorer()
+      await refreshGitStatus()
     }
     if (succeeded === dirtyFiles.length) {
       showNotification(`Semua file (${succeeded}) disimpan!`, 2000)
@@ -769,64 +1134,47 @@ export const useEditorStore = () => {
   }
 
   const handleFocusLoss = async () => {
-    const { settings } = useSettingsStore()
     if (settings.value.editorAutoSave === 'onFocusChange') {
-      const dirtyFiles = openFiles.value.filter((f) => f.isDirty && !f.isScratchpad && !f.isDiff)
+      const wsId = activeWorkstationId.value || 'ws-default'
+      const state = workstationEditors.value[wsId]
+      if (!state) return
+      const dirtyFiles = state.openFiles.filter((f) => f.isDirty && !f.isScratchpad && !f.isDiff && !f.needsLoad)
       for (const f of dirtyFiles) {
-        await saveFile(f.id)
+        await saveFile(f.id, wsId, dirtyFiles.length > 1)
+      }
+      if (dirtyFiles.length > 1) {
+        const { refreshGitStatus } = useProjectExplorer()
+        await refreshGitStatus()
       }
     }
   }
 
   const updateContent = (fileId: string, newContent: string) => {
-    const file = openFiles.value.find((f) => f.id === fileId)
-    if (file) {
-      file.content = newContent
-      file.isDirty = file.content !== file.originalContent
+    const wsId = activeWorkstationId.value || 'ws-default'
+    const state = ensureWorkstationState(wsId)
+    const file = state.openFiles.find((f) => f.id === fileId)
+    if (!file || file.needsLoad) return
 
-      const { settings } = useSettingsStore()
-      const mode = settings.value.editorAutoSave || (isAutoSave.value ? 'afterDelay' : 'off')
+    file.content = newContent
+    file.isDirty = file.content !== file.originalContent
 
-      if (mode === 'afterDelay' && file.isDirty && !file.isScratchpad && !file.isDiff) {
-        if (autoSaveTimers.has(fileId)) {
-          clearTimeout(autoSaveTimers.get(fileId))
-        }
-        const delay = settings.value.editorAutoSaveDelay || 1500
-        const t = setTimeout(() => {
-          saveFile(fileId)
-          autoSaveTimers.delete(fileId)
-        }, delay)
-        autoSaveTimers.set(fileId, t)
+    const mode = settings.value.editorAutoSave ?? 'off'
+    if (mode === 'afterDelay' && file.isDirty && !file.isScratchpad && !file.isDiff) {
+      const existingTimer = autoSaveTimers.get(fileId)
+      if (existingTimer) {
+        clearTimeout(existingTimer)
       }
+      const delay = settings.value.editorAutoSaveDelay || 1500
+      const t = setTimeout(() => {
+        autoSaveTimers.delete(fileId)
+        saveFile(fileId, wsId)
+      }, delay)
+      autoSaveTimers.set(fileId, t)
     }
-  }
-
-  const disposeModelsIfUnused = (paths: string[]) => {
-    const uniquePaths = Array.from(new Set(paths.filter(Boolean)))
-    if (uniquePaths.length === 0) return
-    setTimeout(() => {
-      for (const path of uniquePaths) {
-        let stillOpen = false
-        for (const wsId of Object.keys(workstationEditors.value)) {
-          const ws = workstationEditors.value[wsId]
-          if (ws?.openFiles?.some(f => pathsEqual(f.path, path))) {
-            stillOpen = true
-            break
-          }
-        }
-        if (!stillOpen) {
-          disposeMonacoModel(path)
-        }
-      }
-    }, 50)
   }
 
   const performClose = (fileId: string) => {
-    const pendingAutoSave = autoSaveTimers.get(fileId)
-    if (pendingAutoSave) {
-      clearTimeout(pendingAutoSave)
-      autoSaveTimers.delete(fileId)
-    }
+    clearFileTimers(fileId)
 
     const idx = openFiles.value.findIndex((f) => f.id === fileId)
     if (idx !== -1) {
@@ -849,10 +1197,12 @@ export const useEditorStore = () => {
         if (nextFile) activeFileId.value = nextFile.id
       }
       if (secondaryFileId.value === fileId) {
-        secondaryFileId.value = activeFileId.value
+        const fallback = openFiles.value.find(f => !f.isDiff && f.id !== activeFileId.value)
+          || openFiles.value.find(f => !f.isDiff)
+        secondaryFileId.value = fallback ? fallback.id : null
+        if (!secondaryFileId.value) isEditorPaneSplit.value = false
       }
 
-      // Bersihkan model Monaco dari memory jika tidak dibuka di workstation lain
       if (closedFile?.path) {
         disposeModelsIfUnused([closedFile.path])
       }
@@ -860,15 +1210,27 @@ export const useEditorStore = () => {
     saveEditorSession()
   }
 
-  const closeFile = (fileId: string, force = false) => {
+  const closeFile = async (fileId: string, force = false) => {
     const file = openFiles.value.find((f) => f.id === fileId)
     if (!file) return
 
-    const { settings } = useSettingsStore()
-    const autoSaveMode = settings.value.editorAutoSave || (isAutoSave.value ? 'afterDelay' : 'off')
+    const autoSaveMode = settings.value.editorAutoSave ?? 'off'
     const autoSaveEnabled = autoSaveMode !== 'off'
 
-    if (file.isDirty && !file.isScratchpad && !force && !autoSaveEnabled) {
+    if (file.isDirty && !force) {
+      if (file.isScratchpad) {
+        unsavedConfirmFile.value = file
+        return
+      }
+      if (autoSaveEnabled && !file.isDiff) {
+        const saved = await saveFile(fileId)
+        if (saved) {
+          performClose(fileId)
+        } else {
+          unsavedConfirmFile.value = file
+        }
+        return
+      }
       unsavedConfirmFile.value = file
       return
     }
@@ -886,11 +1248,7 @@ export const useEditorStore = () => {
 
       const removeIds = new Set(toRemove.map(f => f.id))
       for (const f of toRemove) {
-        const pending = autoSaveTimers.get(f.id)
-        if (pending) {
-          clearTimeout(pending)
-          autoSaveTimers.delete(f.id)
-        }
+        clearFileTimers(f.id)
         closedPaths.push(f.path)
       }
 
@@ -904,7 +1262,10 @@ export const useEditorStore = () => {
           state.activeFileId = state.openFiles[0]?.id || null
         }
         if (state.secondaryFileId && removeIds.has(state.secondaryFileId)) {
-          state.secondaryFileId = state.activeFileId
+          const fallback = state.openFiles.find(f => !f.isDiff && f.id !== state.activeFileId)
+            || state.openFiles.find(f => !f.isDiff)
+          state.secondaryFileId = fallback ? fallback.id : null
+          if (!state.secondaryFileId) state.isEditorPaneSplit = false
         }
       }
     }
@@ -933,16 +1294,17 @@ export const useEditorStore = () => {
   }
 
   const saveAndClose = async () => {
-    if (unsavedConfirmFile.value) {
-      const id = unsavedConfirmFile.value.id
-      await saveFile(id)
+    if (!unsavedConfirmFile.value) return
+    const id = unsavedConfirmFile.value.id
+    const saved = await saveFile(id)
+    if (saved) {
       performClose(id)
       unsavedConfirmFile.value = null
     }
   }
 
   const confirmCloseDirtyTabs = async (tabs: OpenFileItem[], actionTitle: string): Promise<boolean> => {
-    const dirtyTabs = tabs.filter(f => f.isDirty && !f.isScratchpad)
+    const dirtyTabs = tabs.filter(f => f.isDirty)
     if (dirtyTabs.length === 0) return true
     const { showAppConfirm } = useAppDialog()
     const names = dirtyTabs.slice(0, 3).map(f => f.name).join(', ')
@@ -990,11 +1352,7 @@ export const useEditorStore = () => {
 
     const closedPaths: string[] = []
     for (const f of toClose) {
-      const pending = autoSaveTimers.get(f.id)
-      if (pending) {
-        clearTimeout(pending)
-        autoSaveTimers.delete(f.id)
-      }
+      clearFileTimers(f.id)
       if (f.path) closedPaths.push(f.path)
     }
 
@@ -1053,19 +1411,29 @@ export const useEditorStore = () => {
     const seq = ++blameRequestSeq
     blameTimer = setTimeout(async () => {
       if (seq !== blameRequestSeq) return
-      if (!isTauri.value || !isEditorVisible.value || !activeFile.value || activeFile.value.isDiff || activeFile.value.isScratchpad) {
-        activeLineBlame.value = null
-        return
-      }
+      const { gitBranch } = useProjectExplorer()
+      const current = activeFile.value
       const repoPath = activeWorkstation.value?.folderPath
-      const filePath = activeFile.value.path
+      const filePath = current?.path
       const line = editorCursorPos.value.line
-      if (!repoPath || !filePath || line < 1) {
+      if (
+        !isTauri.value ||
+        !isEditorVisible.value ||
+        !current ||
+        current.isDiff ||
+        current.isScratchpad ||
+        current.isDirty ||
+        current.needsLoad ||
+        !gitBranch.value ||
+        !repoPath ||
+        !filePath ||
+        !isSameOrSubpath(filePath, repoPath) ||
+        line < 1
+      ) {
         activeLineBlame.value = null
         return
       }
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         const blame = await invoke<{ commit: string; author: string; date: string; summary: string } | null>(
           'git_blame_line',
           { repoPath, filePath, line }
@@ -1083,7 +1451,8 @@ export const useEditorStore = () => {
 
   if (!isBlameWatcherRegistered) {
     isBlameWatcherRegistered = true
-    watch([() => editorCursorPos.value.line, activeFileId], () => {
+    const { gitBranch } = useProjectExplorer()
+    watch([() => editorCursorPos.value.line, activeFileId, () => activeFile.value?.isDirty, gitBranch], () => {
       fetchLineBlame()
     })
   }
@@ -1091,15 +1460,16 @@ export const useEditorStore = () => {
   const updateFilePath = (oldPath: string, newPath: string) => {
     const normOld = normalizeWinPath(oldPath)
     const normOldLower = normOld.toLowerCase()
-    const newName = newPath.split(/[\\/]/).pop() || newPath
-    const root = activeWorkstation.value?.folderPath ? normalizeWinPath(activeWorkstation.value.folderPath) : ''
-    const rootLower = root.toLowerCase()
     const oldPathsToDispose = new Set<string>([oldPath])
     let anyChanged = false
 
-    for (const state of Object.values(workstationEditors.value)) {
+    for (const [wsId, state] of Object.entries(workstationEditors.value)) {
+      const wsRootRaw = getWorkstationRoot(wsId)
+      const wsRoot = wsRootRaw ? normalizeWinPath(wsRootRaw) : ''
+      const wsRootLower = wsRoot.toLowerCase()
+
       for (const f of state.openFiles) {
-        if (!f.path) continue
+        if (!f.path || f.isScratchpad) continue
         const normF = f.path.replace(/\\/g, '/')
         const normFLower = normF.toLowerCase()
         let updatedPath: string | null = null
@@ -1114,13 +1484,30 @@ export const useEditorStore = () => {
 
         if (updatedPath) {
           oldPathsToDispose.add(f.path)
+          const oldId = f.id
           f.path = updatedPath
           const baseName = updatedPath.split(/[\\/]/).pop() || updatedPath
           f.name = f.isDiff ? `${baseName} (Diff)` : baseName
           if (f.isDiff) {
+            const newDiffId = `diff-${normalizeWinPathLower(updatedPath)}`
+            if (newDiffId !== oldId) {
+              const pending = autoSaveTimers.get(oldId)
+              if (pending) {
+                autoSaveTimers.delete(oldId)
+                autoSaveTimers.set(newDiffId, pending)
+              }
+              const seq = fileSaveSeq.get(oldId)
+              if (seq !== undefined) {
+                fileSaveSeq.delete(oldId)
+                fileSaveSeq.set(newDiffId, seq)
+              }
+              f.id = newDiffId
+              if (state.activeFileId === oldId) state.activeFileId = newDiffId
+              if (state.secondaryFileId === oldId) state.secondaryFileId = newDiffId
+            }
             const normUpdated = updatedPath.replace(/\\/g, '/')
-            f.diffRelPath = (root && normUpdated.toLowerCase().startsWith(`${rootLower}/`))
-              ? normUpdated.slice(root.length + 1)
+            f.diffRelPath = (wsRoot && normUpdated.toLowerCase().startsWith(`${wsRootLower}/`))
+              ? normUpdated.slice(wsRoot.length + 1)
               : baseName
           }
           anyChanged = true
@@ -1161,6 +1548,12 @@ export const useEditorStore = () => {
     splitEditorRatio,
     viewportMode,
     splitOrientation,
+    editorPosition,
+    editorSplitPercent,
+    initLayoutPrefs,
+    saveLayoutPrefs,
+    swapEditorTerminal,
+    sendContextToActiveTerminal,
     isAutoSave,
     isWordWrap,
     lastFocusedPane,
@@ -1175,6 +1568,7 @@ export const useEditorStore = () => {
     saveProjectEditorSession,
     restoreProjectEditorSession,
     removeWorkstationEditor,
+    isPathDirtyInAnyWorkstation,
     reloadOpenFilesFromDisk,
     reloadFileIfClean,
     reloadFile,

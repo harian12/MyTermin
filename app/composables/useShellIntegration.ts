@@ -12,7 +12,20 @@ interface ShellIntegrationPayload {
 // Gunakan plain object non-reaktif untuk buffer output mentah agar tidak memicu
 // render ulang Vue pada tiap chunk PTY data yang masuk.
 const internalOutputBuffers: Record<string, string> = {}
+const oscCarryBuffers: Record<string, string> = {}
 const compiledRegexCache = new Map<string, RegExp | null>()
+const OSC_PREFIX = '\x1B]1337;MyTermin='
+const MAX_REGEX_PATTERN_LEN = 200
+const MAX_OSC_CARRY_LEN = 2048
+
+// Basic heuristic check to avoid catastrophic backtracking on user-supplied regex rules
+const isSafeRegexPattern = (pattern: string): boolean => {
+  if (!pattern || pattern.length > MAX_REGEX_PATTERN_LEN) return false
+  // Reject nested quantifiers such as (a+)+, (a*)*, (a|aa)+, (.+){2,}
+  if (/\([^()]*[+*][^()]*\)\s*(?:[+*]|\{\d+,?\d*\})/.test(pattern)) return false
+  if (/\([^()]*\{[^}]+\}[^()]*\)\s*(?:[+*]|\{\d+,?\d*\})/.test(pattern)) return false
+  return true
+}
 
 const getCompiledRegex = (pattern: string): RegExp | null => {
   if (compiledRegexCache.has(pattern)) {
@@ -20,6 +33,10 @@ const getCompiledRegex = (pattern: string): RegExp | null => {
   }
   if (compiledRegexCache.size > 200) {
     compiledRegexCache.clear()
+  }
+  if (!isSafeRegexPattern(pattern)) {
+    compiledRegexCache.set(pattern, null)
+    return null
   }
   try {
     const re = new RegExp(pattern, 'i')
@@ -55,7 +72,8 @@ export const useShellIntegration = () => {
   // Kumpulkan output terakhir per terminal supaya rule keyword/regex punya bahan (non-reaktif).
   const trackOutput = (termId: string, chunk: string) => {
     const tail = chunk.length > 16000 ? chunk.slice(-16000) : chunk
-    const clean = tail.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
+    // Strip OSC sequences, CSI sequences, and single-char ESC sequences
+    const clean = tail.replace(/\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g, '')
     const prev = internalOutputBuffers[termId] || ''
     internalOutputBuffers[termId] = (prev + clean).slice(-4000)
   }
@@ -73,6 +91,8 @@ export const useShellIntegration = () => {
 
     const now = Date.now()
     const output = getOutputBuffer(termId)
+    const reasons: string[] = []
+    let nextNotifyMap: Record<string, number> | null = null
 
     for (const rule of rules) {
       if (!rule.enabled) continue
@@ -100,7 +120,11 @@ export const useShellIntegration = () => {
         if (rule.kind === 'regex') {
           const re = getCompiledRegex(rule.pattern)
           if (re) {
-            matched = re.test(output)
+            try {
+              matched = re.test(output)
+            } catch {
+              matched = false
+            }
             reason = `pola /${rule.pattern}/`
           } else {
             matched = false
@@ -119,31 +143,83 @@ export const useShellIntegration = () => {
         if (!rule.notifyOnSuccess && status.exitCode === 0) continue
       }
 
-      lastNotificationAt.value = { ...lastNotificationAt.value, [`${rule.id}:${termId}`]: now }
-      return `${termTitle} — ${reason}`
+      if (!nextNotifyMap) {
+        nextNotifyMap = { ...lastNotificationAt.value }
+      }
+      nextNotifyMap[`${rule.id}:${termId}`] = now
+      reasons.push(`${termTitle} — ${reason}`)
     }
 
-    return null
+    if (nextNotifyMap) {
+      lastNotificationAt.value = nextNotifyMap
+    }
+
+    return reasons.length > 0 ? reasons.join('\n') : null
   }
 
-  const parsePayload = (raw: string): ShellIntegrationPayload | null => {
-    // Cari delimiter OSC 1337 ; MyTermin=<base64> lalu decode JSON-nya.
-    const match = raw.match(/\x1B\]1337;MyTermin=([A-Za-z0-9+/=]+)(?:\x07|\x1B\\)/)
-    if (!match || !match[1]) return null
-    try {
-      const json = decodeURIComponent(
-        Array.from(atob(match[1]), ch =>
-          `%${ch.charCodeAt(0).toString(16).padStart(2, '0')}`
-        ).join('')
-      )
-      return JSON.parse(json) as ShellIntegrationPayload
-    } catch {
+  const findPartialOscPrefixTail = (str: string): string => {
+    const maxCheck = Math.min(str.length, OSC_PREFIX.length - 1)
+    for (let len = maxCheck; len >= 1; len--) {
+      if (str.endsWith(OSC_PREFIX.slice(0, len))) {
+        return str.slice(-len)
+      }
+    }
+    return ''
+  }
+
+  const parsePayload = (raw: string, termId?: string): ShellIntegrationPayload | null => {
+    const carry = termId ? (oscCarryBuffers[termId] || '') : ''
+    const input = carry ? carry + raw : raw
+
+    if (!input.includes('1337;MyTermin=')) {
+      if (termId) {
+        const partial = findPartialOscPrefixTail(input)
+        if (partial) {
+          oscCarryBuffers[termId] = partial
+        } else {
+          delete oscCarryBuffers[termId]
+        }
+      }
       return null
     }
+
+    // Track incomplete trailing OSC 1337 payload split across PTY chunks
+    if (termId) {
+      const incompleteMatch = /\x1B\]1337;MyTermin=[A-Za-z0-9+/=]*\x1B?$/.exec(input)
+      if (incompleteMatch && incompleteMatch[0].length <= MAX_OSC_CARRY_LEN) {
+        oscCarryBuffers[termId] = incompleteMatch[0]
+      } else {
+        const partial = findPartialOscPrefixTail(input)
+        if (partial) {
+          oscCarryBuffers[termId] = partial
+        } else {
+          delete oscCarryBuffers[termId]
+        }
+      }
+    }
+
+    // Cari delimiter OSC 1337 ; MyTermin=<base64> lalu decode match terakhir yang valid.
+    const matches = [...input.matchAll(/\x1B\]1337;MyTermin=([A-Za-z0-9+/=]+)(?:\x07|\x1B\\)/g)]
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const encoded = matches[i]?.[1]
+      if (!encoded) continue
+      try {
+        const json = decodeURIComponent(
+          Array.from(atob(encoded), ch =>
+            `%${ch.charCodeAt(0).toString(16).padStart(2, '0')}`
+          ).join('')
+        )
+        return JSON.parse(json) as ShellIntegrationPayload
+      } catch {
+        // Try earlier match if trailing match was malformed
+      }
+    }
+    return null
   }
 
   const clearStatus = (termId: string) => {
     delete internalOutputBuffers[termId]
+    delete oscCarryBuffers[termId]
     const suffix = `:${termId}`
     let notifyChanged = false
     const notifyCopy = { ...lastNotificationAt.value }

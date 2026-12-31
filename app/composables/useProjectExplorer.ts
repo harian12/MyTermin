@@ -1,4 +1,5 @@
-import type { FileEntry } from '~/types/terminal'
+import { invoke } from '@tauri-apps/api/core'
+import type { FileEntry, GitAheadBehind } from '~/types/terminal'
 import { invalidateMissingImport } from '~/utils/monacoTypeScriptManager'
 
 export interface SearchResultItem {
@@ -8,6 +9,21 @@ export interface SearchResultItem {
   line_content: string
   col_start: number
   col_end: number
+}
+
+export interface SearchInFilesOptions {
+  useRegex?: boolean
+  wholeWord?: boolean
+  includePatterns?: string[]
+  excludePatterns?: string[]
+  searchId?: number
+  throwOnError?: boolean
+}
+
+export interface ReplaceInFilesOptions {
+  useRegex?: boolean
+  wholeWord?: boolean
+  preserveCase?: boolean
 }
 
 export interface RecentProject {
@@ -46,11 +62,19 @@ export interface FileClipboardItem {
 
 const RECENT_PROJECTS_KEY = 'mytermin_recent_projects_v1'
 const EXPANDED_FOLDERS_STORAGE_KEY = 'mytermin_expanded_folders_v1'
+const AHEAD_BEHIND_ERR = Symbol('ahead-behind-error')
 
-// Modul-level singleton agar polling Git & timer simpan workspace tidak berlipat ganda
+// Modul-level singleton agar polling Git, sequence guards, & timer simpan workspace tidak berlipat ganda
 let isRefreshingGit = false
-let gitPollInterval: any = null
-let saveWorkspaceDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let pendingGitRefresh = false
+let gitRefreshSeq = 0
+let lastGitStatusKey = ''
+let lastGitStatusSignature = ''
+let gitPollInterval: ReturnType<typeof setInterval> | null = null
+const saveWorkspaceDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+let loadExpandedSeq = 0
+let scanFilesSeq = 0
+let setFolderSeq = 0
 
 // Shared per-project write queue agar .mytermin/workspace.json tidak saling menimpa
 const workspaceConfigQueues = new Map<string, Promise<void>>()
@@ -58,11 +82,39 @@ const workspaceConfigQueues = new Map<string, Promise<void>>()
 const normalizeFolderPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
 const normalizePathLower = (p: string) => normalizeFolderPath(p).toLowerCase()
 
+const getPathSep = (p: string) => (p.includes('\\') || /^[a-zA-Z]:/.test(p) ? '\\' : '/')
+
+export const getParentDirPath = (p: string): string => {
+  const trimmed = p.replace(/[\\/]+$/, '')
+  const lastSlash = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'))
+  if (lastSlash < 0) return ''
+  if (lastSlash === 0 && trimmed.startsWith('/')) return '/'
+  const parent = trimmed.slice(0, lastSlash)
+  if (/^[a-zA-Z]:$/.test(parent)) return `${parent}\\`
+  return parent
+}
+
 const isSameOrSubpath = (targetPath: string, basePath: string): boolean => {
   const normTarget = normalizePathLower(targetPath)
   const normBase = normalizePathLower(basePath)
   if (!normBase) return false
   return normTarget === normBase || normTarget.startsWith(`${normBase}/`)
+}
+
+const isTransientGitLockError = (err: unknown): boolean => {
+  const msg = String(err || '').toLowerCase()
+  return (
+    msg.includes('index.lock') ||
+    msg.includes('unable to create') ||
+    msg.includes('cannot lock ref') ||
+    msg.includes('another git process')
+  )
+}
+
+const buildGitStatusSignature = (overview: GitStatusOverview): string => {
+  const fmt = (items?: GitStatusItem[]) =>
+    (items || []).map(i => `${i.path}:${i.status}:${i.is_staged ? 1 : 0}:${i.is_untracked ? 1 : 0}`).join('|')
+  return `${overview.branch || ''}#${fmt(overview.staged)}#${fmt(overview.unstaged)}#${fmt(overview.untracked)}`
 }
 
 export const enqueueWorkspaceConfigUpdate = (
@@ -76,9 +128,9 @@ export const enqueueWorkspaceConfigUpdate = (
   const next = prev
     .catch(() => {})
     .then(async () => {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const dirPath = `${rootPath.replace(/[\\/]+$/, '')}\\.mytermin`
-      const configPath = `${dirPath}\\workspace.json`
+      const sep = getPathSep(rootPath)
+      const dirPath = `${rootPath.replace(/[\\/]+$/, '')}${sep}.mytermin`
+      const configPath = `${dirPath}${sep}workspace.json`
 
       try {
         await invoke('create_dir', { path: dirPath })
@@ -113,7 +165,7 @@ export const enqueueWorkspaceConfigUpdate = (
 
 const buildSafeCdCommand = (folderPath: string, shell?: string): string | null => {
   if (!folderPath) return null
-  const sh = (shell || '').toLowerCase()
+  const sh = (shell || '').trim().toLowerCase()
 
   // Jangan kirim path Windows mentah ke WSL
   if (sh.includes('wsl')) {
@@ -123,8 +175,7 @@ const buildSafeCdCommand = (folderPath: string, shell?: string): string | null =
     const escaped = folderPath.replace(/"/g, '""')
     return `cd /d "${escaped}"\r`
   }
-  if (sh.includes('bash') || sh.includes('zsh') || sh.includes('sh')) {
-    // Convert D:\foo\bar -> /d/foo/bar untuk Git Bash jika sesuai
+  if (sh.includes('bash') || sh.includes('zsh') || sh.endsWith('/sh') || sh === 'sh') {
     let posix = folderPath.replace(/\\/g, '/')
     if (/^[a-zA-Z]:\//.test(posix)) {
       posix = `/${posix[0]!.toLowerCase()}${posix.slice(2)}`
@@ -132,9 +183,12 @@ const buildSafeCdCommand = (folderPath: string, shell?: string): string | null =
     const escaped = posix.replace(/'/g, `'\\''`)
     return `cd '${escaped}'\r`
   }
-  // PowerShell (default di Windows)
-  const escaped = folderPath.replace(/'/g, "''")
-  return `Set-Location -LiteralPath '${escaped}'\r`
+  if (sh === '' || sh.includes('powershell') || sh.includes('pwsh')) {
+    const escaped = folderPath.replace(/'/g, "''")
+    return `Set-Location -LiteralPath '${escaped}'\r`
+  }
+  // Shell tidak dikenali (fish, nushell, python REPL, dll.) — jangan injeksi sintaks PowerShell
+  return null
 }
 
 export const useProjectExplorer = () => {
@@ -154,15 +208,18 @@ export const useProjectExplorer = () => {
   }))
   const gitBranchesList = useState<string[]>('project-git-branches-list', () => [])
   const gitCommitLogs = useState<GitCommitLogItem[]>('project-git-logs', () => [])
+  const aheadBehindState = useState<GitAheadBehind | null>('git-ahead-behind', () => null)
 
   const projectFileList = useState<string[]>('project-all-files-list', () => [])
   const lastScannedFolder = useState<string>('project-last-scanned-folder', () => '')
   const isScanningFiles = useState<boolean>('project-is-scanning-files', () => false)
+  const lastSearchError = useState<string | null>('project-last-search-error', () => null)
   const recentProjects = useState<RecentProject[]>('project-recent-list', () => [])
 
-  // Expanded folders persistence state
+  // Expanded folders persistence & targeted refresh state
   const expandedFoldersMap = useState<Record<string, string[]>>('project-expanded-folders-map', () => ({}))
   const explorerRefreshVersion = useState<number>('explorer-refresh-version', () => 0)
+  const explorerDirtyFolders = useState<Record<string, number>>('explorer-dirty-folders', () => ({}))
   const filterOnlyGitChanges = useState<boolean>('explorer-filter-git-only', () => false)
   const fileClipboard = useState<FileClipboardItem | null>('file-explorer-clipboard', () => null)
 
@@ -192,27 +249,31 @@ export const useProjectExplorer = () => {
 
   const saveExpandedFolders = (rootPath: string) => {
     if (!rootPath) return
-    const normRoot = normalizeFolderPath(rootPath).toLowerCase()
+    const normRoot = normalizePathLower(rootPath)
     const list = [...(expandedFoldersMap.value[normRoot] || [])]
 
     // 1. Simpan segera ke localStorage (instan)
     saveToLocalStorage(normRoot, list)
 
-    // 2. Debounce simpan ke file lokal .mytermin/workspace.json via serialized write queue
+    // 2. Debounce per-project simpan ke .mytermin/workspace.json via serialized write queue
     if (!isTauri.value) return
-    if (saveWorkspaceDebounceTimer) clearTimeout(saveWorkspaceDebounceTimer)
+    const existingTimer = saveWorkspaceDebounceTimers.get(normRoot)
+    if (existingTimer) clearTimeout(existingTimer)
 
-    saveWorkspaceDebounceTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      saveWorkspaceDebounceTimers.delete(normRoot)
       enqueueWorkspaceConfigUpdate(rootPath, (existing) => ({
         ...existing,
         expandedFolders: list
       }))
     }, 400)
+    saveWorkspaceDebounceTimers.set(normRoot, timer)
   }
 
   const loadExpandedFolders = async (rootPath: string) => {
     if (!rootPath) return
-    const normRoot = normalizeFolderPath(rootPath).toLowerCase()
+    const seq = ++loadExpandedSeq
+    const normRoot = normalizePathLower(rootPath)
 
     // 1. Baca dari localStorage (sinkron & instan)
     if (typeof window !== 'undefined') {
@@ -235,9 +296,12 @@ export const useProjectExplorer = () => {
     // 2. Baca dari .mytermin/workspace.json jika aplikasi berjalan di desktop Tauri
     if (isTauri.value) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
-        const configPath = `${rootPath.replace(/[\\/]+$/, '')}\\.mytermin\\workspace.json`
+        const sep = getPathSep(rootPath)
+        const configPath = `${rootPath.replace(/[\\/]+$/, '')}${sep}.mytermin${sep}workspace.json`
         const raw = await invoke<string>('read_file_content', { path: configPath })
+        if (seq !== loadExpandedSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== normRoot) {
+          return
+        }
         const parsed = JSON.parse(raw)
         if (Array.isArray(parsed?.expandedFolders)) {
           expandedFoldersMap.value = {
@@ -254,7 +318,7 @@ export const useProjectExplorer = () => {
 
   const isFolderExpanded = (fullPath: string, rootPath: string): boolean => {
     if (!rootPath || !fullPath) return false
-    const normRoot = normalizeFolderPath(rootPath).toLowerCase()
+    const normRoot = normalizePathLower(rootPath)
     const rel = getRelativeFolderPath(fullPath, rootPath)
     if (!rel) return false
     const list = expandedFoldersMap.value[normRoot] || []
@@ -263,7 +327,7 @@ export const useProjectExplorer = () => {
 
   const setFolderExpanded = (fullPath: string, expand: boolean, rootPath: string) => {
     if (!rootPath || !fullPath) return
-    const normRoot = normalizeFolderPath(rootPath).toLowerCase()
+    const normRoot = normalizePathLower(rootPath)
     const rel = getRelativeFolderPath(fullPath, rootPath)
     if (!rel) return
 
@@ -296,7 +360,7 @@ export const useProjectExplorer = () => {
   const collapseAllFolders = (rootPath?: string) => {
     const root = rootPath || activeWorkstation.value?.folderPath
     if (root) {
-      const normRoot = normalizeFolderPath(root).toLowerCase()
+      const normRoot = normalizePathLower(root)
       expandedFoldersMap.value = {
         ...expandedFoldersMap.value,
         [normRoot]: []
@@ -309,6 +373,16 @@ export const useProjectExplorer = () => {
 
   const refreshExplorerTree = () => {
     explorerRefreshVersion.value++
+  }
+
+  const refreshFolder = (dirPath: string) => {
+    if (!dirPath) return
+    const key = normalizePathLower(dirPath)
+    if (!key) return
+    explorerDirtyFolders.value = {
+      ...explorerDirtyFolders.value,
+      [key]: (explorerDirtyFolders.value[key] || 0) + 1
+    }
   }
 
   // Load Recent Projects from localStorage
@@ -326,9 +400,10 @@ export const useProjectExplorer = () => {
 
   const saveRecentProject = (folderPath: string) => {
     if (!folderPath) return
+    const targetKey = normalizePathLower(folderPath)
     const folderName = folderPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folderPath
     const filtered = recentProjects.value.filter(
-      (p) => p.path.toLowerCase() !== folderPath.toLowerCase()
+      (p) => normalizePathLower(p.path) !== targetKey
     )
     const updated = [
       { name: folderName, path: folderPath, lastOpened: new Date().toISOString() },
@@ -346,8 +421,9 @@ export const useProjectExplorer = () => {
   }
 
   const removeRecentProject = (folderPath: string) => {
+    const targetKey = normalizePathLower(folderPath)
     recentProjects.value = recentProjects.value.filter(
-      (p) => p.path.toLowerCase() !== folderPath.toLowerCase()
+      (p) => normalizePathLower(p.path) !== targetKey
     )
     if (typeof window !== 'undefined') {
       try {
@@ -362,7 +438,6 @@ export const useProjectExplorer = () => {
   const pickFolder = async (): Promise<string | null> => {
     if (isTauri.value) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         const folder = await invoke<string | null>('pick_folder')
         return folder
       } catch (e) {
@@ -384,7 +459,6 @@ export const useProjectExplorer = () => {
     if (!dirPath) return []
     if (isTauri.value) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core')
         const entries = await invoke<FileEntry[]>('read_directory', { path: dirPath })
 
         const root = normalizeFolderPath(activeWorkstation.value?.folderPath || '')
@@ -393,10 +467,10 @@ export const useProjectExplorer = () => {
           const entryNorm = entry.path.replace(/\\/g, '/')
           const rel = root && entryNorm.toLowerCase().startsWith(`${rootLower}/`)
             ? entryNorm.substring(root.length + 1)
-            : entry.name
+            : ''
           return {
             ...entry,
-            gitStatus: gitStatusMap.value[rel] ?? gitStatusMapLower.value[rel.toLowerCase()]
+            gitStatus: rel ? (gitStatusMap.value[rel] ?? gitStatusMapLower.value[rel.toLowerCase()]) : undefined
           }
         })
       } catch (e) {
@@ -414,92 +488,115 @@ export const useProjectExplorer = () => {
     ]
   }
 
+  const clearGitState = () => {
+    gitStatusMap.value = {}
+    gitStatusMapLower.value = {}
+    changedFoldersSet.value = new Set()
+    gitBranch.value = ''
+    gitOverview.value = { branch: '', staged: [], unstaged: [], untracked: [] }
+    aheadBehindState.value = null
+    lastGitStatusKey = ''
+    lastGitStatusSignature = ''
+  }
+
   // Refresh Git Status & Branch & Detailed Overview
-  const refreshGitStatus = async () => {
+  const refreshGitStatus = async (): Promise<void> => {
     const root = activeWorkstation.value?.folderPath
     if (!root || !isTauri.value) {
-      gitStatusMap.value = {}
-      gitStatusMapLower.value = {}
-      changedFoldersSet.value = new Set()
-      gitBranch.value = ''
-      gitOverview.value = { branch: '', staged: [], unstaged: [], untracked: [] }
-      const aheadBehind = useState<any>('git-ahead-behind', () => null)
-      aheadBehind.value = null
+      gitRefreshSeq++
+      pendingGitRefresh = false
+      clearGitState()
       return
     }
 
-    if (isRefreshingGit) return
+    if (isRefreshingGit) {
+      pendingGitRefresh = true
+      return
+    }
+
     isRefreshingGit = true
+    const seq = ++gitRefreshSeq
+    const targetKey = normalizePathLower(root)
 
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      // Cukup panggil get_git_status_overview dan ahead_behind; resMap diturunkan langsung
-      // dari overview tanpa spawn subproses git status kedua.
       const [overview, aheadBehindRes] = await Promise.all([
         invoke<GitStatusOverview>('get_git_status_overview', { repoPath: root }),
-        invoke<any>('git_ahead_behind', { repoPath: root }).catch(() => null)
+        invoke<GitAheadBehind | null>('git_ahead_behind', { repoPath: root }).catch((): typeof AHEAD_BEHIND_ERR => AHEAD_BEHIND_ERR)
       ])
 
-      const resMap: Record<string, string> = {}
-      const resMapLower: Record<string, string> = {}
-      const foldersSet = new Set<string>()
-
-      const recordPath = (rawPath: string, status: string, combineWithExisting = false) => {
-        const normRel = rawPath.replace(/\\/g, '/').replace(/^\/+/, '')
-        const keyLower = normRel.toLowerCase()
-        const existing = resMap[normRel] || resMapLower[keyLower]
-        const finalStatus =
-          combineWithExisting && existing && existing !== status
-            ? `${existing}${status}`
-            : status
-        resMap[normRel] = finalStatus
-        resMapLower[keyLower] = finalStatus
-
-        // Precompute semua parent folder (lowercase) untuk lookup O(1) di FileTreeNode
-        let slashIdx = keyLower.lastIndexOf('/')
-        while (slashIdx > 0) {
-          const parent = keyLower.slice(0, slashIdx)
-          if (foldersSet.has(parent)) break
-          foldersSet.add(parent)
-          slashIdx = parent.lastIndexOf('/')
-        }
+      // Abaikan hasil jika project sudah berganti atau ada refresh yang lebih baru
+      if (seq !== gitRefreshSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) {
+        return
       }
 
       if (overview) {
-        for (const item of overview.untracked || []) recordPath(item.path, '?')
-        // Staged lebih dulu, lalu unstaged digabung (mis. 'MM') agar status unstaged tidak tertimpa
-        for (const item of overview.staged || []) recordPath(item.path, item.status || 'M')
-        for (const item of overview.unstaged || []) recordPath(item.path, item.status || 'M', true)
+        const signature = buildGitStatusSignature(overview)
+        if (targetKey !== lastGitStatusKey || signature !== lastGitStatusSignature) {
+          const resMap: Record<string, string> = {}
+          const resMapLower: Record<string, string> = {}
+          const foldersSet = new Set<string>()
 
-        gitOverview.value = overview
-        gitBranch.value = overview.branch || ''
+          const recordPath = (rawPath: string, status: string, combineWithExisting = false) => {
+            const normRel = rawPath.replace(/\\/g, '/').replace(/^\/+/, '')
+            const keyLower = normRel.toLowerCase()
+            const existing = resMap[normRel] || resMapLower[keyLower]
+            const finalStatus =
+              combineWithExisting && existing && existing !== status
+                ? `${existing}${status}`
+                : status
+            resMap[normRel] = finalStatus
+            resMapLower[keyLower] = finalStatus
+
+            let slashIdx = keyLower.lastIndexOf('/')
+            while (slashIdx > 0) {
+              const parent = keyLower.slice(0, slashIdx)
+              if (foldersSet.has(parent)) break
+              foldersSet.add(parent)
+              slashIdx = parent.lastIndexOf('/')
+            }
+          }
+
+          for (const item of overview.untracked || []) recordPath(item.path, '?')
+          for (const item of overview.staged || []) recordPath(item.path, item.status || 'M')
+          for (const item of overview.unstaged || []) recordPath(item.path, item.status || 'M', true)
+
+          gitOverview.value = overview
+          gitBranch.value = overview.branch || ''
+          gitStatusMap.value = resMap
+          gitStatusMapLower.value = resMapLower
+          changedFoldersSet.value = foldersSet
+          lastGitStatusKey = targetKey
+          lastGitStatusSignature = signature
+        }
       }
-      gitStatusMap.value = resMap
-      gitStatusMapLower.value = resMapLower
-      changedFoldersSet.value = foldersSet
 
-      if (aheadBehindRes !== undefined) {
-        const aheadBehind = useState<any>('git-ahead-behind', () => null)
-        aheadBehind.value = aheadBehindRes
+      if (aheadBehindRes !== AHEAD_BEHIND_ERR) {
+        aheadBehindState.value = aheadBehindRes
       }
     } catch (e) {
-      gitStatusMap.value = {}
-      gitStatusMapLower.value = {}
-      changedFoldersSet.value = new Set()
-      gitBranch.value = ''
-      gitOverview.value = { branch: '', staged: [], unstaged: [], untracked: [] }
+      if (seq !== gitRefreshSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) {
+        return
+      }
+      if (isTransientGitLockError(e)) {
+        console.warn('Transient git lock error, mempertahankan status Git sebelumnya:', e)
+      } else {
+        clearGitState()
+      }
     } finally {
       isRefreshingGit = false
+      if (pendingGitRefresh) {
+        pendingGitRefresh = false
+        void refreshGitStatus()
+      }
     }
   }
 
   const startGitPolling = (intervalMs = 6000) => {
     if (gitPollInterval) clearInterval(gitPollInterval)
     gitPollInterval = setInterval(() => {
-      // Jangan jalankan polling berat saat window di-minimize atau blur
-      if (typeof document !== 'undefined' && document.hidden) return
+      if (typeof document !== 'undefined' && (document.hidden || !document.hasFocus())) return
       if (activeWorkstation.value?.folderPath && !isRefreshingGit) {
-        refreshGitStatus()
+        void refreshGitStatus()
       }
     }, intervalMs)
   }
@@ -515,12 +612,13 @@ export const useProjectExplorer = () => {
   const fetchBranches = async (): Promise<string[]> => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return []
+    const targetKey = normalizePathLower(root)
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const list = await invoke<string[]>('git_get_branches', { repoPath: root })
+      if (normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return []
       gitBranchesList.value = list || []
       return gitBranchesList.value
-    } catch (e) {
+    } catch {
       return []
     }
   }
@@ -530,7 +628,6 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_switch_branch', { repoPath: root, branchName })
       await refreshGitStatus()
       await fetchBranches()
@@ -546,7 +643,6 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_create_branch', { repoPath: root, branchName })
       await refreshGitStatus()
       await fetchBranches()
@@ -561,12 +657,13 @@ export const useProjectExplorer = () => {
   const fetchCommitLogs = async (limit = 15): Promise<GitCommitLogItem[]> => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return []
+    const targetKey = normalizePathLower(root)
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const logs = await invoke<GitCommitLogItem[]>('git_get_log', { repoPath: root, limit })
+      if (normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return []
       gitCommitLogs.value = logs || []
       return gitCommitLogs.value
-    } catch (e) {
+    } catch {
       return []
     }
   }
@@ -576,11 +673,11 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_stage', { repoPath: root, relPath })
       await refreshGitStatus()
       return true
-    } catch (e) {
+    } catch (e: any) {
+      await showAppAlert(`Gagal melakukan stage "${relPath}": ${e?.message || e}`, 'Git Stage Error')
       return false
     }
   }
@@ -590,11 +687,11 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_unstage', { repoPath: root, relPath })
       await refreshGitStatus()
       return true
-    } catch (e) {
+    } catch (e: any) {
+      await showAppAlert(`Gagal melakukan unstage "${relPath}": ${e?.message || e}`, 'Git Unstage Error')
       return false
     }
   }
@@ -604,11 +701,11 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_stage_all', { repoPath: root })
       await refreshGitStatus()
       return true
-    } catch (e) {
+    } catch (e: any) {
+      await showAppAlert(`Gagal melakukan stage semua perubahan: ${e?.message || e}`, 'Git Stage Error')
       return false
     }
   }
@@ -618,16 +715,16 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_unstage_all', { repoPath: root })
       await refreshGitStatus()
       return true
-    } catch (e) {
+    } catch (e: any) {
+      await showAppAlert(`Gagal melakukan unstage semua perubahan: ${e?.message || e}`, 'Git Unstage Error')
       return false
     }
   }
 
-  // Discard all unstaged & untracked changes
+  // Discard all unstaged & untracked changes (batch)
   const discardAll = async (): Promise<boolean> => {
     const root = activeWorkstation.value?.folderPath
     if (!root || !isTauri.value) return false
@@ -642,27 +739,34 @@ export const useProjectExplorer = () => {
       'Batalkan Semua Perubahan'
     )
     if (!ok) return false
+    const items = [
+      ...unstagedItems.map(item => ({ path: item.path, is_untracked: false })),
+      ...untrackedItems.map(item => ({ path: item.path, is_untracked: true }))
+    ]
+    const sep = getPathSep(root)
+    const normRoot = root.replace(/[\\/]+$/, '')
+    const { reloadFileIfClean, closeFilesMatching } = useEditorStore()
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const { reloadFileIfClean, closeFilesMatching } = useEditorStore()
-      const sep = root.includes('\\') ? '\\' : '/'
-      const normRoot = root.replace(/[\\/]+$/, '')
+      await invoke('git_discard_many', { repoPath: root, items })
+      const reloadPromises: Promise<unknown>[] = []
       for (const item of unstagedItems) {
-        await invoke('git_discard', { repoPath: root, relPath: item.path, isUntracked: false })
-        const fullPath = `${normRoot}${sep}${item.path.replace(/\//g, sep)}`
-        await reloadFileIfClean(fullPath)
+        const fullPath = `${normRoot}${sep}${item.path.replace(/[\\/]/g, sep)}`
+        reloadPromises.push(reloadFileIfClean(fullPath))
       }
+      await Promise.all(reloadPromises)
       for (const item of untrackedItems) {
-        await invoke('git_discard', { repoPath: root, relPath: item.path, isUntracked: true })
-        const fullPath = `${normRoot}${sep}${item.path.replace(/\//g, sep)}`
+        const fullPath = `${normRoot}${sep}${item.path.replace(/[\\/]/g, sep)}`
         closeFilesMatching(fullPath)
       }
-      await refreshGitStatus()
-      scanProjectFiles(true).catch(() => {})
+      if (untrackedItems.length > 0) {
+        scanProjectFiles(true).catch(() => {})
+      }
       return true
     } catch (e: any) {
       await showAppAlert(`Gagal membatalkan perubahan: ${e?.message || e}`, 'Git Error')
       return false
+    } finally {
+      await refreshGitStatus()
     }
   }
 
@@ -671,29 +775,32 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value?.folderPath
     if (!root || !isTauri.value) return false
     const ok = await showAppConfirm(
-      `Batalkan semua perubahan pada file "${relPath}"? Tindakan ini tidak dapat dibatalkan.`,
-      'Batalkan Perubahan',
+      isUntracked
+        ? `Hapus permanen file untracked "${relPath}" dari disk? Tindakan ini tidak dapat dibatalkan.`
+        : `Batalkan semua perubahan pada file "${relPath}"? Tindakan ini tidak dapat dibatalkan.`,
+      isUntracked ? 'Hapus File Untracked' : 'Batalkan Perubahan',
       'destructive',
-      'Batalkan Perubahan'
+      isUntracked ? 'Hapus File' : 'Batalkan Perubahan'
     )
     if (!ok) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_discard', { repoPath: root, relPath, isUntracked })
-      const sep = root.includes('\\') ? '\\' : '/'
-      const fullPath = `${root.replace(/[\\/]+$/, '')}${sep}${relPath.replace(/\//g, sep)}`
+      const sep = getPathSep(root)
+      const fullPath = `${root.replace(/[\\/]+$/, '')}${sep}${relPath.replace(/[\\/]/g, sep)}`
       const { reloadFileIfClean, closeFilesMatching } = useEditorStore()
       if (isUntracked) {
         closeFilesMatching(fullPath)
+        refreshFolder(getParentDirPath(fullPath))
+        scanProjectFiles(true).catch(() => {})
       } else {
         await reloadFileIfClean(fullPath)
       }
-      await refreshGitStatus()
-      scanProjectFiles(true).catch(() => {})
       return true
     } catch (e: any) {
       await showAppAlert(`Gagal membatalkan perubahan: ${e?.message || e}`, 'Git Error')
       return false
+    } finally {
+      await refreshGitStatus()
     }
   }
 
@@ -702,7 +809,6 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return { success: false, error: 'Tauri required' }
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const output = await invoke<string>('git_push', { repoPath: root })
       await refreshGitStatus()
       return { success: true, output }
@@ -716,7 +822,6 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return { success: false, error: 'Tauri required' }
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const output = await invoke<string>('git_pull', { repoPath: root })
       await refreshGitStatus()
       scanProjectFiles(true).catch(() => {})
@@ -731,10 +836,9 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return ''
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const content = await invoke<string>('git_get_file_head', { repoPath: root, relPath })
       return content || ''
-    } catch (e) {
+    } catch {
       return ''
     }
   }
@@ -744,10 +848,9 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return ''
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const content = await invoke<string>('git_get_file_index', { repoPath: root, relPath })
       return content || ''
-    } catch (e) {
+    } catch {
       return ''
     }
   }
@@ -757,11 +860,10 @@ export const useProjectExplorer = () => {
     const root = activeWorkstation.value.folderPath
     if (!root || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('git_stage_content', { repoPath: root, relPath, content })
       await refreshGitStatus()
       return true
-    } catch (e) {
+    } catch {
       return false
     }
   }
@@ -770,81 +872,117 @@ export const useProjectExplorer = () => {
   const scanProjectFiles = async (force = false) => {
     const root = activeWorkstation.value?.folderPath
     if (!root || !isTauri.value) {
+      scanFilesSeq++
       projectFileList.value = []
       lastScannedFolder.value = ''
+      isScanningFiles.value = false
       return
     }
 
-    if (!force && lastScannedFolder.value === root && projectFileList.value.length > 0) {
+    const targetKey = normalizePathLower(root)
+    if (!force && normalizePathLower(lastScannedFolder.value) === targetKey && projectFileList.value.length > 0) {
       return
     }
 
+    const seq = ++scanFilesSeq
     isScanningFiles.value = true
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const files = await invoke<string[]>('list_all_files', { rootPath: root, maxFiles: 3000 })
+      if (seq !== scanFilesSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) {
+        return
+      }
       projectFileList.value = files || []
-      lastScannedFolder.value = root
+      lastScannedFolder.value = targetKey
     } catch (e) {
+      if (seq !== scanFilesSeq) return
       console.warn('scanProjectFiles error:', e)
       projectFileList.value = []
       lastScannedFolder.value = ''
     } finally {
-      isScanningFiles.value = false
+      if (seq === scanFilesSeq) {
+        isScanningFiles.value = false
+      }
     }
   }
 
-  // Global search in files (Ctrl+Shift+F)
+  // Global search in files (Ctrl+Shift+F) — backed by Rust linear-time regex & cancellation
   const searchInFiles = async (
     query: string,
     matchCase = false,
-    maxResults = 200
+    maxResults = 200,
+    options?: SearchInFilesOptions
   ): Promise<SearchResultItem[]> => {
-    const root = activeWorkstation.value.folderPath
-    if (!root || !query.trim() || !isTauri.value) {
+    const root = activeWorkstation.value?.folderPath
+    lastSearchError.value = null
+    if (!root || !isTauri.value) {
+      return []
+    }
+    if (!query || (!options?.useRegex && !query.trim())) {
       return []
     }
 
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const results = await invoke<SearchResultItem[]>('search_in_files', {
         rootPath: root,
         query,
         matchCase,
-        maxResults
+        maxResults,
+        useRegex: options?.useRegex ?? false,
+        wholeWord: options?.wholeWord ?? false,
+        includePatterns: options?.includePatterns && options.includePatterns.length > 0 ? options.includePatterns : null,
+        excludePatterns: options?.excludePatterns && options.excludePatterns.length > 0 ? options.excludePatterns : null,
+        searchId: options?.searchId ?? null
       })
       return results || []
-    } catch (e) {
+    } catch (e: any) {
+      const msg = e?.message || String(e)
+      lastSearchError.value = msg
       console.error('searchInFiles error:', e)
+      if (options?.throwOnError) {
+        throw e
+      }
       return []
     }
   }
 
-  // Global Replace in files
+  const cancelSearch = async () => {
+    if (!isTauri.value) return
+    try {
+      await invoke('cancel_search')
+    } catch {
+      // Abaikan jika command belum tersedia
+    }
+  }
+
+  // Global Replace in files — backed by Rust regex / backreferences / preserveCase / symlink containment
   const replaceInFiles = async (
     query: string,
     replacement: string,
     matchCase = false,
-    targetFiles?: string[]
+    targetFiles?: string[],
+    options?: ReplaceInFilesOptions
   ): Promise<{ success: boolean; count?: number; error?: string }> => {
-    const root = activeWorkstation.value.folderPath
+    const root = activeWorkstation.value?.folderPath
     if (!root || !query || !isTauri.value) {
       return { success: false, error: 'Tauri atau folder root tidak tersedia' }
     }
 
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const count = await invoke<number>('replace_in_files', {
         rootPath: root,
         query,
         replacement,
         matchCase,
-        targetFiles
+        targetFiles: targetFiles && targetFiles.length > 0 ? targetFiles : null,
+        useRegex: options?.useRegex ?? false,
+        wholeWord: options?.wholeWord ?? false,
+        preserveCase: options?.preserveCase ?? false
       })
-      await refreshGitStatus()
       return { success: true, count }
     } catch (e: any) {
-      return { success: false, error: e?.message || e || 'Gagal replace' }
+      return { success: false, error: e?.message || String(e) || 'Gagal replace' }
+    } finally {
+      await refreshGitStatus()
     }
   }
 
@@ -852,7 +990,6 @@ export const useProjectExplorer = () => {
   const revealInExplorer = async (path: string): Promise<boolean> => {
     if (!path || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('reveal_in_explorer', { path })
       return true
     } catch (e) {
@@ -865,7 +1002,6 @@ export const useProjectExplorer = () => {
   const openPathDefault = async (path: string): Promise<boolean> => {
     if (!path || !isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('open_path_default', { path })
       return true
     } catch (e) {
@@ -876,15 +1012,16 @@ export const useProjectExplorer = () => {
 
   const isEntryOrChildrenChanged = (entry: FileEntry, rootPath: string): boolean => {
     if (!rootPath) return false
-    const normRoot = normalizeFolderPath(rootPath)
-    const normEntry = normalizeFolderPath(entry.path)
-    const normRootLower = normRoot.toLowerCase()
-    const normEntryLower = normEntry.toLowerCase()
-    const relLower = normEntryLower.startsWith(`${normRootLower}/`)
-      ? normEntryLower.slice(normRootLower.length + 1)
-      : normEntryLower === normRootLower
-        ? ''
-        : entry.name.toLowerCase()
+    const normRootLower = normalizePathLower(rootPath)
+    const normEntryLower = normalizePathLower(entry.path)
+    let relLower = ''
+    if (normEntryLower === normRootLower) {
+      relLower = ''
+    } else if (normEntryLower.startsWith(`${normRootLower}/`)) {
+      relLower = normEntryLower.slice(normRootLower.length + 1)
+    } else {
+      return false
+    }
 
     if (!entry.is_dir) {
       return !!gitStatusMapLower.value[relLower]
@@ -898,9 +1035,9 @@ export const useProjectExplorer = () => {
   const createFile = async (filePath: string): Promise<boolean> => {
     if (!isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('create_file', { path: filePath })
       invalidateMissingImport(filePath)
+      refreshFolder(getParentDirPath(filePath))
       await refreshGitStatus()
       scanProjectFiles(true).catch(() => {})
       return true
@@ -914,8 +1051,8 @@ export const useProjectExplorer = () => {
   const createFolder = async (dirPath: string): Promise<boolean> => {
     if (!isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('create_dir', { path: dirPath })
+      refreshFolder(getParentDirPath(dirPath))
       return true
     } catch (e: any) {
       await showAppAlert(e?.message || e || 'Gagal membuat folder', 'Folder Error')
@@ -927,7 +1064,6 @@ export const useProjectExplorer = () => {
   const renamePath = async (oldPath: string, newPath: string): Promise<boolean> => {
     if (!isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('rename_path', { oldPath, newPath })
       invalidateMissingImport(oldPath)
       invalidateMissingImport(newPath)
@@ -935,6 +1071,12 @@ export const useProjectExplorer = () => {
         const { updateFilePath } = useEditorStore()
         updateFilePath(oldPath, newPath)
       } catch {}
+      const oldParent = getParentDirPath(oldPath)
+      const newParent = getParentDirPath(newPath)
+      if (oldParent) refreshFolder(oldParent)
+      if (newParent && normalizePathLower(newParent) !== normalizePathLower(oldParent)) {
+        refreshFolder(newParent)
+      }
       await refreshGitStatus()
       scanProjectFiles(true).catch(() => {})
       return true
@@ -948,8 +1090,8 @@ export const useProjectExplorer = () => {
   const copyPath = async (src: string, dst: string): Promise<boolean> => {
     if (!isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('copy_path', { src, dst })
+      refreshFolder(getParentDirPath(dst))
       await refreshGitStatus()
       scanProjectFiles(true).catch(() => {})
       return true
@@ -963,19 +1105,31 @@ export const useProjectExplorer = () => {
   const checkPathExists = async (path: string): Promise<boolean> => {
     if (!isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       return await invoke<boolean>('path_exists', { path })
     } catch {
       return false
     }
   }
 
-  // Get available unique path to avoid collisions
+  // Get available unique path to avoid collisions via single readDirectory IPC + Set
   const getAvailablePath = async (parentDir: string, originalName: string, isDir: boolean): Promise<string> => {
-    const sep = parentDir.includes('/') ? '/' : '\\'
-    let targetPath = `${parentDir.replace(/[\\/]+$/, '')}${sep}${originalName}`
-    const exists = await checkPathExists(targetPath)
-    if (!exists) return targetPath
+    const cleanParent = parentDir.replace(/[\\/]+$/, '')
+    const sep = getPathSep(parentDir)
+    let existingNames: Set<string>
+
+    try {
+      const entries = await readDirectory(parentDir)
+      existingNames = new Set(entries.map(e => e.name.toLowerCase()))
+    } catch {
+      existingNames = new Set()
+    }
+
+    if (!existingNames.has(originalName.toLowerCase())) {
+      const candidate = `${cleanParent}${sep}${originalName}`
+      if (existingNames.size > 0 || !(await checkPathExists(candidate))) {
+        return candidate
+      }
+    }
 
     let stem = originalName
     let ext = ''
@@ -985,15 +1139,13 @@ export const useProjectExplorer = () => {
       ext = originalName.substring(lastDot)
     }
 
-    let counter = 1
-    while (counter < 1000) {
+    for (let counter = 1; counter < 1000; counter++) {
       const candidateName = `${stem} copy${counter > 1 ? ` ${counter}` : ''}${ext}`
-      targetPath = `${parentDir.replace(/[\\/]+$/, '')}${sep}${candidateName}`
-      const candidateExists = await checkPathExists(targetPath)
-      if (!candidateExists) return targetPath
-      counter++
+      if (!existingNames.has(candidateName.toLowerCase())) {
+        return `${cleanParent}${sep}${candidateName}`
+      }
     }
-    return `${parentDir.replace(/[\\/]+$/, '')}${sep}${stem}_${Date.now()}${ext}`
+    return `${cleanParent}${sep}${stem}_${Date.now()}${ext}`
   }
 
   // Clipboard operations
@@ -1008,7 +1160,7 @@ export const useProjectExplorer = () => {
   const pasteToTarget = async (targetFolder: string): Promise<boolean> => {
     if (!fileClipboard.value) return false
     const { entry, mode } = fileClipboard.value
-    const sep = targetFolder.includes('/') ? '/' : '\\'
+    const sep = getPathSep(targetFolder)
 
     // Prevent pasting folder into itself or child
     if (entry.is_dir && isSameOrSubpath(targetFolder, entry.path)) {
@@ -1020,10 +1172,8 @@ export const useProjectExplorer = () => {
       const dstPath = await getAvailablePath(targetFolder, entry.name, entry.is_dir)
       return await copyPath(entry.path, dstPath)
     } else if (mode === 'cut') {
-      const sourceParent = entry.path.substring(0, Math.max(entry.path.lastIndexOf('\\'), entry.path.lastIndexOf('/')))
-      const normSourceParent = sourceParent.replace(/\\/g, '/').toLowerCase()
-      const normTargetDir = targetFolder.replace(/\\/g, '/').toLowerCase()
-      if (normSourceParent === normTargetDir) {
+      const sourceParent = getParentDirPath(entry.path)
+      if (normalizePathLower(sourceParent) === normalizePathLower(targetFolder)) {
         fileClipboard.value = null
         return true
       }
@@ -1045,7 +1195,7 @@ export const useProjectExplorer = () => {
   }
 
   const duplicateEntry = async (entry: FileEntry): Promise<boolean> => {
-    const parentDir = entry.path.substring(0, Math.max(entry.path.lastIndexOf('\\'), entry.path.lastIndexOf('/')))
+    const parentDir = getParentDirPath(entry.path)
     const dstPath = await getAvailablePath(parentDir, entry.name, entry.is_dir)
     return await copyPath(entry.path, dstPath)
   }
@@ -1062,15 +1212,15 @@ export const useProjectExplorer = () => {
       return false
     }
 
-    const sourceParent = sourcePath.substring(0, Math.max(sourcePath.lastIndexOf('\\'), sourcePath.lastIndexOf('/')))
+    const sourceParent = getParentDirPath(sourcePath)
     if (normalizePathLower(sourceParent) === normalizePathLower(targetDir)) {
       return false
     }
 
-    const fileName = sourcePath.split(/[\\/]/).pop() || ''
+    const fileName = sourcePath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''
     if (!fileName) return false
 
-    const targetDirName = targetDir.split(/[\\/]/).pop() || targetDir
+    const targetDirName = targetDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || targetDir
     const confirmed = await showAppConfirm(
       `Pindahkan "${fileName}" ke folder "${targetDirName}"?`,
       'Pindahkan Berkas',
@@ -1090,7 +1240,7 @@ export const useProjectExplorer = () => {
       }
     }
 
-    const sep = targetDir.includes('/') ? '/' : '\\'
+    const sep = getPathSep(targetDir)
     let targetPath = `${targetDir.replace(/[\\/]+$/, '')}${sep}${fileName}`
     const exists = await checkPathExists(targetPath)
     if (exists) {
@@ -1104,12 +1254,12 @@ export const useProjectExplorer = () => {
   const deletePath = async (targetPath: string): Promise<boolean> => {
     if (!isTauri.value) return false
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       await invoke('delete_path', { path: targetPath })
       try {
         const { closeFilesMatching } = useEditorStore()
         closeFilesMatching(targetPath)
       } catch {}
+      refreshFolder(getParentDirPath(targetPath))
       await refreshGitStatus()
       scanProjectFiles(true).catch(() => {})
       return true
@@ -1127,7 +1277,6 @@ export const useProjectExplorer = () => {
     }
 
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       const output = await invoke<string>('git_commit', { repoPath: root, message })
       await refreshGitStatus()
       await fetchCommitLogs()
@@ -1150,19 +1299,28 @@ export const useProjectExplorer = () => {
   // Set active workstation folder + Auto-sync terminal CWD
   const setWorkstationFolder = async (folderPath: string) => {
     if (!folderPath) return
+    const seq = ++setFolderSeq
+    const targetKey = normalizePathLower(folderPath)
+    const prevKey = normalizePathLower(activeWorkstation.value?.folderPath || '')
     const folderName = folderPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folderPath
+
     activeWorkstation.value.folderPath = folderPath
     activeWorkstation.value.name = folderName
 
-    // Segera bersihkan indeks file project lama agar tidak tampil hasil stale
+    // Segera batalkan pencarian & bersihkan indeks lama agar tidak tampil hasil stale
+    void cancelSearch()
     projectFileList.value = []
     lastScannedFolder.value = ''
+    if (prevKey !== targetKey) {
+      clearGitState()
+      gitBranchesList.value = []
+      gitCommitLogs.value = []
+    }
 
     const { settings } = useSettingsStore()
     for (const term of activeWorkstation.value.terminals) {
       term.cwd = folderPath
       updateTerminalCwd(term.id, folderPath)
-      // Jangan injeksi cd mentah ke terminal yang sibuk, WSL, atau shell yang tidak dikenali
       if (term.lastCommand) continue
       const shell = term.shell || settings.value.defaultShell
       const cdCmd = buildSafeCdCommand(folderPath, shell)
@@ -1174,23 +1332,27 @@ export const useProjectExplorer = () => {
     saveSession(false)
     saveRecentProject(folderPath)
     await loadExpandedFolders(folderPath)
+    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
 
-    // Restore editor session dari .mytermin/workspace.json jika ada
     try {
       const { restoreProjectEditorSession } = useEditorStore()
       await restoreProjectEditorSession(folderPath)
     } catch {
       // Abaikan jika store belum siap
     }
+    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
 
     await refreshGitStatus()
+    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
     await fetchBranches()
+    if (seq !== setFolderSeq || normalizePathLower(activeWorkstation.value?.folderPath || '') !== targetKey) return
     await fetchCommitLogs()
   }
 
   return {
     expandedFoldersMap,
     explorerRefreshVersion,
+    explorerDirtyFolders,
     loadExpandedFolders,
     saveExpandedFolders,
     isFolderExpanded,
@@ -1198,6 +1360,7 @@ export const useProjectExplorer = () => {
     toggleFolderExpanded,
     collapseAllFolders,
     refreshExplorerTree,
+    refreshFolder,
     gitStatusMap,
     gitStatusMapLower,
     changedFoldersSet,
@@ -1208,6 +1371,7 @@ export const useProjectExplorer = () => {
     changedFilesList,
     projectFileList,
     isScanningFiles,
+    lastSearchError,
     recentProjects,
     loadRecentProjects,
     removeRecentProject,
@@ -1233,6 +1397,7 @@ export const useProjectExplorer = () => {
     stageContent,
     scanProjectFiles,
     searchInFiles,
+    cancelSearch,
     replaceInFiles,
     revealInExplorer,
     openPathDefault,
