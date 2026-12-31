@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { invoke } from '@tauri-apps/api/core'
 import { TERMINAL_THEMES } from '~/composables/useThemes'
 import {
   Check,
@@ -21,7 +22,8 @@ import {
   Info,
   Key,
   Eye,
-  EyeOff
+  EyeOff,
+  FolderOpen
 } from 'lucide-vue-next'
 import { DEFAULT_KEYBINDINGS, type KeybindingConfig, type ShellOption, type CustomTheme, type EnvEntry } from '~/types/terminal'
 import { requestDesktopNotification } from '~/composables/useSettingsStore'
@@ -43,8 +45,56 @@ const { clearSavedSession, activeWorkstation } = useWorkspaceStore()
 const { getAvailableShells } = useTauriPty()
 const { config, configPath, envEntries, saveState, loadConfig, saveConfig, loadEnvFile, checkEnvSecretExposure, reset: resetProjectConfig } = useProjectConfig()
 const { entries: logEntries, runtimeErrors, clear: clearLogs, collectDebugInfo } = useDiagnostics()
-const { copyToClipboard } = useTauriPty()
+const { copyToClipboard, isTauri } = useTauriPty()
 const { showAppAlert } = useAppDialog()
+
+interface ExplorerIntegrationStatus {
+  supported: boolean
+  filesEnabled: boolean
+  foldersEnabled: boolean
+}
+
+const explorerStatus = ref<ExplorerIntegrationStatus>({
+  supported: false,
+  filesEnabled: false,
+  foldersEnabled: false
+})
+const explorerBusy = ref<'files' | 'folders' | null>(null)
+
+const loadExplorerIntegrationStatus = async () => {
+  if (!isTauri.value) return
+  try {
+    explorerStatus.value = await invoke<ExplorerIntegrationStatus>('get_explorer_integration_status')
+  } catch {
+    explorerStatus.value = { supported: false, filesEnabled: false, foldersEnabled: false }
+  }
+}
+
+const toggleExplorerFiles = async (enabled: boolean) => {
+  if (!isTauri.value || explorerBusy.value) return
+  explorerBusy.value = 'files'
+  try {
+    const res = await invoke<boolean>('set_explorer_file_context_menu', { enabled })
+    explorerStatus.value.filesEnabled = res
+  } catch (e: any) {
+    await showAppAlert(`Gagal memperbarui menu klik kanan file: ${e?.message || e}`, 'Integrasi Windows Explorer')
+  } finally {
+    explorerBusy.value = null
+  }
+}
+
+const toggleExplorerFolders = async (enabled: boolean) => {
+  if (!isTauri.value || explorerBusy.value) return
+  explorerBusy.value = 'folders'
+  try {
+    const res = await invoke<boolean>('set_explorer_folder_context_menu', { enabled })
+    explorerStatus.value.foldersEnabled = res
+  } catch (e: any) {
+    await showAppAlert(`Gagal memperbarui menu klik kanan folder: ${e?.message || e}`, 'Integrasi Windows Explorer')
+  } finally {
+    explorerBusy.value = null
+  }
+}
 
 const shells = ref<ShellOption[]>([])
 let shellsLoaded = false
@@ -108,6 +158,7 @@ watch(
     if (props.initialTab) activeTab.value = props.initialTab
     customFontValue.value = settings.value.fontFamily || ''
     ensureShellsLoaded()
+    void loadExplorerIntegrationStatus()
     await loadProjectConfigForFolder(activeWorkstation.value?.folderPath)
   },
   { immediate: true }
@@ -956,6 +1007,36 @@ const scrollback = computed({
               </button>
             </div>
           </div>
+        </UiSettingsGroup>
+
+        <UiSettingsGroup
+          v-if="isTauri && explorerStatus.supported"
+          title="Integrasi Windows Explorer"
+          description="Tambahkan opsi klik kanan langsung di File Explorer (tanpa perlu reinstall atau Administrator)"
+        >
+          <template #icon><FolderOpen class="h-3.5 w-3.5 text-emerald-400" /></template>
+
+          <UiSettingRow
+            label="Menu Klik Kanan File"
+            hint="Tampilkan 'Open with MyTermin' saat klik kanan file apa pun (semua bahasa pemrograman & teks) dan daftarkan di menu Open with"
+          >
+            <UiSwitch
+              :model-value="explorerStatus.filesEnabled"
+              :disabled="explorerBusy !== null"
+              @update:model-value="toggleExplorerFiles"
+            />
+          </UiSettingRow>
+
+          <UiSettingRow
+            label="Menu Klik Kanan Folder"
+            hint="Tampilkan 'Open Folder in MyTermin' saat klik kanan folder atau area kosong di dalam folder"
+          >
+            <UiSwitch
+              :model-value="explorerStatus.foldersEnabled"
+              :disabled="explorerBusy !== null"
+              @update:model-value="toggleExplorerFolders"
+            />
+          </UiSettingRow>
         </UiSettingsGroup>
 
         <UiSettingsGroup title="Data Sesi" description="Hapus state sesi terminal yang tersimpan">

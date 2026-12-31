@@ -1,15 +1,15 @@
 {
-  "version": "0.2.33",
-  "notes": "Release v0.2.33 - Pindah UI pembaruan aplikasi ke status bar/modal/Command Palette, redesign Approve/Reject diff ala VS Code, dan optimasi besar performa/memori/bundle (lazy Monaco, dedup Git refresh, pure-PowerShell git prompt, release LTO, trim deps Rust & npm).",
-  "pub_date": "2026-12-31T16:19:29.681Z",
+  "version": "0.2.34",
+  "notes": "Release v0.2.34 - Integrasi Windows File Explorer: fileAssociations untuk 220 ekstensi bahasa pemrograman/teks (Open with), toggle context menu klik kanan file & folder di Settings (HKCU tanpa Admin/reinstall), dan dukungan single-instance untuk membuka file/folder di jendela MyTermin yang aktif.",
+  "pub_date": "2026-12-31T16:40:24.938Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVk2ejY4SXhlZXRNOGxVaUkzMlByQ2VrUVI0dmV1ME51bHlLb0w1NHZkMWZ0MHRmNUJLaDZLNTRsaHJpYm9KelY5bHBQUWxxaDBlVlQrTFQzTysycXdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzMzOTY0CWZpbGU6TXlUZXJtaW5fMC4yLjMzX3g2NC1zZXR1cC5leGUKTXU0b0Z6RUhvcktZVXJtSHZhUVBYazhYTXBnQ3BwWjdhNGFGQ0tvdkpSRWN0SThrcmxmakNGa1RJVGJaVnBXRXVVRk5UOGZXUUw1T3JBd1FNd2t2RHc9PQo=",
-      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.33/MyTermin_0.2.33_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVMvU2VYT2czODdvalRnMmYyTWszb1lGNlNTZmlJR1hZNkdtRUNJbkxHUWY5bTB5aXFuRDR2L3Brb2lDdUU0SzZYaEk2R0c3SWJkWjZjRUhnc1VlM3dnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM1MjIxCWZpbGU6TXlUZXJtaW5fMC4yLjM0X3g2NC1zZXR1cC5leGUKTDl6UGtWVWFmYWxOc2htL0svWHBtSVZieU9sQmhFL0JzMHpsRlByaEpaQWVUS3RtL0NmZ21LbGlCYWV0RDFZNm1Iazc5OUdiUHNLM3h3clZRVk5CQ3c9PQo=",
+      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.34/MyTermin_0.2.34_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVk2ejY4SXhlZXRNOGxVaUkzMlByQ2VrUVI0dmV1ME51bHlLb0w1NHZkMWZ0MHRmNUJLaDZLNTRsaHJpYm9KelY5bHBQUWxxaDBlVlQrTFQzTysycXdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzMzOTY0CWZpbGU6TXlUZXJtaW5fMC4yLjMzX3g2NC1zZXR1cC5leGUKTXU0b0Z6RUhvcktZVXJtSHZhUVBYazhYTXBnQ3BwWjdhNGFGQ0tvdkpSRWN0SThrcmxmakNGa1RJVGJaVnBXRXVVRk5UOGZXUUw1T3JBd1FNd2t2RHc9PQo=",
-      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.33/MyTermin_0.2.33_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRcjU5M1ZFMWtCZVMvU2VYT2czODdvalRnMmYyTWszb1lGNlNTZmlJR1hZNkdtRUNJbkxHUWY5bTB5aXFuRDR2L3Brb2lDdUU0SzZYaEk2R0c3SWJkWjZjRUhnc1VlM3dnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzM1MjIxCWZpbGU6TXlUZXJtaW5fMC4yLjM0X3g2NC1zZXR1cC5leGUKTDl6UGtWVWFmYWxOc2htL0svWHBtSVZieU9sQmhFL0JzMHpsRlByaEpaQWVUS3RtL0NmZ21LbGlCYWV0RDFZNm1Iazc5OUdiUHNLM3h3clZRVk5CQ3c9PQo=",
+      "url": "https://github.com/harian12/MyTermin/releases/download/v0.2.34/MyTermin_0.2.34_x64-setup.exe"
     }
   }
 }

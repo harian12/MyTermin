@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { defineAsyncComponent, watchEffect, type Ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { PhysicalSize, PhysicalPosition } from '@tauri-apps/api/dpi'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { isSamePath } from '~/utils/pathContainment'
 import { GitBranch, GitCommit, FolderOpen, Rows2, Columns2, ArrowLeftRight, Sparkles, ArrowDown, ArrowUp, FileEdit, RefreshCw, Loader2 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '~/composables/useWorkspaceStore'
 import { useEditorStore } from '~/composables/useEditorStore'
@@ -36,6 +38,8 @@ const {
   workstations,
   activeWorkstationId,
   activeWorkstation,
+  addWorkstation,
+  switchWorkstation,
   removeWorkstation,
   terminals,
   renameTerminal,
@@ -74,6 +78,7 @@ const {
   saveLayoutPrefs,
   swapEditorTerminal,
   openFiles,
+  openFile,
   lastFocusedPane,
   activeFile,
   activeFileId,
@@ -90,7 +95,7 @@ const {
   reloadFile,
   saveAll
 } = useEditorStore()
-const { gitBranch, gitOverview, refreshGitStatus, startGitPolling, stopGitPolling, fetchBranches, pullGit, pushGit } = useProjectExplorer()
+const { gitBranch, gitOverview, refreshGitStatus, setWorkstationFolder, startGitPolling, stopGitPolling, fetchBranches, pullGit, pushGit } = useProjectExplorer()
 const { aheadBehind, fetchAll } = useGitExtras()
 const {
   runningCount: actionsRunningCount,
@@ -271,6 +276,38 @@ const { isOpen: isCommandPaletteOpen, togglePalette, openPalette } = useCommandP
 const WINDOW_STATE_KEY = 'mytermin_window_state_v1'
 let windowStateTimer: any = null
 let unlistenResize: (() => void) | null = null
+let unlistenOpenPaths: (() => void) | null = null
+
+interface ExternalOpenTarget {
+  path: string
+  isDir: boolean
+}
+
+const handleExternalOpenTargets = async (targets: ExternalOpenTarget[]) => {
+  if (!Array.isArray(targets) || targets.length === 0) return
+
+  const dirs = targets.filter(t => t.isDir && t.path)
+  const files = targets.filter(t => !t.isDir && t.path)
+
+  for (const dir of dirs) {
+    const existingWs = workstations.value.find(w => w.folderPath && isSamePath(w.folderPath, dir.path))
+    if (existingWs) {
+      switchWorkstation(existingWs.id)
+      continue
+    }
+    const folderName = dir.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || dir.path
+    if (!activeWorkstation.value?.folderPath) {
+      await setWorkstationFolder(dir.path)
+    } else {
+      addWorkstation(folderName, currentLayout.value || 'single', [{ id: '', title: 'Terminal 1', cwd: dir.path }])
+      await setWorkstationFolder(dir.path)
+    }
+  }
+
+  for (const file of files) {
+    await openFile(file.path)
+  }
+}
 let unlistenMove: (() => void) | null = null
 let unlistenClose: (() => void) | null = null
 let allowWindowClose = false
@@ -1012,6 +1049,27 @@ onMounted(async () => {
     resetProjectConfig()
   }
 
+  // Tangani file/folder yang dibuka dari Windows Explorer (double-click / Open with / klik kanan)
+  if (isTauri.value) {
+    try {
+      unlistenOpenPaths = await listen<ExternalOpenTarget[]>('mytermin-open-paths', (event) => {
+        if (Array.isArray(event.payload) && event.payload.length > 0) {
+          void handleExternalOpenTargets(event.payload)
+        }
+      })
+    } catch (e) {
+      console.warn('Failed to listen for open-paths event:', e)
+    }
+    try {
+      const startupTargets = await invoke<ExternalOpenTarget[]>('consume_startup_paths')
+      if (Array.isArray(startupTargets) && startupTargets.length > 0) {
+        await handleExternalOpenTargets(startupTargets)
+      }
+    } catch (e) {
+      console.warn('Consume startup paths failed:', e)
+    }
+  }
+
   // Onboarding hanya sekali per instalasi.
   if (!isBlank && settings.value.firstRunDone !== true) {
     isOnboardingOpen.value = true
@@ -1112,6 +1170,8 @@ onBeforeUnmount(() => {
   unlistenMove = null
   unlistenClose?.()
   unlistenClose = null
+  unlistenOpenPaths?.()
+  unlistenOpenPaths = null
   stopPortPolling('app')
   stopGitPolling()
   window.removeEventListener('keydown', handleKeydown, true)

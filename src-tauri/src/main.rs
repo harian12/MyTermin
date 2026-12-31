@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 async fn run_blocking<F, T>(f: F) -> Result<T, String>
 where
@@ -4703,6 +4705,303 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
     }).await
 }
 
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenTarget {
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerIntegrationStatus {
+    pub supported: bool,
+    pub files_enabled: bool,
+    pub folders_enabled: bool,
+}
+
+struct PendingStartupPaths {
+    paths: Mutex<Vec<OpenTarget>>,
+    frontend_ready: AtomicBool,
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(stripped) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", stripped)
+    } else if let Some(stripped) = path.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+fn extract_candidate_paths(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after_double_dash = false;
+    for raw in args.iter().skip(1) {
+        let trimmed = raw.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !after_double_dash {
+            if trimmed == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if trimmed.starts_with('-') {
+                continue;
+            }
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+fn resolve_open_targets(args: &[String], base_dir: Option<&str>) -> Vec<OpenTarget> {
+    let candidates = extract_candidate_paths(args);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+
+    for cand in candidates {
+        let raw_path = std::path::PathBuf::from(&cand);
+        let full_path = if raw_path.is_absolute() {
+            raw_path
+        } else if let Some(base) = base_dir.filter(|b| !b.is_empty()) {
+            Path::new(base).join(&raw_path)
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(&raw_path),
+                Err(_) => raw_path,
+            }
+        };
+
+        let meta = match std::fs::metadata(&full_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+
+        let resolved = std::fs::canonicalize(&full_path).unwrap_or(full_path);
+        let cleaned = strip_windows_verbatim_prefix(&resolved.to_string_lossy());
+        let dedup_key = if cfg!(windows) {
+            cleaned.replace('\\', "/").to_lowercase()
+        } else {
+            cleaned.clone()
+        };
+
+        if seen.insert(dedup_key) {
+            targets.push(OpenTarget {
+                path: cleaned,
+                is_dir: meta.is_dir(),
+            });
+        }
+    }
+
+    targets
+}
+
+#[tauri::command]
+async fn consume_startup_paths(state: State<'_, PendingStartupPaths>) -> Result<Vec<OpenTarget>, String> {
+    let mut guard = state.paths.lock().map_err(|_| "Lock error".to_string())?;
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    Ok(std::mem::take(&mut *guard))
+}
+
+#[cfg(windows)]
+mod win_explorer_registry {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+
+    const FILE_KEY: &str = r"Software\Classes\*\shell\MyTermin";
+    const APP_KEY: &str = r"Software\Classes\Applications\mytermin.exe";
+    const DIR_KEY: &str = r"Software\Classes\Directory\shell\MyTermin";
+    const DIR_BG_KEY: &str = r"Software\Classes\Directory\Background\shell\MyTermin";
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn key_exists(subkey: &str) -> bool {
+        let wide = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) == ERROR_SUCCESS {
+                let _ = RegCloseKey(hkey);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn set_sz_value(subkey: &str, name: Option<&str>, value: &str) -> Result<(), String> {
+        let key_wide = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_wide.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("Gagal membuat registry key {}: {:?}", subkey, status));
+        }
+
+        let val_wide = to_wide(value);
+        let byte_slice: &[u8] = unsafe {
+            std::slice::from_raw_parts(val_wide.as_ptr() as *const u8, val_wide.len() * 2)
+        };
+        let name_wide = name.map(to_wide);
+        let name_ptr = match &name_wide {
+            Some(w) => PCWSTR(w.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        let write_status = unsafe { RegSetValueExW(hkey, name_ptr, 0, REG_SZ, Some(byte_slice)) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if write_status != ERROR_SUCCESS {
+            return Err(format!("Gagal menulis registry value {}: {:?}", subkey, write_status));
+        }
+        Ok(())
+    }
+
+    fn delete_tree(subkey: &str) -> Result<(), String> {
+        if !key_exists(subkey) {
+            return Ok(());
+        }
+        let wide = to_wide(subkey);
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr())) };
+        if status != ERROR_SUCCESS {
+            return Err(format!("Gagal menghapus registry key {}: {:?}", subkey, status));
+        }
+        Ok(())
+    }
+
+    fn current_exe_str() -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("Gagal mendeteksi path exe: {}", e))?;
+        Ok(super::strip_windows_verbatim_prefix(&exe.to_string_lossy()))
+    }
+
+    fn notify_shell() {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+    }
+
+    pub fn get_status() -> super::ExplorerIntegrationStatus {
+        super::ExplorerIntegrationStatus {
+            supported: true,
+            files_enabled: key_exists(FILE_KEY),
+            folders_enabled: key_exists(DIR_KEY) && key_exists(DIR_BG_KEY),
+        }
+    }
+
+    pub fn set_files(enabled: bool) -> Result<bool, String> {
+        if enabled {
+            let exe = current_exe_str()?;
+            let icon = format!("\"{}\",0", exe);
+            let cmd = format!("\"{}\" \"%1\"", exe);
+            set_sz_value(FILE_KEY, None, "Open with MyTermin")?;
+            set_sz_value(FILE_KEY, Some("Icon"), &icon)?;
+            set_sz_value(&format!(r"{}\command", FILE_KEY), None, &cmd)?;
+
+            // Daftarkan juga ke HKCU Applications agar muncul rapi di menu "Open with" tanpa reinstall
+            set_sz_value(APP_KEY, Some("FriendlyAppName"), "MyTermin")?;
+            set_sz_value(&format!(r"{}\DefaultIcon", APP_KEY), None, &icon)?;
+            set_sz_value(&format!(r"{}\shell\open\command", APP_KEY), None, &cmd)?;
+        } else {
+            delete_tree(FILE_KEY)?;
+            delete_tree(APP_KEY)?;
+        }
+        notify_shell();
+        Ok(enabled)
+    }
+
+    pub fn set_folders(enabled: bool) -> Result<bool, String> {
+        if enabled {
+            let exe = current_exe_str()?;
+            let icon = format!("\"{}\",0", exe);
+            let cmd_dir = format!("\"{}\" \"%1\"", exe);
+            let cmd_bg = format!("\"{}\" \"%V\"", exe);
+
+            set_sz_value(DIR_KEY, None, "Open Folder in MyTermin")?;
+            set_sz_value(DIR_KEY, Some("Icon"), &icon)?;
+            set_sz_value(&format!(r"{}\command", DIR_KEY), None, &cmd_dir)?;
+
+            set_sz_value(DIR_BG_KEY, None, "Open Folder in MyTermin")?;
+            set_sz_value(DIR_BG_KEY, Some("Icon"), &icon)?;
+            set_sz_value(&format!(r"{}\command", DIR_BG_KEY), None, &cmd_bg)?;
+        } else {
+            delete_tree(DIR_KEY)?;
+            delete_tree(DIR_BG_KEY)?;
+        }
+        notify_shell();
+        Ok(enabled)
+    }
+}
+
+#[tauri::command]
+async fn get_explorer_integration_status() -> Result<ExplorerIntegrationStatus, String> {
+    run_blocking(|| {
+        #[cfg(windows)]
+        {
+            Ok(win_explorer_registry::get_status())
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(ExplorerIntegrationStatus {
+                supported: false,
+                files_enabled: false,
+                folders_enabled: false,
+            })
+        }
+    }).await
+}
+
+#[tauri::command]
+async fn set_explorer_file_context_menu(enabled: bool) -> Result<bool, String> {
+    run_blocking(move || {
+        #[cfg(windows)]
+        {
+            win_explorer_registry::set_files(enabled)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Err("Integrasi Windows Explorer hanya tersedia di Windows".into())
+        }
+    }).await
+}
+
+#[tauri::command]
+async fn set_explorer_folder_context_menu(enabled: bool) -> Result<bool, String> {
+    run_blocking(move || {
+        #[cfg(windows)]
+        {
+            win_explorer_registry::set_folders(enabled)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Err("Integrasi Windows Explorer hanya tersedia di Windows".into())
+        }
+    }).await
+}
+
 #[tauri::command]
 fn is_blank_startup() -> bool {
     std::env::args().any(|arg| arg == "--blank")
@@ -4720,6 +5019,8 @@ async fn open_new_window(blank: Option<bool>) -> Result<(), String> {
         }
         if blank.unwrap_or(false) {
             cmd.arg("--blank");
+        } else {
+            cmd.arg("--new-window");
         }
         cmd.spawn().map_err(|e| e.to_string())?;
         Ok(())
@@ -4856,7 +5157,53 @@ fn main() {
     #[cfg(windows)]
     setup_taskbar_jumplist();
 
-    tauri::Builder::default()
+    let raw_args: Vec<String> = std::env::args().collect();
+    let skip_single_instance = raw_args.iter().skip(1).any(|a| a == "--blank" || a == "--new-window");
+    let initial_targets = resolve_open_targets(&raw_args, None);
+
+    let mut builder = tauri::Builder::default();
+    if !skip_single_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            let targets = resolve_open_targets(&args, Some(cwd.as_str()));
+            if !targets.is_empty() {
+                let queued = if let Some(pending) = app.try_state::<PendingStartupPaths>() {
+                    if let Ok(mut guard) = pending.paths.lock() {
+                        if pending.frontend_ready.load(Ordering::SeqCst) {
+                            false
+                        } else {
+                            for t in &targets {
+                                let dup = guard.iter().any(|existing| {
+                                    if cfg!(windows) {
+                                        existing.path.eq_ignore_ascii_case(&t.path)
+                                    } else {
+                                        existing.path == t.path
+                                    }
+                                });
+                                if !dup {
+                                    guard.push(t.clone());
+                                }
+                            }
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !queued {
+                    let _ = app.emit("mytermin-open-paths", targets);
+                }
+            }
+        }));
+    }
+
+    builder
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "Buka MyTermin", true, None::<&str>)?;
             let hide_i = MenuItem::with_id(app, "hide", "Sembunyikan ke Tray", true, None::<&str>)?;
@@ -4917,6 +5264,10 @@ fn main() {
         })
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(PendingStartupPaths {
+            paths: Mutex::new(initial_targets),
+            frontend_ready: AtomicBool::new(false),
+        })
         .manage(PtyManager::new())
         .invoke_handler(tauri::generate_handler![
             create_pty,
@@ -5013,6 +5364,10 @@ fn main() {
             replace_in_files,
             reveal_in_explorer,
             open_path_default,
+            consume_startup_paths,
+            get_explorer_integration_status,
+            set_explorer_file_context_menu,
+            set_explorer_folder_context_menu,
             is_blank_startup,
             open_new_window,
             window_minimize,
@@ -5131,5 +5486,29 @@ mod tests {
         assert_eq!(apply_preserve_case_rust("HELLO", "world"), "WORLD");
         assert_eq!(apply_preserve_case_rust("Hello", "world"), "World");
         assert_eq!(apply_preserve_case_rust("hello", "WORLD"), "world");
+    }
+
+    #[test]
+    fn test_extract_candidate_paths_and_verbatim() {
+        let args = vec![
+            "mytermin.exe".to_string(),
+            "--blank".to_string(),
+            "\"C:\\proj\\index.ts\"".to_string(),
+            "--new-window".to_string(),
+            "--".to_string(),
+            "-weird.php".to_string(),
+        ];
+        assert_eq!(
+            super::extract_candidate_paths(&args),
+            vec!["C:\\proj\\index.ts".to_string(), "-weird.php".to_string()]
+        );
+        assert_eq!(
+            super::strip_windows_verbatim_prefix(r"\\?\D:\MYP\MyTermin\app.vue"),
+            r"D:\MYP\MyTermin\app.vue"
+        );
+        assert_eq!(
+            super::strip_windows_verbatim_prefix(r"\\?\UNC\server\share\file.php"),
+            r"\\server\share\file.php"
+        );
     }
 }

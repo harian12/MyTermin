@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/main/crates/tauri-config-schema/schemas/config.json",
   "productName": "MyTermin",
-  "version": "0.2.33",
+  "version": "0.2.34",
   "identifier": "com.mytermin.workspace",
   "build": {
     "beforeDevCommand": "npm.cmd run dev",
@@ -33,6 +33,133 @@
     "targets": ["nsis", "msi"],
     "createUpdaterArtifacts": true,
     "resources": ["WebView2Loader.dll", "libunwind.dll"],
+    "fileAssociations": [
+      {
+        "ext": ["ts", "tsx", "mts", "cts"],
+        "name": "TypeScript",
+        "description": "TypeScript Source File"
+      },
+      {
+        "ext": ["js", "jsx", "mjs", "cjs"],
+        "name": "JavaScript",
+        "description": "JavaScript Source File"
+      },
+      {
+        "ext": ["vue", "svelte", "astro"],
+        "name": "Web Component",
+        "description": "Web Component Source File"
+      },
+      {
+        "ext": ["html", "htm", "xhtml", "ejs", "hbs", "handlebars", "pug", "jade", "twig", "liquid", "mustache", "njk", "jinja", "jinja2", "j2"],
+        "name": "HTML Template",
+        "description": "HTML / Template File"
+      },
+      {
+        "ext": ["css", "scss", "sass", "less", "styl", "pcss"],
+        "name": "Stylesheet",
+        "description": "Stylesheet File"
+      },
+      {
+        "ext": ["php", "phtml", "inc"],
+        "name": "PHP",
+        "description": "PHP Source File"
+      },
+      {
+        "ext": ["py", "pyi", "pyw", "ipynb"],
+        "name": "Python",
+        "description": "Python Source File"
+      },
+      {
+        "ext": ["rb", "erb", "rake", "gemspec"],
+        "name": "Ruby",
+        "description": "Ruby Source File"
+      },
+      {
+        "ext": ["rs"],
+        "name": "Rust",
+        "description": "Rust Source File"
+      },
+      {
+        "ext": ["go", "mod", "sum"],
+        "name": "Go",
+        "description": "Go Source File"
+      },
+      {
+        "ext": ["java", "kt", "kts", "scala", "sc", "groovy", "gradle"],
+        "name": "JVM Source",
+        "description": "Java / Kotlin / Scala / Groovy Source File"
+      },
+      {
+        "ext": ["c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "ino"],
+        "name": "C/C++",
+        "description": "C / C++ Source File"
+      },
+      {
+        "ext": ["cs", "csx", "fs", "fsi", "fsx", "vb"],
+        "name": ".NET Source",
+        "description": "C# / F# / VB Source File"
+      },
+      {
+        "ext": ["swift", "m", "mm", "dart"],
+        "name": "Mobile Source",
+        "description": "Swift / Objective-C / Dart Source File"
+      },
+      {
+        "ext": ["zig", "nim", "v", "d", "ada", "adb", "ads", "asm", "s", "f", "f90", "f95", "cob", "cbl", "pas", "pp"],
+        "name": "Systems Source",
+        "description": "Systems Programming Source File"
+      },
+      {
+        "ext": ["pl", "pm", "t", "r", "rmd", "jl", "lua", "luau", "awk", "tcl"],
+        "name": "Scripting Source",
+        "description": "Scripting Language Source File"
+      },
+      {
+        "ext": ["ex", "exs", "erl", "hrl", "hs", "lhs", "ml", "mli", "elm", "purs", "clj", "cljs", "cljc", "edn", "cr", "hx", "lisp", "lsp", "scm", "rkt"],
+        "name": "Functional Source",
+        "description": "Functional / Other Language Source File"
+      },
+      {
+        "ext": ["sol", "vy", "move", "cairo", "wgsl", "glsl", "vert", "frag", "hlsl", "vhd", "vhdl", "sv"],
+        "name": "Specialized Source",
+        "description": "Smart Contract / Shader / HDL Source File"
+      },
+      {
+        "ext": ["json", "jsonc", "json5", "jsonl", "ndjson"],
+        "name": "JSON",
+        "description": "JSON Data File"
+      },
+      {
+        "ext": ["yaml", "yml", "toml", "ini", "cfg", "conf", "config", "properties", "props", "env", "dotenv"],
+        "name": "Configuration",
+        "description": "Configuration File"
+      },
+      {
+        "ext": ["xml", "xsl", "xslt", "xsd", "dtd", "svg"],
+        "name": "XML / SVG",
+        "description": "XML / SVG File"
+      },
+      {
+        "ext": ["sql", "psql", "mysql", "prisma", "graphql", "gql", "proto", "thrift", "avsc", "csv", "tsv"],
+        "name": "Database / Schema",
+        "description": "SQL / Schema / Data File"
+      },
+      {
+        "ext": ["tf", "tfvars", "hcl", "bicep", "nix", "dockerfile", "containerfile", "makefile", "mk", "cmake", "meson", "bazel", "bzl", "just", "editorconfig", "gitignore", "gitattributes", "gitmodules", "dockerignore", "npmignore", "prettierrc", "eslintrc", "babelrc", "lock"],
+        "name": "DevOps / Build",
+        "description": "Build / Infrastructure / Dotfile"
+      },
+      {
+        "ext": ["sh", "bash", "zsh", "fish", "ksh", "csh", "ps1", "psm1", "psd1", "bat", "cmd", "vbs", "wsf"],
+        "name": "Shell Script",
+        "description": "Shell / PowerShell / Batch Script"
+      },
+      {
+        "ext": ["md", "markdown", "mdx", "rst", "adoc", "asciidoc", "tex", "latex", "bib", "org", "txt", "text", "log", "diff", "patch", "srt", "vtt", "po", "pot"],
+        "name": "Text / Document",
+        "description": "Plain Text / Markdown / Document File"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
