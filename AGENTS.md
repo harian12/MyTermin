@@ -94,11 +94,22 @@ git push origin v<VERSION>
 ---
 
 ### Langkah 6: Upload Release Asset ke GitHub Releases
-Buat GitHub Release pada tag `v<VERSION>` dan upload berkas berikut:
-1. `MyTermin_<VERSION>_x64-setup.exe`
-2. `MyTermin_<VERSION>_x64-setup.exe.sig`
-3. `MyTermin_<VERSION>_x64_en-US.msi` (opsional)
-4. `latest.json`
+Gunakan script otomatis `scripts/upload_release.mjs` (**JANGAN** menyuruh user upload manual atau gagal hanya karena `gh auth login` belum dilakukan):
+```powershell
+node scripts/upload_release.mjs
+```
+Script ini akan:
+1. Mengambil kredensial GitHub otomatis dari **Git Credential Manager** (`git credential fill`).
+2. Membaca versi dari `package.json` dan catatan rilis dari `latest.json`.
+3. Membuat (atau mengganti jika sudah ada) GitHub Release pada tag `v<VERSION>`.
+4. Mengunggah seluruh aset rilis secara otomatis:
+   - `MyTermin_<VERSION>_x64-setup.exe`
+   - `MyTermin_<VERSION>_x64-setup.exe.sig`
+   - `latest.json`
+   - `MyTermin_<VERSION>_x64_en-US.msi`
+   - `mytermin.exe`
+
+> Catatan: Perbarui ringkasan bullet di `releaseBody` dalam `scripts/upload_release.mjs` jika ingin detail changelog khusus untuk versi tersebut. Jika `git credential fill` tidak mengembalikan token, barulah laporkan ke user.
 
 ---
 
@@ -120,7 +131,7 @@ cargo clean --manifest-path src-tauri/Cargo.toml
 - [ ] Signature installer sudah diekstrak ke `latest.json` (catatan: jika `TAURI_SIGNING_PRIVATE_KEY` di `.env` berupa *path file* seperti `.tauri/mytermin.key`, muat isi teks mentah file tersebut ke environment variable sebelum memanggil `tauri build` / `tauri signer sign`, agar tidak gagal dengan error base64 `Invalid symbol 46`).
 - [ ] URL download di `latest.json` mengarah tepat ke tag rilis `v<VERSION>`.
 - [ ] Commit dan tag Git sudah di-push ke remote repository.
-- [ ] Release dan aset terunggah di GitHub Releases.
+- [ ] Release dan aset terunggah di GitHub Releases via `node scripts/upload_release.mjs` (menggunakan Git Credential Manager, tidak bergantung pada `gh auth login`).
 - [ ] Folder `src-tauri/target` sudah dihapus/dibersihkan.
 
 ---

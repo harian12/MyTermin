@@ -43,34 +43,31 @@ async function run() {
     })
   }
 
-  const releaseBody = `## MyTermin ${tag} 🚀
+  const latestManifest = JSON.parse(fs.readFileSync('latest.json', 'utf8'))
+  const releaseNotes = latestManifest.notes || `Release ${tag}`
 
-Pembaruan **MyTermin ${tag}** — Peningkatan stabilitas thread, pencegahan freeze / App Not Responding (ANR) pada subproses Git/CLI, penanganan circular symlink traversal, optimalisasi IPC buffer PTY, dan pemulihan kebersihan data.
+  const releaseBody = `## MyTermin ${tag}
 
----
-
-### ✨ Apa yang Baru di ${tag}
-1. **Pencegahan Hang / Freeze Subproses Git & CLI**:
-   - Menambahkan guard \`--no-edit\` dan environment variable \`GIT_TERMINAL_PROMPT=0\` / \`NO_PROMPT=1\` pada semua proses Git (push, pull, merge, checkout, cherry-pick, revert, reset) dan CLI (gh, glab) agar tidak menggantung tanpa respon saat meminta prompt/editor interaktif.
-2. **Optimalisasi Main Thread Terminal Parsing**:
-   - Parsing prompt CWD terminal sekarang didebounce 120ms dan difilter hanya pada chunk dengan delimiter prompt, mencegah kelambatan UI saat log streaming deras.
-3. **Peningkatan PTY Reader Buffer**:
-   - Memperbesar buffer IPC reader PTY dari 4KB ke 32KB untuk mengurangi frekuensi event IPC ke frontend.
-4. **Proteksi Infinite Loop & File Traversal**:
-   - Penjelajahan direktori pada file scanner dan global replace kini mendeteksi dan melewati circular symlink / directory junction.
-5. **Koreksi File System Windows & Integrity**:
-   - Mengatasi case-only rename pada sistem file NTFS Windows via temporary bridge.
-   - Otomatis mencabut izin read-only sebelum penghapusan berkas.
-   - Sanitasi nama file dan ekstensi temp untuk mencegah path traversal.
-   - Dukungan pembersihan marker merge conflict Git format 3-way (\`diff3\`).
+${releaseNotes}
 
 ---
 
-### 📦 File Unduhan
+### Apa yang Baru di ${tag}
+1. **File Associations untuk 220 Ekstensi Bahasa Pemrograman & Teks**:
+   - Menambahkan 25 grup \`bundle.fileAssociations\` di \`src-tauri/tauri.conf.json\` (TypeScript, JavaScript, Vue/Svelte/Astro, HTML/Template, CSS/SCSS/Less, PHP, Python, Ruby, Rust, Go, JVM, C/C++, .NET, Mobile, Systems, Scripting, Functional, Smart Contract/Shader/HDL, JSON, Config/YAML/TOML/ENV, XML/SVG, SQL/Schema, DevOps/Dotfiles, Shell/PowerShell/Batch, Markdown/Text).
+2. **Menu Klik Kanan Windows File Explorer (Settings)**:
+   - Toggle di **Settings → Sesi & Env → Integrasi Windows Explorer** untuk mendaftarkan/menghapus menu klik kanan file (**Open with MyTermin** pada semua tipe file + \`Applications\\mytermin.exe\`) dan folder (**Open Folder in MyTermin** pada folder & area kosong), memakai \`HKCU\\Software\\Classes\` tanpa perlu Administrator atau reinstall.
+3. **Single-Instance & Argumen CLI File/Folder**:
+   - Menambahkan \`tauri-plugin-single-instance\` (dengan bypass untuk \`--blank\` dan \`--new-window\`), \`consume_startup_paths\`, dan event \`mytermin-open-paths\` agar membuka file/folder dari Windows Explorer langsung fokus ke jendela MyTermin yang aktif.
+
+---
+
+### File Unduhan
 - **Windows Installer (.exe)**: \`MyTermin_${version}_x64-setup.exe\`
 - **Signature Installer**: \`MyTermin_${version}_x64-setup.exe.sig\`
 - **Updater Manifest**: \`latest.json\`
 - **Windows MSI**: \`MyTermin_${version}_x64_en-US.msi\`
+- **Executable**: \`mytermin.exe\`
 `
 
   console.log(`Membuat Release ${tag} baru...`)
